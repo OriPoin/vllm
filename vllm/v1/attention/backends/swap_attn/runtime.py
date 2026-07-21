@@ -224,6 +224,16 @@ class SwapAttentionRuntime:
         slot, _gen = entry
         self._phases[slot] = phase.value
 
+    def get_phase(self, req_id: str) -> SwapAttentionPhase:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        phase_val = int(self._phases[slot].item())
+        return SwapAttentionPhase(phase_val)
+
     def get_tail_q_fill(self, req_id: str, layer_name: str) -> int:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
