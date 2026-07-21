@@ -409,6 +409,9 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
+    def take_block_table_rewrite(self, request_id: str) -> bool:
+        return False
+
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         """
@@ -1553,6 +1556,18 @@ def register_all_kvcache_specs(vllm_config):
         SinkFullAttentionSpec,
         SinkFullAttentionManager,
         uniform_type_base_spec=FullAttentionSpec,
+    )
+
+    # SwapAttention — independent uniform group for active swap layers
+    from vllm.v1.attention.backends.swap_attn.manager import (
+        SwapAttentionManager,
+    )
+    from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
+
+    KVCacheSpecRegistry.register(
+        SwapAttentionSpec,
+        SwapAttentionManager,
+        uniform_type_base_spec=SwapAttentionSpec,
     )
 
     from vllm.platforms import current_platform

@@ -91,6 +91,7 @@ class KVCacheSpecKind(str, Enum):
     MAMBA = "mamba"
     CHUNKED_LOCAL_ATTENTION = "chunked_local_attention"
     SINK_FULL_ATTENTION = "sink_full_attention"
+    SWAP_ATTENTION = "swap_attention"
     ENCODER_ONLY_ATTENTION = "encoder_only_attention"
     CROSS_ATTENTION = "cross_attention"
     UNKNOWN = "unknown"
@@ -864,6 +865,10 @@ def get_kv_cache_spec_kind(kv_cache_spec: KVCacheSpec) -> KVCacheSpecKind:
         return KVCacheSpecKind.SINK_FULL_ATTENTION
     if isinstance(kv_cache_spec, FullAttentionSpec):
         return KVCacheSpecKind.FULL_ATTENTION
+    from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
+
+    if isinstance(kv_cache_spec, SwapAttentionSpec):
+        return KVCacheSpecKind.SWAP_ATTENTION
     if isinstance(kv_cache_spec, ChunkedLocalAttentionSpec):
         return KVCacheSpecKind.CHUNKED_LOCAL_ATTENTION
     if isinstance(kv_cache_spec, SlidingWindowSpec):

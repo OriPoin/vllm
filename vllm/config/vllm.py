@@ -1604,90 +1604,7 @@ class VllmConfig:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if self.attention_config.backend == AttentionBackendEnum.SWAP_ATT:
-            if not envs.VLLM_USE_V2_MODEL_RUNNER:
-                raise ValueError(
-                    "SwapAttention backend requires V2 model runner. "
-                    "Set VLLM_USE_V2_MODEL_RUNNER=1."
-                )
-
-            cc = current_platform.get_device_capability()
-            if cc is None or cc < (7, 5):
-                raise ValueError(
-                    "SwapAttention backend requires compute capability >= 7.5 "
-                    "(SM75+)."
-                )
-
-            if self.model_config is not None:
-                hf_config = self.model_config.hf_config
-                if "Qwen3ForCausalLM" not in hf_config.architectures:
-                    raise ValueError(
-                        "SwapAttention backend only supports Qwen3ForCausalLM. "
-                        f"Got architectures: {hf_config.architectures}"
-                    )
-                if self.model_config.dtype != torch.float16:
-                    raise ValueError(
-                        "SwapAttention backend requires dtype=float16. "
-                        f"Got {self.model_config.dtype}"
-                    )
-
-            if self.parallel_config.tensor_parallel_size != 1:
-                raise ValueError(
-                    "SwapAttention backend requires tensor_parallel_size=1. "
-                    f"Got {self.parallel_config.tensor_parallel_size}"
-                )
-            if self.parallel_config.pipeline_parallel_size != 1:
-                raise ValueError(
-                    "SwapAttention backend requires pipeline_parallel_size=1. "
-                    f"Got {self.parallel_config.pipeline_parallel_size}"
-                )
-            if self.parallel_config.data_parallel_size != 1:
-                raise ValueError(
-                    "SwapAttention backend requires data_parallel_size=1. "
-                    f"Got {self.parallel_config.data_parallel_size}"
-                )
-            if self.parallel_config.decode_context_parallel_size != 1:
-                raise ValueError(
-                    "SwapAttention backend requires "
-                    "decode_context_parallel_size=1. "
-                    f"Got {self.parallel_config.decode_context_parallel_size}"
-                )
-            if self.parallel_config.prefill_context_parallel_size != 1:
-                raise ValueError(
-                    "SwapAttention backend requires "
-                    "prefill_context_parallel_size=1. "
-                    f"Got {self.parallel_config.prefill_context_parallel_size}"
-                )
-
-            if self.model_config is not None and not self.model_config.enforce_eager:
-                raise ValueError(
-                    "SwapAttention backend requires --enforce-eager. "
-                    "CUDA Graph is not yet supported."
-                )
-
-            if self.cache_config.enable_prefix_caching:
-                raise ValueError(
-                    "SwapAttention backend is incompatible with prefix caching. "
-                    "Set --disable-prefix-caching or "
-                    "--no-enable-prefix-caching."
-                )
-
-            if self.speculative_config is not None:
-                raise ValueError(
-                    "SwapAttention backend is incompatible with "
-                    "speculative decoding."
-                )
-
-            if self.kv_transfer_config is not None:
-                raise ValueError(
-                    "SwapAttention backend is incompatible with KV connectors."
-                )
-
-            kv_dtype = self.cache_config.cache_dtype
-            if kv_dtype not in ("auto", "float16"):
-                raise ValueError(
-                    "SwapAttention backend on sm75 requires KV cache dtype "
-                    f"auto or float16. Got {kv_dtype}"
-                )
+            _validate_swapatt_gates(self)
 
         self._verify_kv_transfer_compat()
         # Log the custom passes that are enabled
@@ -2323,6 +2240,106 @@ class VllmConfig:
                 "--mamba-block-size can only be set with --enable-prefix-caching"
             )
         return self
+
+
+def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
+    """Fail-fast validation gates for the SwapAttention backend.
+
+    Extracted from VllmConfig.__post_init__ so gates can be unit-tested
+    without constructing a full VllmConfig with all required fields.
+    """
+    import torch
+
+    from vllm import envs
+    from vllm.platforms import current_platform
+
+    if not envs.VLLM_USE_V2_MODEL_RUNNER:
+        raise ValueError(
+            "SwapAttention backend requires V2 model runner. "
+            "Set VLLM_USE_V2_MODEL_RUNNER=1."
+        )
+
+    cc = current_platform.get_device_capability()
+    if cc is None or cc < (7, 5):
+        raise ValueError(
+            "SwapAttention backend requires compute capability >= 7.5 "
+            "(SM75+)."
+        )
+
+    if vllm_config.model_config is not None:
+        hf_config = vllm_config.model_config.hf_config
+        if "Qwen3ForCausalLM" not in hf_config.architectures:
+            raise ValueError(
+                "SwapAttention backend only supports Qwen3ForCausalLM. "
+                f"Got architectures: {hf_config.architectures}"
+            )
+        if vllm_config.model_config.dtype != torch.float16:
+            raise ValueError(
+                "SwapAttention backend requires dtype=float16. "
+                f"Got {vllm_config.model_config.dtype}"
+            )
+
+    if vllm_config.parallel_config.tensor_parallel_size != 1:
+        raise ValueError(
+            "SwapAttention backend requires tensor_parallel_size=1. "
+            f"Got {vllm_config.parallel_config.tensor_parallel_size}"
+        )
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        raise ValueError(
+            "SwapAttention backend requires pipeline_parallel_size=1. "
+            f"Got {vllm_config.parallel_config.pipeline_parallel_size}"
+        )
+    if vllm_config.parallel_config.data_parallel_size != 1:
+        raise ValueError(
+            "SwapAttention backend requires data_parallel_size=1. "
+            f"Got {vllm_config.parallel_config.data_parallel_size}"
+        )
+    if vllm_config.parallel_config.decode_context_parallel_size != 1:
+        raise ValueError(
+            "SwapAttention backend requires "
+            "decode_context_parallel_size=1. "
+            f"Got {vllm_config.parallel_config.decode_context_parallel_size}"
+        )
+    if vllm_config.parallel_config.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "SwapAttention backend requires "
+            "prefill_context_parallel_size=1. "
+            f"Got {vllm_config.parallel_config.prefill_context_parallel_size}"
+        )
+
+    if (
+        vllm_config.model_config is not None
+        and not vllm_config.model_config.enforce_eager
+    ):
+        raise ValueError(
+            "SwapAttention backend requires --enforce-eager. "
+            "CUDA Graph is not yet supported."
+        )
+
+    if vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError(
+            "SwapAttention backend is incompatible with prefix caching. "
+            "Set --disable-prefix-caching or "
+            "--no-enable-prefix-caching."
+        )
+
+    if vllm_config.speculative_config is not None:
+        raise ValueError(
+            "SwapAttention backend is incompatible with "
+            "speculative decoding."
+        )
+
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            "SwapAttention backend is incompatible with KV connectors."
+        )
+
+    kv_dtype = vllm_config.cache_config.cache_dtype
+    if kv_dtype not in ("auto", "float16"):
+        raise ValueError(
+            "SwapAttention backend requires KV cache dtype "
+            f"auto or float16. Got {kv_dtype}"
+        )
 
 
 _current_vllm_config: VllmConfig | None = None

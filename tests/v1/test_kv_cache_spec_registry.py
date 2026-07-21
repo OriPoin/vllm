@@ -22,6 +22,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
     register_all_kvcache_specs,
 )
+from vllm.v1.attention.backends.swap_attn.manager import (
+    SwapAttentionManager,
+)
+from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     CrossAttentionSpec,
@@ -92,6 +96,7 @@ spec_manager_map: dict[type[KVCacheSpec], type[SingleTypeKVCacheManager]] = {
     MambaSpec: MambaManager,
     CrossAttentionSpec: CrossAttentionManager,
     SinkFullAttentionSpec: SinkFullAttentionManager,
+    SwapAttentionSpec: SwapAttentionManager,
 }
 
 spec_uniform_base_map: dict[type[KVCacheSpec], type[KVCacheSpec]] = {
@@ -105,6 +110,7 @@ spec_uniform_base_map: dict[type[KVCacheSpec], type[KVCacheSpec]] = {
     MambaSpec: MambaSpec,
     CrossAttentionSpec: CrossAttentionSpec,
     SinkFullAttentionSpec: FullAttentionSpec,
+    SwapAttentionSpec: SwapAttentionSpec,
 }
 
 spec_args_map: dict[type[KVCacheSpec], dict[str, Any]] = {
@@ -157,6 +163,9 @@ spec_args_map: dict[type[KVCacheSpec], dict[str, Any]] = {
     ),
     SinkFullAttentionSpec: dict(
         block_size=64, num_kv_heads=8, head_size=128, dtype=torch.bfloat16, sink_len=16
+    ),
+    SwapAttentionSpec: dict(
+        block_size=64, num_kv_heads=8, head_size=128, dtype=torch.bfloat16, l1_budget=128
     ),
 }
 

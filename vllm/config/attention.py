@@ -8,6 +8,7 @@ from pydantic import field_validator
 from vllm.config.utils import config
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.swap_attn.config import VALID_POLICIES
 
 IndexerKVDType = Literal["bf16", "fp8", "mxfp4", "nvfp4"]
 
@@ -80,6 +81,8 @@ class AttentionConfig:
     If None, uses the default (kv_cache_block_size on PyTorch >= 2.9,
     128 otherwise)."""
 
+    # str rather than Literal[...] because pydantic-dataclass Literal
+    # handling is fragile with enum-like values.
     swap_policy: str = "full"
     """SwapAttention cache policy. One of: passthrough, l1_only, l1_l2,
     l1_l2_sink, full. Only active when backend=SWAP_ATT."""
@@ -137,4 +140,15 @@ class AttentionConfig:
         """Enable parsing of the `mla_prefill_backend` enum type from string."""
         if isinstance(value, str):
             return MLAPrefillBackendEnum[value.upper()]
+        return value
+
+    @field_validator("swap_policy", mode="before")
+    @classmethod
+    def validate_swap_policy_before(cls, value: Any) -> Any:
+        """Catch invalid swap_policy values early at config parse time."""
+        if isinstance(value, str) and value not in VALID_POLICIES:
+            raise ValueError(
+                f"unsupported cache policy: {value}. "
+                f"Valid policies: {sorted(VALID_POLICIES)}"
+            )
         return value

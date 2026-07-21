@@ -373,6 +373,17 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
+    def take_block_table_rewrite(self, request_id: str) -> bool:
+        return any(
+            manager.take_block_table_rewrite(request_id)
+            for manager in self.single_type_managers
+        )
+
+    def mark_compressed(self, request_id: str) -> None:
+        for manager in self.single_type_managers:
+            if hasattr(manager, "mark_compressed"):
+                manager.mark_compressed(request_id)
+
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
     """

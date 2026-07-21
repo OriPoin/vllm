@@ -492,6 +492,12 @@ class KVCacheManager:
             request_id, total_computed_tokens, num_prompt_tokens
         )
 
+    def take_block_table_rewrite(self, request_id: str) -> bool:
+        return self.coordinator.take_block_table_rewrite(request_id)
+
+    def mark_compressed(self, request_id: str) -> None:
+        self.coordinator.mark_compressed(request_id)
+
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without
         returning them to the block pool. The caller must eventually free
