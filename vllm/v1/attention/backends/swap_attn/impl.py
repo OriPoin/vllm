@@ -86,7 +86,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if fill + q_len > l1_budget:
                 discard = fill + q_len - l1_budget
                 if fill > discard:
-                    tail_q[:-discard] = tail_q[discard:fill].clone()
+                    keep = fill - discard
+                    tail_q[:keep] = tail_q[discard:fill].clone()
                 fill = max(0, fill - discard)
 
             if q_len >= l1_budget:
