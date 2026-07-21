@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""SwapAttention configuration."""
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from vllm.config.vllm import VllmConfig
+
+CachePolicy = Literal[
+    "passthrough",
+    "l1_only",
+    "l1_l2",
+    "l1_l2_sink",
+    "full",
+]
+VALID_POLICIES = frozenset({"passthrough", "l1_only", "l1_l2", "l1_l2_sink", "full"})
+
+
+@dataclass(frozen=True)
+class SwapAttentionConfig:
+    policy: CachePolicy = "full"
+    l1_budget: int = 128
+    l2_budget: int = 256
+    l3_budget: int = 512
+    num_sink_tokens: int = 4
+    start_layer: int = 3
+    end_layer: int = -1
+
+    @property
+    def uses_l2(self) -> bool:
+        return self.policy in {"l1_l2", "l1_l2_sink", "full"}
+
+    @property
+    def uses_sink(self) -> bool:
+        return self.policy in {"l1_l2_sink", "full"}
+
+    @property
+    def uses_l3(self) -> bool:
+        return self.policy == "full"
+
+    def is_active_layer(self, layer_idx: int, num_hidden_layers: int) -> bool:
+        resolved_end = num_hidden_layers if self.end_layer == -1 else self.end_layer
+        return self.start_layer < layer_idx < resolved_end
+
+    def validate(self) -> None:
+        if self.policy not in VALID_POLICIES:
+            raise ValueError(
+                f"unsupported cache policy: {self.policy}. "
+                f"Valid policies: {sorted(VALID_POLICIES)}"
+            )
+        if self.l1_budget <= 0:
+            raise ValueError(f"l1_budget must be > 0, got {self.l1_budget}")
+        if self.uses_l2 and self.l2_budget <= 0:
+            raise ValueError(f"l2_budget must be > 0, got {self.l2_budget}")
+        if self.uses_l3 and self.l3_budget <= 0:
+            raise ValueError(f"l3_budget must be > 0, got {self.l3_budget}")
+        if self.num_sink_tokens < 0:
+            raise ValueError(f"num_sink_tokens must be >= 0, got {self.num_sink_tokens}")
+        if self.uses_sink and self.num_sink_tokens > self.l2_budget:
+            raise ValueError(
+                f"num_sink_tokens ({self.num_sink_tokens}) "
+                f"cannot exceed l2_budget ({self.l2_budget})"
+            )
+        if self.start_layer < -1:
+            raise ValueError(f"start_layer must be >= -1, got {self.start_layer}")
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: "VllmConfig") -> "SwapAttentionConfig":
+        attn = vllm_config.attention_config
+        config = cls(
+            policy=attn.swap_policy,
+            l1_budget=attn.swap_l1_budget,
+            l2_budget=attn.swap_l2_budget,
+            l3_budget=attn.swap_l3_budget,
+            num_sink_tokens=attn.swap_num_sink_tokens,
+            start_layer=attn.swap_start_layer,
+            end_layer=attn.swap_end_layer,
+        )
+        config.validate()
+        return config

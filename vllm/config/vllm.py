@@ -958,6 +958,17 @@ class VllmConfig:
             and self.parallel_config.all2all_backend == "deepep_high_throughput"
         )
 
+        # SwapAttention: async scheduling must be off.
+        # Force it here so the async-scheduling block below sees the final value.
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if self.attention_config.backend == AttentionBackendEnum.SWAP_ATT:
+            if self.scheduler_config.async_scheduling:
+                raise ValueError(
+                    "SwapAttention backend is incompatible with async scheduling."
+                )
+            self.scheduler_config.async_scheduling = False
+
         if self.scheduler_config.async_scheduling:
             # Async scheduling explicitly enabled, hard fail any incompatibilities.
             # Currently, async scheduling only support eagle speculative
@@ -1588,6 +1599,95 @@ class VllmConfig:
             custom_ops = self.compilation_config.custom_ops
             if "-quant_fp8" not in custom_ops:
                 custom_ops.append("+quant_fp8")
+
+        # ---- SwapAttention fail-fast gates ----
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if self.attention_config.backend == AttentionBackendEnum.SWAP_ATT:
+            if not envs.VLLM_USE_V2_MODEL_RUNNER:
+                raise ValueError(
+                    "SwapAttention backend requires V2 model runner. "
+                    "Set VLLM_USE_V2_MODEL_RUNNER=1."
+                )
+
+            cc = current_platform.get_device_capability()
+            if cc is None or cc < (7, 5):
+                raise ValueError(
+                    "SwapAttention backend requires compute capability >= 7.5 "
+                    "(SM75+)."
+                )
+
+            if self.model_config is not None:
+                hf_config = self.model_config.hf_config
+                if "Qwen3ForCausalLM" not in hf_config.architectures:
+                    raise ValueError(
+                        "SwapAttention backend only supports Qwen3ForCausalLM. "
+                        f"Got architectures: {hf_config.architectures}"
+                    )
+                if self.model_config.dtype != torch.float16:
+                    raise ValueError(
+                        "SwapAttention backend requires dtype=float16. "
+                        f"Got {self.model_config.dtype}"
+                    )
+
+            if self.parallel_config.tensor_parallel_size != 1:
+                raise ValueError(
+                    "SwapAttention backend requires tensor_parallel_size=1. "
+                    f"Got {self.parallel_config.tensor_parallel_size}"
+                )
+            if self.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError(
+                    "SwapAttention backend requires pipeline_parallel_size=1. "
+                    f"Got {self.parallel_config.pipeline_parallel_size}"
+                )
+            if self.parallel_config.data_parallel_size != 1:
+                raise ValueError(
+                    "SwapAttention backend requires data_parallel_size=1. "
+                    f"Got {self.parallel_config.data_parallel_size}"
+                )
+            if self.parallel_config.decode_context_parallel_size != 1:
+                raise ValueError(
+                    "SwapAttention backend requires "
+                    "decode_context_parallel_size=1. "
+                    f"Got {self.parallel_config.decode_context_parallel_size}"
+                )
+            if self.parallel_config.prefill_context_parallel_size != 1:
+                raise ValueError(
+                    "SwapAttention backend requires "
+                    "prefill_context_parallel_size=1. "
+                    f"Got {self.parallel_config.prefill_context_parallel_size}"
+                )
+
+            if self.model_config is not None and not self.model_config.enforce_eager:
+                raise ValueError(
+                    "SwapAttention backend requires --enforce-eager. "
+                    "CUDA Graph is not yet supported."
+                )
+
+            if self.cache_config.enable_prefix_caching:
+                raise ValueError(
+                    "SwapAttention backend is incompatible with prefix caching. "
+                    "Set --disable-prefix-caching or "
+                    "--no-enable-prefix-caching."
+                )
+
+            if self.speculative_config is not None:
+                raise ValueError(
+                    "SwapAttention backend is incompatible with "
+                    "speculative decoding."
+                )
+
+            if self.kv_transfer_config is not None:
+                raise ValueError(
+                    "SwapAttention backend is incompatible with KV connectors."
+                )
+
+            kv_dtype = self.cache_config.cache_dtype
+            if kv_dtype not in ("auto", "float16"):
+                raise ValueError(
+                    "SwapAttention backend on sm75 requires KV cache dtype "
+                    f"auto or float16. Got {kv_dtype}"
+                )
 
         self._verify_kv_transfer_compat()
         # Log the custom passes that are enabled

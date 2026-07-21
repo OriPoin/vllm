@@ -80,6 +80,29 @@ class AttentionConfig:
     If None, uses the default (kv_cache_block_size on PyTorch >= 2.9,
     128 otherwise)."""
 
+    swap_policy: str = "full"
+    """SwapAttention cache policy. One of: passthrough, l1_only, l1_l2,
+    l1_l2_sink, full. Only active when backend=SWAP_ATT."""
+
+    swap_l1_budget: int = 128
+    """SwapAttention L1 budget (recent tokens kept per layer)."""
+
+    swap_l2_budget: int = 256
+    """SwapAttention L2 budget (compressed tokens kept per layer)."""
+
+    swap_l3_budget: int = 512
+    """SwapAttention L3 budget (cold buffer capacity per layer)."""
+
+    swap_num_sink_tokens: int = 4
+    """SwapAttention number of sink tokens (always-preserved initial tokens)."""
+
+    swap_start_layer: int = 3
+    """SwapAttention first layer index where compression starts (exclusive)."""
+
+    swap_end_layer: int = -1
+    """SwapAttention last layer index where compression ends (exclusive).
+    -1 means num_hidden_layers."""
+
     def compute_hash(self) -> str:
         """
         Provide a hash that uniquely identifies all the configs
