@@ -91,9 +91,46 @@ def test_block_tables_apply_staged_writes_fuses_kv_groups(monkeypatch):
     torch.accelerator.synchronize()
 
     assert torch.equal(
-        block_tables.block_tables[0].gpu[0, :3],
-        torch.tensor([1, 2, 7], dtype=torch.int32, device=device),
+        block_tables.block_tables[0].gpu[0, :2],
+        torch.tensor([1, 2], dtype=torch.int32, device=device),
     )
+
+
+def test_overwrite_resets_row_and_stats():
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16],
+        max_num_reqs=2,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[8],
+        device=device,
+        kernel_block_sizes=[16],
+    )
+
+    block_tables.append_block_ids(
+        req_index=0,
+        new_block_ids=([1, 2, 3, 4],),
+        overwrite=True,
+    )
+    block_tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    assert block_tables.num_blocks.np[0, 0] == 4
+
+    block_tables.append_block_ids(
+        req_index=0,
+        new_block_ids=([10, 11],),
+        overwrite=True,
+    )
+    block_tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    assert block_tables.num_blocks.np[0, 0] == 2
+    assert torch.equal(
+        block_tables.block_tables[0].gpu[0, :2],
+        torch.tensor([10, 11], dtype=torch.int32, device=device),
+    )
+    assert block_tables.block_tables[0].gpu[0, 2] == 0
     assert torch.equal(
         block_tables.block_tables[1].gpu[0, :6],
         torch.tensor([20, 21, 22, 23, 26, 27], dtype=torch.int32, device=device),

@@ -1638,3 +1638,46 @@ def test_mamba_cache_raises_when_max_num_seqs_exceeds_blocks():
 
         with pytest.raises(ValueError, match="max_num_seqs"):
             runner.initialize_kv_cache(kv_cache_config)
+
+
+def test_cached_request_data_block_ids_to_overwrite_carried():
+    req_ids = ["req_0", "req_1", "req_2"]
+    overwrite_ids = [
+        ([1, 2, 3],),
+        None,
+        ([7, 8],),
+    ]
+
+    data = CachedRequestData(
+        req_ids=req_ids,
+        resumed_req_ids=set(),
+        new_token_ids=[],
+        all_token_ids={},
+        new_block_ids=[None, None, None],
+        num_computed_tokens=[10, 20, 30],
+        num_output_tokens=[1, 2, 3],
+        block_ids_to_overwrite=overwrite_ids,
+    )
+
+    assert data.block_ids_to_overwrite == overwrite_ids
+    assert data.block_ids_to_overwrite[0] == ([1, 2, 3],)
+    assert data.block_ids_to_overwrite[1] is None
+    assert data.block_ids_to_overwrite[2] == ([7, 8],)
+
+
+def test_cached_request_data_empty_has_no_overwrite():
+    data = CachedRequestData.make_empty()
+    assert data.block_ids_to_overwrite == []
+
+
+def test_cached_request_data_default_empty_overwrite_list():
+    data = CachedRequestData(
+        req_ids=["req_0"],
+        resumed_req_ids=set(),
+        new_token_ids=[],
+        all_token_ids={},
+        new_block_ids=[None],
+        num_computed_tokens=[10],
+        num_output_tokens=[1],
+    )
+    assert data.block_ids_to_overwrite == []

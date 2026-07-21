@@ -5211,3 +5211,146 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.status == RequestStatus.WAITING
     assert b.num_preemptions == 0
     assert b.request_id not in req_to_blocks
+
+
+def test_compressed_req_ids_calls_mark_compressed():
+    scheduler = create_scheduler()
+    scheduler.kv_cache_manager.mark_compressed = Mock()
+
+    requests = create_requests(num_requests=2)
+    for req in requests:
+        req.num_computed_tokens = req.num_tokens
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={
+            requests[0].request_id: 1,
+            requests[1].request_id: 1,
+        },
+        total_num_scheduled_tokens=2,
+        scheduled_encoder_inputs={},
+        scheduled_spec_decode_tokens={},
+        num_common_prefix_blocks=[],
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+    model_output = ModelRunnerOutput(
+        req_ids=[req.request_id for req in requests],
+        req_id_to_index={req.request_id: i for i, req in enumerate(requests)},
+        sampled_token_ids=[[1], [1]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+        compressed_req_ids=[requests[0].request_id],
+    )
+
+    scheduler.update_from_output(scheduler_output, model_output)
+    scheduler.kv_cache_manager.mark_compressed.assert_called_once_with(
+        requests[0].request_id
+    )
+
+
+def test_compressed_req_ids_none_is_noop():
+    scheduler = create_scheduler()
+    scheduler.kv_cache_manager.mark_compressed = Mock()
+
+    requests = create_requests(num_requests=2)
+    for req in requests:
+        req.num_computed_tokens = req.num_tokens
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={
+            requests[0].request_id: 1,
+            requests[1].request_id: 1,
+        },
+        total_num_scheduled_tokens=2,
+        scheduled_encoder_inputs={},
+        scheduled_spec_decode_tokens={},
+        num_common_prefix_blocks=[],
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+    model_output = ModelRunnerOutput(
+        req_ids=[req.request_id for req in requests],
+        req_id_to_index={req.request_id: i for i, req in enumerate(requests)},
+        sampled_token_ids=[[1], [1]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+
+    scheduler.update_from_output(scheduler_output, model_output)
+    scheduler.kv_cache_manager.mark_compressed.assert_not_called()
+
+
+def test_block_ids_to_overwrite_in_cached_request_data():
+    scheduler = create_scheduler()
+    scheduler.kv_cache_manager.take_block_table_rewrite = Mock(return_value=False)
+
+    requests = create_requests(num_requests=3)
+    for req in requests:
+        req.num_computed_tokens = req.num_tokens
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    req_to_new_blocks = {
+        req.request_id: scheduler.kv_cache_manager.get_blocks(req.request_id)
+        for req in requests
+    }
+
+    data = scheduler._make_cached_request_data(
+        scheduler.running,
+        [],
+        {req.request_id: 1 for req in requests},
+        {},
+        req_to_new_blocks,
+    )
+
+    assert len(data.block_ids_to_overwrite) == 3
+    assert all(entry is None for entry in data.block_ids_to_overwrite)
+
+
+def test_block_ids_to_overwrite_populated_when_rewrite_true():
+    scheduler = create_scheduler(block_size=16)
+    scheduler.kv_cache_manager.take_block_table_rewrite = Mock(return_value=True)
+
+    requests = create_requests(num_requests=2, block_size=16)
+    for req in requests:
+        req.num_computed_tokens = 256
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    req_to_new_blocks = {}
+    for req in requests:
+        scheduler.kv_cache_manager.allocate_slots(
+            req, req.num_computed_tokens, req.num_prompt_tokens
+        )
+        req_to_new_blocks[req.request_id] = scheduler.kv_cache_manager.get_blocks(
+            req.request_id
+        )
+
+    data = scheduler._make_cached_request_data(
+        scheduler.running,
+        [],
+        {req.request_id: 1 for req in requests},
+        {},
+        req_to_new_blocks,
+    )
+
+    assert len(data.block_ids_to_overwrite) == 2
+    for entry in data.block_ids_to_overwrite:
+        assert entry is not None
+        assert all(len(ids) > 0 for ids in entry)

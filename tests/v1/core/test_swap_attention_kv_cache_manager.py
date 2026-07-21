@@ -262,6 +262,120 @@ class TestSwapAttentionManager:
         assert "req1" not in manager._compressed
         assert "req1" not in manager._block_table_dirty
 
+    def test_reclaim_noop_until_compressed_again(self):
+        block_size = 16
+        l1_budget = 32
+        spec = make_spec(block_size=block_size, l1_budget=l1_budget)
+
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        block_ids = list(range(1000, 1010))
+        block_table = [KVCacheBlock(bid) for bid in block_ids]
+
+        manager = make_manager(spec=spec, block_pool=block_pool)
+        manager.req_to_blocks["req1"] = block_table
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", 160)
+
+        free_before = block_pool.get_num_free_blocks()
+        manager.remove_skipped_blocks("req1", 160)
+        assert block_pool.get_num_free_blocks() == free_before
+
+    def test_new_blocks_not_freed_before_compressed(self):
+        block_size = 16
+        l1_budget = 32
+        spec = make_spec(block_size=block_size, l1_budget=l1_budget)
+
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        manager = make_manager(spec=spec, block_pool=block_pool)
+        blocks = manager.allocate_new_blocks("req1", 160, 160)
+        assert len(blocks) == 10
+
+        free_before = block_pool.get_num_free_blocks()
+        manager.remove_skipped_blocks("req1", 160)
+        assert block_pool.get_num_free_blocks() == free_before
+
+    def test_resume_requires_recompression(self):
+        block_size = 16
+        l1_budget = 32
+        spec = make_spec(block_size=block_size, l1_budget=l1_budget)
+
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        block_ids = list(range(1000, 1010))
+        block_table = [KVCacheBlock(bid) for bid in block_ids]
+
+        manager = make_manager(spec=spec, block_pool=block_pool)
+        manager.req_to_blocks["req1"] = block_table
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", 160)
+        assert manager.take_block_table_rewrite("req1") is True
+
+        manager.free("req1")
+        manager.req_to_blocks["req1"] = [
+            KVCacheBlock(bid + 100) for bid in block_ids
+        ]
+
+        assert "req1" not in manager._compressed
+        free_before_resume = block_pool.get_num_free_blocks()
+        manager.remove_skipped_blocks("req1", 160)
+        assert block_pool.get_num_free_blocks() == free_before_resume
+
+    def test_preemption_clears_compressed(self):
+        manager = make_manager()
+        manager._compressed.add("req1")
+        manager._block_table_dirty.add("req1")
+        manager.req_to_blocks["req1"] = []
+
+        manager.pop_blocks_for_free("req1")
+        assert "req1" not in manager._compressed
+        assert "req1" not in manager._block_table_dirty
+
+    def test_finish_does_not_double_free(self):
+        block_size = 16
+        l1_budget = 32
+        spec = make_spec(block_size=block_size, l1_budget=l1_budget)
+
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        manager = make_manager(spec=spec, block_pool=block_pool)
+        blocks = manager.allocate_new_blocks("req1", 160, 160)
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", 160)
+
+        free_before_finish = block_pool.get_num_free_blocks()
+        manager.free("req1")
+        free_after_finish = block_pool.get_num_free_blocks()
+        assert free_after_finish >= free_before_finish
+        assert "req1" not in manager.req_to_blocks
+
+    def test_retained_block_count_formula(self):
+        block_size = 16
+        l1_budget = 64
+        spec = make_spec(block_size=block_size, l1_budget=l1_budget)
+
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        manager = make_manager(spec=spec, block_pool=block_pool)
+        blocks = manager.allocate_new_blocks("req1", 320, 320)
+        assert len(manager.req_to_blocks["req1"]) == 20
+
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", 320)
+
+        retained = 0
+        for b in manager.req_to_blocks["req1"]:
+            if b is not block_pool.null_block:
+                retained += 1
+        expected_retained = 64 // 16  # 4 blocks
+        assert retained == expected_retained
+
 
 class TestSwapAttentionRegistry:
     def test_get_manager_class_returns_swap_attention_manager(self):

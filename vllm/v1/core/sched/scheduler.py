@@ -1268,6 +1268,7 @@ class Scheduler(SchedulerInterface):
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
         resumed_req_ids = set()
+        block_ids_to_overwrite: list[tuple[list[int], ...] | None] = []
 
         num_running_reqs = len(running_reqs)
         for idx, req in enumerate(itertools.chain(running_reqs, resumed_reqs)):
@@ -1302,6 +1303,11 @@ class Scheduler(SchedulerInterface):
                 req.num_output_tokens + req.num_output_placeholders
             )
 
+            overwrite_entry: tuple[list[int], ...] | None = None
+            if self.kv_cache_manager.take_block_table_rewrite(req_id):
+                overwrite_entry = self.kv_cache_manager.get_block_ids(req_id)
+            block_ids_to_overwrite.append(overwrite_entry)
+
         return CachedRequestData(
             req_ids=req_ids,
             resumed_req_ids=resumed_req_ids,
@@ -1310,6 +1316,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            block_ids_to_overwrite=block_ids_to_overwrite,
         )
 
     def _try_schedule_encoder_inputs(
@@ -1847,6 +1854,10 @@ class Scheduler(SchedulerInterface):
                 # outputs this step.
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
+
+        if model_runner_output.compressed_req_ids:
+            for req_id in model_runner_output.compressed_req_ids:
+                self.kv_cache_manager.mark_compressed(req_id)
 
         return engine_core_outputs
 
