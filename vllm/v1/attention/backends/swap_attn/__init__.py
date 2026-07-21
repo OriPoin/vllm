@@ -3,9 +3,9 @@
 """SwapAttention V1 backend."""
 
 from vllm.v1.attention.backends.swap_attn.config import (
+    VALID_POLICIES,
     CachePolicy,
     SwapAttentionConfig,
-    VALID_POLICIES,
 )
 
 __all__ = [

@@ -625,6 +625,13 @@ class Attention(nn.Module, AttentionLayerBase):
             return None
         # Should not be called for enc-dec attention.
         assert self.attn_type == AttentionType.DECODER
+
+        spec_override = self.attn_backend.get_kv_cache_spec_override(
+            self, vllm_config
+        )
+        if spec_override is not None:
+            return spec_override
+
         quant_mode = get_kv_quant_mode(self.kv_cache_dtype)
         if self.sliding_window is not None:
             assert not vllm_config.model_config.use_mla, (

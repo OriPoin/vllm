@@ -21,11 +21,12 @@ from vllm.utils.torch_utils import np_to_pinned_tensor
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.model_executor.layers.attention.attention import Attention
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends.utils import KVCacheLayoutType
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode
 
 from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
@@ -382,6 +383,14 @@ class AttentionBackend(ABC):
     @classmethod
     def is_ssm(cls) -> bool:
         return False
+
+    @classmethod
+    def get_kv_cache_spec_override(
+        cls,
+        layer: "Attention",
+        vllm_config: "VllmConfig",
+    ) -> "KVCacheSpec | None":
+        return None
 
 
 class AttentionMetadata:
