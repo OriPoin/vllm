@@ -114,6 +114,12 @@ from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import KVBlockZeroer
 
+from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+from vllm.v1.attention.backends.swap_attn.runtime import (
+    SwapAttentionBatchContext,
+    SwapAttentionRuntime,
+)
+
 logger = init_logger(__name__)
 
 
@@ -254,6 +260,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
+
+        swap_config = SwapAttentionConfig.from_vllm_config(vllm_config)
+        if swap_config.policy != "passthrough":
+            self.swapatt_runtime = SwapAttentionRuntime(
+                self.max_num_reqs, swap_config
+            )
+            self._swapatt_pool_initialized = False
+        else:
+            self.swapatt_runtime: SwapAttentionRuntime | None = None
+            self._swapatt_pool_initialized = False
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -646,6 +662,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self) -> None:
+        if (
+            self.swapatt_runtime is not None
+            and not self._swapatt_pool_initialized
+        ):
+            self._init_swapatt_pool()
+
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens, skip_attn=True, is_profile=True
         )
@@ -661,6 +683,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
         gc.collect()
+
+    def _init_swapatt_pool(self) -> None:
+        assert self.swapatt_runtime is not None
+        active_layers = []
+        for name, layer in self.compilation_config.static_forward_context.items():
+            if not hasattr(layer, "get_attn_backend"):
+                continue
+            if layer.get_attn_backend().get_name() == "swapatt":
+                active_layers.append(name)
+
+        if not active_layers:
+            return
+
+        first_layer = self.compilation_config.static_forward_context[
+            active_layers[0]
+        ]
+        kv_heads = first_layer.num_kv_heads
+        head_dim = first_layer.head_size
+        q_heads = first_layer.num_heads
+        self.swapatt_runtime.initialize_pool(
+            active_layers=active_layers,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            q_heads=q_heads,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self._swapatt_pool_initialized = True
 
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()
@@ -748,6 +798,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
         for req_id in finished_req_ids:
+            if self.swapatt_runtime is not None:
+                self.swapatt_runtime.remove_request(req_id)
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
@@ -787,6 +839,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             if self.encoder_cache is not None:
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+
+            if self.swapatt_runtime is not None:
+                self.swapatt_runtime.add_request(req_id)
 
             self.model_state.add_request(req_index, new_req_data)
             self.block_tables.append_block_ids(
@@ -1299,6 +1354,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
+            swapatt_kwargs = {}
+            if self.swapatt_runtime is not None:
+                batch_ctx = SwapAttentionBatchContext(
+                    req_ids=tuple(input_batch.req_ids),
+                    query_start_loc=input_batch.query_start_loc,
+                    num_scheduled_tokens=input_batch.num_scheduled_tokens,
+                    num_computed_tokens=input_batch.num_computed_tokens_np,
+                    prefill_lens=input_batch.prefill_len_np,
+                    is_prefilling=input_batch.is_prefilling_np,
+                    runtime=self.swapatt_runtime,
+                )
+                self.swapatt_runtime.begin_step(batch_ctx)
+                swapatt_kwargs = {"swapatt": batch_ctx}
+
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -1309,6 +1378,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                additional_kwargs=swapatt_kwargs if swapatt_kwargs else None,
             ):
                 self.kv_connector.pre_forward(scheduler_output)
                 if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
@@ -1490,6 +1560,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Post-step KV connector related operations.
         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.kv_connector_output = kv_connector_output
+
+        if self.swapatt_runtime is not None:
+            compressed = self.swapatt_runtime.finish_step()
+            if compressed:
+                model_runner_output.compressed_req_ids = compressed
 
         return async_output
 

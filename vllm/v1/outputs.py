@@ -280,6 +280,10 @@ class ModelRunnerOutput:
     # ``None`` when ``enable_return_routed_experts`` is off.
     routed_experts: RoutedExpertsLists | None = None
 
+    # Per-step req_ids whose SwapAttention L3 compression was completed this step.
+    # ``None`` when SwapAttention is not active or no requests were compressed.
+    compressed_req_ids: list[str] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
