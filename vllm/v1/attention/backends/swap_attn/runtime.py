@@ -75,6 +75,9 @@ class SwapAttentionRuntime:
         self._pools["tail_q"] = torch.zeros(
             nlayers, cap, l1, q_heads, head_dim, dtype=dtype, device=device
         )
+        self._pools["tail_q_fill"] = torch.zeros(
+            nlayers, cap, dtype=torch.int32, device="cpu"
+        )
         self._pools["l1_k"] = torch.zeros(
             nlayers, cap, l1, kv_heads, head_dim, dtype=dtype, device=device
         )
@@ -138,6 +141,8 @@ class SwapAttentionRuntime:
 
         if "tail_q" in self._pools:
             self._pools["tail_q"][:, slot].zero_()
+        if "tail_q_fill" in self._pools:
+            self._pools["tail_q_fill"][:, slot] = 0
         for key in ["l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v"]:
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
@@ -218,6 +223,26 @@ class SwapAttentionRuntime:
             )
         slot, _gen = entry
         self._phases[slot] = phase.value
+
+    def get_tail_q_fill(self, req_id: str, layer_name: str) -> int:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        return int(self._pools["tail_q_fill"][li, slot].item())
+
+    def set_tail_q_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        self._pools["tail_q_fill"][li, slot] = fill
 
     @property
     def is_allocated(self) -> bool:
