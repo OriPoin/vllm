@@ -193,6 +193,9 @@ class TestPrefillCapture:
             runtime._pools["l2_v"] = torch.zeros(
                 1, 4, l2, 4, 64, dtype=torch.float32, device="cpu"
             )
+            runtime._pools["l2_fill"] = torch.zeros(
+                1, 4, dtype=torch.int32, device="cpu"
+            )
         runtime._pools["l1_k"] = torch.zeros(
             1, 4, l1, 4, 64, dtype=torch.float32, device="cpu"
         )

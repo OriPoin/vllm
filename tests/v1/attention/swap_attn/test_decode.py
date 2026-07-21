@@ -170,6 +170,9 @@ class TestDecodeBootstrap:
             runtime._pools["l2_v"] = torch.zeros(
                 1, 8, l2, kv_heads, head_dim, dtype=torch.float32
             )
+            runtime._pools["l2_fill"] = torch.zeros(
+                1, 8, dtype=torch.int32, device="cpu"
+            )
 
         runtime.add_request(req_id)
         runtime._phases[runtime._req_id_to_slot[req_id][0]] = phase.value

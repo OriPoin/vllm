@@ -92,6 +92,11 @@ class SwapAttentionRuntime:
                 nlayers, cap, l2, kv_heads, head_dim, dtype=dtype, device=device
             )
 
+        if self._config.uses_l2:
+            self._pools["l2_fill"] = torch.zeros(
+                nlayers, cap, dtype=torch.int32, device="cpu"
+            )
+
         if self._config.uses_l3:
             l3 = self._config.l3_budget
             self._pools["l3_k"] = torch.zeros(
@@ -100,8 +105,11 @@ class SwapAttentionRuntime:
             self._pools["l3_v"] = torch.zeros(
                 nlayers, cap, l3, kv_heads, head_dim, dtype=dtype, pin_memory=True
             )
+            self._pools["l3_fill"] = torch.zeros(
+                nlayers, cap, dtype=torch.int32, device="cpu"
+            )
             self._pools["l3_staging"] = torch.zeros(
-                cap, l3, kv_heads, head_dim, dtype=dtype, device=device
+                cap, 2, l3, kv_heads, head_dim, dtype=dtype, device=device
             )
 
         self._layer_names = active_layers
@@ -146,6 +154,9 @@ class SwapAttentionRuntime:
         for key in ["l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v"]:
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
+        for key in ["l2_fill", "l3_fill"]:
+            if key in self._pools:
+                self._pools[key][:, slot] = 0
         if "l3_staging" in self._pools:
             self._pools["l3_staging"][slot].zero_()
 
@@ -257,3 +268,63 @@ class SwapAttentionRuntime:
     @property
     def is_allocated(self) -> bool:
         return len(self._pools) > 0
+
+    def get_l2_fill(self, req_id: str, layer_name: str) -> int:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        return int(self._pools["l2_fill"][li, slot].item())
+
+    def set_l2_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        self._pools["l2_fill"][li, slot] = fill
+
+    def get_l3_fill(self, req_id: str, layer_name: str) -> int:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        return int(self._pools["l3_fill"][li, slot].item())
+
+    def set_l3_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        self._pools["l3_fill"][li, slot] = fill
+
+    def get_l3_k(self, req_id: str, layer_name: str) -> torch.Tensor:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        return self._pools["l3_k"][li, slot]
+
+    def get_l3_v(self, req_id: str, layer_name: str) -> torch.Tensor:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        li = self._layer_idx[layer_name]
+        return self._pools["l3_v"][li, slot]

@@ -101,6 +101,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
         # --- DECODE PATH: first single-token decode bootstrap ---
         from vllm.v1.attention.backends.swap_attn.ops import (
+            complement_indices,
             dense_decode_attention,
             gather_paged_kv,
             score_keys,
@@ -120,17 +121,143 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 continue
 
             phase = state.phase
+            layer_config = runtime._config
+            if layer_config.policy == "passthrough":
+                continue
+
+            # --- COMPRESSED full-policy: L3 rebalance + compact attention ---
+            if phase == SwapAttentionPhase.COMPRESSED and layer_config.uses_l3:
+                decode_start = int(q_start[i])
+                decode_q = query[decode_start]
+                decode_k = key[decode_start]
+                decode_v = value[decode_start]
+
+                l1_fill = l1_budget
+                new_l1_k = torch.cat(
+                    [state.l1_k[:l1_fill], decode_k.unsqueeze(0)], dim=0
+                )[-l1_budget:]
+                new_l1_v = torch.cat(
+                    [state.l1_v[:l1_fill], decode_v.unsqueeze(0)], dim=0
+                )[-l1_budget:]
+
+                num_kv_groups = self.num_heads // self.num_kv_heads
+                l2_fill = runtime.get_l2_fill(req_id, layer_name)
+                l3_fill = runtime.get_l3_fill(req_id, layer_name)
+
+                l2_k_valid = state.l2_k[:l2_fill] if l2_fill > 0 else state.l2_k[:0]
+                l2_v_valid = state.l2_v[:l2_fill] if l2_fill > 0 else state.l2_v[:0]
+
+                if l3_fill > 0:
+                    slot = runtime._req_id_to_slot[req_id][0]
+                    l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
+                    l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
+                    staging = runtime._pools["l3_staging"]
+                    staging[slot, 0, :l3_fill].copy_(
+                        l3_pinned_k[:l3_fill], non_blocking=False
+                    )
+                    staging[slot, 1, :l3_fill].copy_(
+                        l3_pinned_v[:l3_fill], non_blocking=False
+                    )
+                    l3_staging_k = staging[slot, 0]
+                    l3_staging_v = staging[slot, 1]
+
+                    l2_sc = score_keys(
+                        decode_q.unsqueeze(0),
+                        l2_k_valid,
+                        num_kv_groups,
+                        self.scale,
+                    )
+                    l3_sc = score_keys(
+                        decode_q.unsqueeze(0),
+                        l3_staging_k[:l3_fill],
+                        num_kv_groups,
+                        self.scale,
+                    )
+
+                    sink_n = layer_config.num_sink_tokens
+                    competitive_l2 = (
+                        l2_sc[sink_n:]
+                        if l2_sc.numel() > sink_n
+                        else l2_sc
+                    )
+                    if (
+                        competitive_l2.numel() > 0
+                        and l3_sc.numel() > 0
+                        and l3_sc.max() > competitive_l2.min()
+                    ):
+                        pool_k = torch.cat(
+                            [l2_k_valid, l3_staging_k[:l3_fill]], dim=0
+                        )
+                        pool_v = torch.cat(
+                            [l2_v_valid, l3_staging_v[:l3_fill]], dim=0
+                        )
+                        pool_s = torch.cat([l2_sc, l3_sc], dim=0)
+
+                        keep = select_with_sink(
+                            pool_s, layer_config.l2_budget, sink_n
+                        )
+                        displaced = complement_indices(
+                            pool_k.shape[0], keep, pool_k.device
+                        )
+
+                        new_l2_n = keep.shape[0]
+                        state.l2_k[:new_l2_n] = pool_k[keep]
+                        state.l2_v[:new_l2_n] = pool_v[keep]
+                        runtime.set_l2_fill(req_id, layer_name, new_l2_n)
+                        l2_k_valid = state.l2_k[:new_l2_n]
+                        l2_v_valid = state.l2_v[:new_l2_n]
+
+                        l3_rem_k = pool_k[displaced]
+                        l3_rem_v = pool_v[displaced]
+                        l3_rem_s = pool_s[displaced]
+                        if l3_rem_k.shape[0] > layer_config.l3_budget:
+                            _, top = torch.topk(
+                                l3_rem_s, k=layer_config.l3_budget
+                            )
+                            l3_rem_k = l3_rem_k[top]
+                            l3_rem_v = l3_rem_v[top]
+
+                        l3_new_n = l3_rem_k.shape[0]
+                        l3_pinned_k[:l3_new_n].copy_(
+                            l3_rem_k, non_blocking=False
+                        )
+                        l3_pinned_v[:l3_new_n].copy_(
+                            l3_rem_v, non_blocking=False
+                        )
+                        runtime.set_l3_fill(req_id, layer_name, l3_new_n)
+
+                parts_k = []
+                parts_v = []
+                if l2_k_valid.shape[0] > 0:
+                    parts_k.append(l2_k_valid)
+                    parts_v.append(l2_v_valid)
+                parts_k.append(new_l1_k)
+                parts_v.append(new_l1_v)
+                effective_k = torch.cat(parts_k, dim=0)
+                effective_v = torch.cat(parts_v, dim=0)
+
+                out_slice = dense_decode_attention(
+                    decode_q.unsqueeze(0),
+                    effective_k,
+                    effective_v,
+                    num_kv_groups,
+                    self.scale,
+                )
+                output[decode_start] = out_slice[0]
+
+                l1_new_fill = new_l1_k.shape[0]
+                state.l1_k[:l1_new_fill] = new_l1_k
+                state.l1_v[:l1_new_fill] = new_l1_v
+                continue
+
             if phase == SwapAttentionPhase.COMPRESSED:
                 continue
+
             if phase != SwapAttentionPhase.READY:
                 raise RuntimeError(
                     f"SwapAttention: unexpected phase {phase} for "
                     f"req_id={req_id}. Expected READY for decode bootstrap."
                 )
-
-            layer_config = runtime._config
-            if layer_config.policy == "passthrough":
-                continue
 
             block_table = attn_metadata.block_table[i].long()
             num_history = int(num_computed[i])
@@ -160,6 +287,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             num_kv_groups = self.num_heads // self.num_kv_heads
 
             l2_indices = None
+            displaced_l3 = None
             if layer_config.uses_l2 and history_prefix_k.shape[0] > 0:
                 tail_q = state.tail_q
                 fill = runtime.get_tail_q_fill(req_id, layer_name)
@@ -186,6 +314,29 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     n_selected = min(l2_indices.shape[0], pool_l2_k.shape[0])
                     pool_l2_k[:n_selected] = history_prefix_k[l2_indices[:n_selected]]
                     pool_l2_v[:n_selected] = history_prefix_v[l2_indices[:n_selected]]
+                    runtime.set_l2_fill(req_id, layer_name, n_selected)
+
+                    if layer_config.uses_l3:
+                        displaced_l3 = complement_indices(
+                            history_prefix_k.shape[0],
+                            l2_indices,
+                            history_prefix_k.device,
+                        )
+                        if displaced_l3.numel() > 0:
+                            l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
+                            l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
+                            l3_cand = min(
+                                layer_config.l3_budget, displaced_l3.numel()
+                            )
+                            l3_pinned_k[:l3_cand].copy_(
+                                history_prefix_k[displaced_l3[:l3_cand]],
+                                non_blocking=False,
+                            )
+                            l3_pinned_v[:l3_cand].copy_(
+                                history_prefix_v[displaced_l3[:l3_cand]],
+                                non_blocking=False,
+                            )
+                            runtime.set_l3_fill(req_id, layer_name, l3_cand)
 
             parts_k = []
             parts_v = []
