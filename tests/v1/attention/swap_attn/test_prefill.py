@@ -120,13 +120,13 @@ class TestTailQFillCounter:
     def test_fill_missing_req_raises(self):
         runtime = _make_runtime(max_num_reqs=4, policy="l1_only")
         layer_names = _setup_runtime_pool(runtime, nlayers=1)
-        with pytest.raises(RuntimeError, match="no state for req_id=missing"):
+        with pytest.raises(RuntimeError, match="missing request state"):
             runtime.get_tail_q_fill("missing", layer_names[0])
 
     def test_set_fill_missing_req_raises(self):
         runtime = _make_runtime(max_num_reqs=4, policy="l1_only")
         layer_names = _setup_runtime_pool(runtime, nlayers=1)
-        with pytest.raises(RuntimeError, match="no state for req_id=missing"):
+        with pytest.raises(RuntimeError, match="missing request state"):
             runtime.set_tail_q_fill("missing", layer_names[0], 5)
 
     def test_fill_zero_in_pool_initialization(self):

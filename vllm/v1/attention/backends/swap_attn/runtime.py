@@ -52,7 +52,8 @@ class SwapAttentionRuntime:
         self._layer_names: list[str] = []
         self._layer_idx: dict[str, int] = {}
         self._batch_ctx: SwapAttentionBatchContext | None = None
-        self._layer_compressed: dict[str, set[int]] = {}
+        self._step_layer_ready: dict[str, set[int]] = {}
+        self._step_layer_compressed: dict[str, set[int]] = {}
         self._phases: torch.Tensor = torch.full(
             (max_num_reqs,), SwapAttentionPhase.PREFILLING.value, dtype=torch.int32
         )
@@ -76,6 +77,9 @@ class SwapAttentionRuntime:
             nlayers, cap, l1, q_heads, head_dim, dtype=dtype, device=device
         )
         self._pools["tail_q_fill"] = torch.zeros(
+            nlayers, cap, dtype=torch.int32, device="cpu"
+        )
+        self._pools["l1_fill"] = torch.zeros(
             nlayers, cap, dtype=torch.int32, device="cpu"
         )
         self._pools["l1_k"] = torch.zeros(
@@ -142,8 +146,9 @@ class SwapAttentionRuntime:
         slot, _gen = entry
         self._free_slots.append(slot)
 
-        for layer_set in self._layer_compressed.values():
-            layer_set.discard(slot)
+        for marks_dict in (self._step_layer_ready, self._step_layer_compressed):
+            for layer_marks in marks_dict.values():
+                layer_marks.discard(slot)
 
         self._phases[slot] = SwapAttentionPhase.PREFILLING.value
 
@@ -151,6 +156,8 @@ class SwapAttentionRuntime:
             self._pools["tail_q"][:, slot].zero_()
         if "tail_q_fill" in self._pools:
             self._pools["tail_q_fill"][:, slot] = 0
+        if "l1_fill" in self._pools:
+            self._pools["l1_fill"][:, slot] = 0
         for key in ["l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v"]:
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
@@ -193,38 +200,92 @@ class SwapAttentionRuntime:
             phase=phase,
         )
 
-    def begin_step(self, batch: SwapAttentionBatchContext) -> None:
-        self._batch_ctx = batch
+    # ------------------------------------------------------------------
+    # Resolver and error construction
+    # ------------------------------------------------------------------
 
-    def finish_step(self) -> list[str]:
-        result = []
-        for req_id, (slot, gen) in list(self._req_id_to_slot.items()):
-            if all(
-                slot in self._layer_compressed.get(name, set())
-                for name in self._layer_names
-            ):
-                result.append(req_id)
-        for name in self._layer_names:
-            if name in self._layer_compressed:
-                self._layer_compressed[name].clear()
-        self._batch_ctx = None
-        return result
-
-    def mark_layer_compressed(self, req_id: str, layer_name: str) -> None:
+    def _resolve(self, req_id: str, layer_name: str) -> tuple[int, int]:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
-            return
-        slot, _gen = entry
-        if layer_name not in self._layer_names:
-            return
-        if layer_name not in self._layer_compressed:
-            self._layer_compressed[layer_name] = set()
-        self._layer_compressed[layer_name].add(slot)
-        if self._layer_names and all(
-            slot in self._layer_compressed.get(name, set())
-            for name in self._layer_names
-        ):
-            self._phases[slot] = SwapAttentionPhase.COMPRESSED.value
+            raise self.state_error(req_id, layer_name, "missing request state")
+        layer_idx = self._layer_idx.get(layer_name)
+        if layer_idx is None:
+            raise self.state_error(req_id, layer_name, "layer is not active")
+        slot, _generation = entry
+        return slot, layer_idx
+
+    def state_error(
+        self, req_id: str, layer_name: str, detail: str
+    ) -> RuntimeError:
+        entry = self._req_id_to_slot.get(req_id)
+        phase = "UNKNOWN"
+        if entry is not None:
+            slot, _generation = entry
+            phase = SwapAttentionPhase(int(self._phases[slot].item())).name
+        return RuntimeError(
+            f"SwapAttention: req_id={req_id} layer={layer_name} "
+            f"policy={self._config.policy} phase={phase}; {detail}"
+        )
+
+    # ------------------------------------------------------------------
+    # Fill accessors
+    # ------------------------------------------------------------------
+
+    def _set_fill(
+        self,
+        pool_name: str,
+        req_id: str,
+        layer_name: str,
+        fill: int,
+        capacity: int,
+    ) -> None:
+        if not 0 <= fill <= capacity:
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                f"{pool_name}={fill} exceeds capacity={capacity}"
+            )
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        self._pools[pool_name][layer_idx, slot] = fill
+
+    def get_l1_fill(self, req_id: str, layer_name: str) -> int:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        return int(self._pools["l1_fill"][layer_idx, slot].item())
+
+    def set_l1_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        self._set_fill(
+            "l1_fill", req_id, layer_name, fill, self._config.l1_budget
+        )
+
+    def get_tail_q_fill(self, req_id: str, layer_name: str) -> int:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        return int(self._pools["tail_q_fill"][layer_idx, slot].item())
+
+    def set_tail_q_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        self._set_fill(
+            "tail_q_fill", req_id, layer_name, fill, self._config.l1_budget
+        )
+
+    def get_l2_fill(self, req_id: str, layer_name: str) -> int:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        return int(self._pools["l2_fill"][layer_idx, slot].item())
+
+    def set_l2_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        self._set_fill(
+            "l2_fill", req_id, layer_name, fill, self._config.l2_budget
+        )
+
+    def get_l3_fill(self, req_id: str, layer_name: str) -> int:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        return int(self._pools["l3_fill"][layer_idx, slot].item())
+
+    def set_l3_fill(self, req_id: str, layer_name: str, fill: int) -> None:
+        self._set_fill(
+            "l3_fill", req_id, layer_name, fill, self._config.l3_budget
+        )
+
+    # ------------------------------------------------------------------
+    # Phase accessors
+    # ------------------------------------------------------------------
 
     def set_phase(self, req_id: str, phase: SwapAttentionPhase) -> None:
         entry = self._req_id_to_slot.get(req_id)
@@ -245,69 +306,189 @@ class SwapAttentionRuntime:
         phase_val = int(self._phases[slot].item())
         return SwapAttentionPhase(phase_val)
 
-    def get_tail_q_fill(self, req_id: str, layer_name: str) -> int:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        return int(self._pools["tail_q_fill"][li, slot].item())
+    # ------------------------------------------------------------------
+    # Step management
+    # ------------------------------------------------------------------
 
-    def set_tail_q_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        self._pools["tail_q_fill"][li, slot] = fill
+    def begin_step(self, batch: SwapAttentionBatchContext) -> None:
+        if self._batch_ctx is not None:
+            raise RuntimeError("SwapAttention: nested begin_step transaction")
+        self._batch_ctx = batch
 
-    @property
-    def is_allocated(self) -> bool:
-        return len(self._pools) > 0
-
-    def get_l2_fill(self, req_id: str, layer_name: str) -> int:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
+    def _require_current_step_request(
+        self, req_id: str, layer_name: str
+    ) -> None:
+        if self._batch_ctx is None:
+            raise self.state_error(
+                req_id, layer_name, "layer mark without begin_step"
             )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        return int(self._pools["l2_fill"][li, slot].item())
-
-    def set_l2_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
+        if req_id not in self._batch_ctx.req_ids:
+            raise self.state_error(
+                req_id,
+                layer_name,
+                "request is not in the current model step",
             )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        self._pools["l2_fill"][li, slot] = fill
 
-    def get_l3_fill(self, req_id: str, layer_name: str) -> int:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
+    def _record_layer_mark(
+        self,
+        marks: dict[str, set[int]],
+        req_id: str,
+        layer_name: str,
+        slot: int,
+    ) -> None:
+        layer_marks = marks.setdefault(layer_name, set())
+        if slot in layer_marks:
+            raise self.state_error(
+                req_id, layer_name, "duplicate layer completion mark"
             )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        return int(self._pools["l3_fill"][li, slot].item())
+        layer_marks.add(slot)
 
-    def set_l3_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
+    def mark_layer_ready(self, req_id: str, layer_name: str) -> None:
+        self._require_current_step_request(req_id, layer_name)
+        slot, _ = self._resolve(req_id, layer_name)
+        if self.get_phase(req_id) is not SwapAttentionPhase.PREFILLING:
+            raise self.state_error(
+                req_id, layer_name, "final prefill requires PREFILLING"
             )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        self._pools["l3_fill"][li, slot] = fill
+        self._record_layer_mark(
+            self._step_layer_ready, req_id, layer_name, slot
+        )
+
+    def mark_layer_compressed(self, req_id: str, layer_name: str) -> None:
+        self._require_current_step_request(req_id, layer_name)
+        slot, _ = self._resolve(req_id, layer_name)
+        phase = self.get_phase(req_id)
+        if phase is not SwapAttentionPhase.READY:
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                f"policy={self._config.policy} phase={phase.name}; "
+                "bootstrap requires READY"
+            )
+        self._record_layer_mark(
+            self._step_layer_compressed, req_id, layer_name, slot
+        )
+
+    def _marked_in_every_layer(self, marks: dict[str, set[int]]) -> set[int]:
+        if not self._layer_names:
+            return set()
+        result = set(marks.get(self._layer_names[0], set()))
+        for name in self._layer_names[1:]:
+            result.intersection_update(marks.get(name, set()))
+        return result
+
+    @staticmethod
+    def _marked_in_any_layer(marks: dict[str, set[int]]) -> set[int]:
+        return set().union(*marks.values())
+
+    def finish_step(self) -> list[str]:
+        if self._batch_ctx is None:
+            raise RuntimeError("SwapAttention: finish_step without begin_step")
+
+        ready_slots = self._marked_in_every_layer(self._step_layer_ready)
+        compressed_slots = self._marked_in_every_layer(
+            self._step_layer_compressed
+        )
+        partial_ready = (
+            self._marked_in_any_layer(self._step_layer_ready) - ready_slots
+        )
+        partial_compressed = (
+            self._marked_in_any_layer(self._step_layer_compressed)
+            - compressed_slots
+        )
+        slot_to_req = {
+            slot: req_id
+            for req_id, (slot, _generation) in self._req_id_to_slot.items()
+        }
+
+        expected_ready: set[int] = set()
+        expected_compressed: set[int] = set()
+        for i, req_id in enumerate(self._batch_ctx.req_ids):
+            entry = self._req_id_to_slot.get(req_id)
+            if entry is None:
+                raise self.state_error(
+                    req_id,
+                    "<request-barrier>",
+                    "batch request lost runtime state",
+                )
+            slot, _generation = entry
+            phase = self.get_phase(req_id)
+            processed = int(
+                self._batch_ctx.num_computed_tokens[i]
+                + self._batch_ctx.num_scheduled_tokens[i]
+            )
+            final_prefill = bool(self._batch_ctx.is_prefilling[i]) and (
+                processed >= int(self._batch_ctx.prefill_lens[i])
+            )
+            if final_prefill and phase is SwapAttentionPhase.PREFILLING:
+                expected_ready.add(slot)
+            elif not bool(self._batch_ctx.is_prefilling[i]) and (
+                phase is SwapAttentionPhase.READY
+            ):
+                expected_compressed.add(slot)
+
+        for slot in sorted(partial_ready | partial_compressed):
+            req_id = slot_to_req[slot]
+            raise self.state_error(
+                req_id,
+                "<request-barrier>",
+                "partial active-layer completion",
+            )
+        for slot in sorted(expected_ready ^ ready_slots):
+            req_id = slot_to_req[slot]
+            raise self.state_error(
+                req_id,
+                "<request-barrier>",
+                "missing or unexpected READY barrier",
+            )
+        for slot in sorted(expected_compressed ^ compressed_slots):
+            req_id = slot_to_req[slot]
+            raise self.state_error(
+                req_id,
+                "<request-barrier>",
+                "missing or unexpected COMPRESSED barrier",
+            )
+        for slot in ready_slots:
+            req_id = slot_to_req[slot]
+            if self.get_phase(req_id) is not SwapAttentionPhase.PREFILLING:
+                raise self.state_error(
+                    req_id, "<request-barrier>", "invalid READY commit"
+                )
+        for slot in compressed_slots:
+            req_id = slot_to_req[slot]
+            if self.get_phase(req_id) is not SwapAttentionPhase.READY:
+                raise self.state_error(
+                    req_id,
+                    "<request-barrier>",
+                    "invalid COMPRESSED commit",
+                )
+
+        for slot in ready_slots:
+            self._phases[slot] = SwapAttentionPhase.READY.value
+        for slot in compressed_slots:
+            self._phases[slot] = SwapAttentionPhase.COMPRESSED.value
+
+        compressed_req_ids = [
+            slot_to_req[slot] for slot in sorted(compressed_slots)
+        ]
+        self._step_layer_ready.clear()
+        self._step_layer_compressed.clear()
+        self._batch_ctx = None
+        return compressed_req_ids
+
+    def abort_step(self) -> None:
+        if self._batch_ctx is not None:
+            for req_id in self._batch_ctx.req_ids:
+                entry = self._req_id_to_slot.get(req_id)
+                if entry is not None:
+                    slot, _generation = entry
+                    self._phases[slot] = SwapAttentionPhase.INVALID.value
+        self._step_layer_ready.clear()
+        self._step_layer_compressed.clear()
+        self._batch_ctx = None
+
+    # ------------------------------------------------------------------
+    # L3 accessors
+    # ------------------------------------------------------------------
 
     def get_l3_k(self, req_id: str, layer_name: str) -> torch.Tensor:
         entry = self._req_id_to_slot.get(req_id)
@@ -328,3 +509,22 @@ class SwapAttentionRuntime:
         slot, _gen = entry
         li = self._layer_idx[layer_name]
         return self._pools["l3_v"][li, slot]
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def config(self) -> SwapAttentionConfig:
+        return self._config
+
+    @property
+    def active_layer_names(self) -> list[str]:
+        return list(self._layer_names)
+
+    @property
+    def is_allocated(self) -> bool:
+        return len(self._pools) > 0
+
+    def has_request(self, req_id: str) -> bool:
+        return req_id in self._req_id_to_slot

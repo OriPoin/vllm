@@ -42,6 +42,74 @@ def _make_runtime(max_num_reqs: int = 16, policy: str = "full") -> SwapAttention
 
 
 # ---------------------------------------------------------------------------
+# Batch context helpers
+# ---------------------------------------------------------------------------
+
+
+def _final_prefill_batch(
+    runtime: SwapAttentionRuntime, *req_ids: str
+) -> SwapAttentionBatchContext:
+    n = len(req_ids)
+    return SwapAttentionBatchContext(
+        req_ids=tuple(req_ids),
+        query_start_loc=torch.tensor(
+            [0] + [2] * n, dtype=torch.int32
+        ),
+        num_scheduled_tokens=np.full(n, 2, dtype=np.int32),
+        num_computed_tokens=np.full(n, 8, dtype=np.int32),
+        prefill_lens=np.full(n, 10, dtype=np.int32),
+        is_prefilling=np.full(n, True),
+        runtime=runtime,
+    )
+
+
+def _decode_batch(
+    runtime: SwapAttentionRuntime, *req_ids: str
+) -> SwapAttentionBatchContext:
+    n = len(req_ids)
+    return SwapAttentionBatchContext(
+        req_ids=tuple(req_ids),
+        query_start_loc=torch.tensor(
+            [0] + [1] * n, dtype=torch.int32
+        ),
+        num_scheduled_tokens=np.full(n, 1, dtype=np.int32),
+        num_computed_tokens=np.full(n, 10, dtype=np.int32),
+        prefill_lens=np.full(n, 10, dtype=np.int32),
+        is_prefilling=np.full(n, False),
+        runtime=runtime,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def runtime():
+    rt = _make_runtime(max_num_reqs=4, policy="l1_only")
+    rt._layer_names = ["layer.0", "layer.1"]
+    rt._layer_idx = {"layer.0": 0, "layer.1": 1}
+    l1 = rt._config.l1_budget
+    rt._pools["tail_q_fill"] = torch.zeros(
+        2, 4, dtype=torch.int32, device="cpu"
+    )
+    rt._pools["l1_fill"] = torch.zeros(
+        2, 4, dtype=torch.int32, device="cpu"
+    )
+    rt._pools["tail_q"] = torch.zeros(
+        2, 4, l1, 8, 64, dtype=torch.float32, device="cpu"
+    )
+    rt._pools["l1_k"] = torch.zeros(
+        2, 4, l1, 4, 64, dtype=torch.float32, device="cpu"
+    )
+    rt._pools["l1_v"] = torch.zeros(
+        2, 4, l1, 4, 64, dtype=torch.float32, device="cpu"
+    )
+    return rt
+
+
+# ---------------------------------------------------------------------------
 # Slot allocation tests
 # ---------------------------------------------------------------------------
 
@@ -156,7 +224,7 @@ def test_get_layer_state_bad_layer_raises():
 
 
 # ---------------------------------------------------------------------------
-# Batch context and finish_step tests
+# Batch context and finish_step tests (old, updated for new API)
 # ---------------------------------------------------------------------------
 
 
@@ -175,6 +243,28 @@ def test_begin_step_stores_batch_context():
     assert runtime._batch_ctx is batch
 
 
+def test_begin_step_rejects_nested():
+    runtime = _make_runtime(max_num_reqs=4)
+    batch = SwapAttentionBatchContext(
+        req_ids=("a",),
+        query_start_loc=torch.tensor([0, 2]),
+        num_scheduled_tokens=np.array([2]),
+        num_computed_tokens=np.array([0]),
+        prefill_lens=np.array([10]),
+        is_prefilling=np.array([True]),
+        runtime=runtime,
+    )
+    runtime.begin_step(batch)
+    with pytest.raises(RuntimeError, match="nested begin_step"):
+        runtime.begin_step(batch)
+
+
+def test_finish_step_without_begin_step_raises():
+    runtime = _make_runtime(max_num_reqs=4)
+    with pytest.raises(RuntimeError, match="finish_step without begin_step"):
+        runtime.finish_step()
+
+
 def test_finish_step_returns_compressed_ids():
     runtime = _make_runtime(max_num_reqs=4)
     runtime._layer_names = ["layer_0", "layer_1"]
@@ -182,6 +272,11 @@ def test_finish_step_returns_compressed_ids():
     runtime.add_request("req_a")
     runtime.add_request("req_b")
     runtime.add_request("req_c")
+    for req_id in ("req_a", "req_b", "req_c"):
+        runtime.set_phase(req_id, SwapAttentionPhase.READY)
+
+    batch = _decode_batch(runtime, "req_a", "req_b", "req_c")
+    runtime.begin_step(batch)
     runtime.mark_layer_compressed("req_a", "layer_0")
     runtime.mark_layer_compressed("req_a", "layer_1")
     runtime.mark_layer_compressed("req_b", "layer_0")
@@ -191,12 +286,6 @@ def test_finish_step_returns_compressed_ids():
     result = runtime.finish_step()
     assert sorted(result) == ["req_a", "req_b", "req_c"]
     assert runtime._batch_ctx is None
-
-
-def test_finish_step_returns_empty_when_no_compression():
-    runtime = _make_runtime(max_num_reqs=4)
-    result = runtime.finish_step()
-    assert result == []
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +308,20 @@ def test_pool_initialization_allocates_correct_shapes():
     assert runtime._pools["l1_v"].shape == (3, 4, 32, 8, 128)
     assert runtime._pools["l2_k"].shape == (3, 4, 64, 8, 128)
     assert runtime._pools["l2_v"].shape == (3, 4, 64, 8, 128)
+
+
+def test_l1_fill_allocated_in_pool():
+    runtime = _make_runtime(max_num_reqs=4, policy="l1_only")
+    runtime.initialize_pool(
+        ["layer_0", "layer_1"],
+        kv_heads=4,
+        head_dim=32,
+        q_heads=8,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    assert "l1_fill" in runtime._pools
+    assert runtime._pools["l1_fill"].shape == (2, 4)
 
 
 def test_passthrough_policy_skips_pool():
@@ -259,6 +362,30 @@ def test_is_allocated():
 
 
 # ---------------------------------------------------------------------------
+# Properties tests
+# ---------------------------------------------------------------------------
+
+
+def test_config_property():
+    runtime = _make_runtime(max_num_reqs=4)
+    assert runtime.config is runtime._config
+
+
+def test_active_layer_names():
+    runtime = _make_runtime(max_num_reqs=4)
+    runtime._layer_names = ["a", "b"]
+    runtime._layer_idx = {"a": 0, "b": 1}
+    assert runtime.active_layer_names == ["a", "b"]
+
+
+def test_has_request():
+    runtime = _make_runtime(max_num_reqs=4)
+    runtime.add_request("req_0")
+    assert runtime.has_request("req_0")
+    assert not runtime.has_request("req_nonexistent")
+
+
+# ---------------------------------------------------------------------------
 # ForwardContext kwargs tests
 # ---------------------------------------------------------------------------
 
@@ -293,21 +420,300 @@ def test_forward_context_kwargs_no_conflict_with_none():
     assert fwd.additional_kwargs == {}
 
 
-def test_swapatt_runtime_mark_layer_compressed():
-    runtime = _make_runtime(max_num_reqs=4)
-    runtime._layer_names = ["layer_0", "layer_1"]
-    runtime._layer_idx = {"layer_0": 0, "layer_1": 1}
-    runtime.add_request("req_1")
-    runtime.add_request("req_2")
-    runtime.mark_layer_compressed("req_1", "layer_0")
-    runtime.mark_layer_compressed("req_2", "layer_0")
-    slot_1 = runtime._req_id_to_slot["req_1"][0]
-    slot_2 = runtime._req_id_to_slot["req_2"][0]
-    assert runtime._layer_compressed == {"layer_0": {slot_1, slot_2}}
-
-
 def test_swapatt_phase_enum_values():
     assert SwapAttentionPhase.PREFILLING.value >= 0
     assert SwapAttentionPhase.READY.value >= 0
     assert SwapAttentionPhase.COMPRESSED.value >= 0
     assert SwapAttentionPhase.INVALID.value >= 0
+
+
+# ---------------------------------------------------------------------------
+# Request-level barrier tests
+# ---------------------------------------------------------------------------
+
+
+class TestReadyBarrier:
+    def test_ready_is_request_level_barrier(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        runtime.mark_layer_ready("r", "layer.0")
+        assert runtime.get_phase("r") is SwapAttentionPhase.PREFILLING
+        runtime.mark_layer_ready("r", "layer.1")
+        assert runtime.get_phase("r") is SwapAttentionPhase.PREFILLING
+        assert runtime.finish_step() == []
+        assert runtime.get_phase("r") is SwapAttentionPhase.READY
+
+    def test_duplicate_ready_mark_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        runtime.mark_layer_ready("r", "layer.0")
+        with pytest.raises(RuntimeError, match="duplicate layer completion mark"):
+            runtime.mark_layer_ready("r", "layer.0")
+
+    def test_ready_mark_without_begin_step_fails(self, runtime):
+        runtime.add_request("r")
+        with pytest.raises(RuntimeError, match="layer mark without begin_step"):
+            runtime.mark_layer_ready("r", "layer.0")
+
+    def test_ready_mark_unknown_request_fails(self, runtime):
+        runtime.begin_step(_final_prefill_batch(runtime, "known"))
+        with pytest.raises(RuntimeError, match="request is not in the current model step"):
+            runtime.mark_layer_ready("unknown", "layer.0")
+
+    def test_ready_mark_unknown_layer_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        with pytest.raises(RuntimeError, match="layer is not active"):
+            runtime.mark_layer_ready("r", "layer.99")
+
+    def test_ready_mark_wrong_phase_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r"))
+        with pytest.raises(RuntimeError, match="final prefill requires PREFILLING"):
+            runtime.mark_layer_ready("r", "layer.0")
+
+    def test_missing_expected_ready_marks_fail_closed(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        with pytest.raises(RuntimeError, match="missing or unexpected READY"):
+            runtime.finish_step()
+        runtime.abort_step()
+        assert runtime.get_phase("r") is SwapAttentionPhase.INVALID
+
+    def test_partial_layer_marks_fail_closed(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        runtime.mark_layer_ready("r", "layer.0")
+        with pytest.raises(
+            RuntimeError,
+            match="partial active-layer completion|missing or unexpected READY barrier",
+        ):
+            runtime.finish_step()
+        runtime.abort_step()
+        assert runtime.get_phase("r") is SwapAttentionPhase.INVALID
+
+
+class TestCompressedBarrier:
+    def test_compressed_is_request_level_barrier(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r"))
+        runtime.mark_layer_compressed("r", "layer.0")
+        assert runtime.get_phase("r") is SwapAttentionPhase.READY
+        runtime.mark_layer_compressed("r", "layer.1")
+        assert runtime.get_phase("r") is SwapAttentionPhase.READY
+        result = runtime.finish_step()
+        assert result == ["r"]
+        assert runtime.get_phase("r") is SwapAttentionPhase.COMPRESSED
+
+    def test_compressed_ack_requires_same_successful_step(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r"))
+        runtime.mark_layer_compressed("r", "layer.0")
+        runtime.abort_step()
+        assert runtime.get_phase("r") is SwapAttentionPhase.INVALID
+        with pytest.raises(RuntimeError, match="phase=INVALID"):
+            runtime.mark_layer_compressed("r", "layer.1")
+
+    def test_duplicate_compressed_mark_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r"))
+        runtime.mark_layer_compressed("r", "layer.0")
+        with pytest.raises(RuntimeError, match="duplicate layer completion mark"):
+            runtime.mark_layer_compressed("r", "layer.0")
+
+    def test_compressed_mark_without_begin_step_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        with pytest.raises(RuntimeError, match="layer mark without begin_step"):
+            runtime.mark_layer_compressed("r", "layer.0")
+
+    def test_compressed_mark_unknown_request_fails(self, runtime):
+        runtime.begin_step(_decode_batch(runtime, "known"))
+        with pytest.raises(RuntimeError, match="request is not in the current model step"):
+            runtime.mark_layer_compressed("unknown", "layer.0")
+
+    def test_compressed_mark_unknown_layer_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r"))
+        with pytest.raises(RuntimeError, match="layer is not active"):
+            runtime.mark_layer_compressed("r", "layer.99")
+
+    def test_compressed_mark_wrong_phase_fails(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        with pytest.raises(RuntimeError, match="bootstrap requires READY"):
+            runtime.mark_layer_compressed("r", "layer.0")
+
+
+# ---------------------------------------------------------------------------
+# L1 fill tests
+# ---------------------------------------------------------------------------
+
+
+class TestL1Fill:
+    @pytest.fixture
+    def small_runtime(self):
+        config = _make_config(policy="l1_only", l1_budget=4)
+        rt = SwapAttentionRuntime(8, config)
+        rt._layer_names = ["layer.0", "layer.1"]
+        rt._layer_idx = {"layer.0": 0, "layer.1": 1}
+        rt._pools["tail_q_fill"] = torch.zeros(
+            2, 8, dtype=torch.int32, device="cpu"
+        )
+        rt._pools["l1_fill"] = torch.zeros(
+            2, 8, dtype=torch.int32, device="cpu"
+        )
+        l1 = rt._config.l1_budget
+        rt._pools["tail_q"] = torch.zeros(
+            2, 8, l1, 8, 64, dtype=torch.float32, device="cpu"
+        )
+        rt._pools["l1_k"] = torch.zeros(
+            2, 8, l1, 4, 64, dtype=torch.float32, device="cpu"
+        )
+        rt._pools["l1_v"] = torch.zeros(
+            2, 8, l1, 4, 64, dtype=torch.float32, device="cpu"
+        )
+        return rt
+
+    def test_l1_fill_is_bounded_and_cleared(self, small_runtime):
+        rt = small_runtime
+        rt.add_request("r")
+        rt.set_l1_fill("r", "layer.0", 3)
+        assert rt.get_l1_fill("r", "layer.0") == 3
+        with pytest.raises(RuntimeError, match="l1_fill=5 exceeds capacity=4"):
+            rt.set_l1_fill("r", "layer.0", 5)
+        rt.remove_request("r")
+        rt.add_request("r")
+        assert rt.get_l1_fill("r", "layer.0") == 0
+
+    def test_l1_fill_defaults_to_zero(self, runtime):
+        runtime.add_request("r")
+        assert runtime.get_l1_fill("r", "layer.0") == 0
+        assert runtime.get_l1_fill("r", "layer.1") == 0
+
+    def test_l1_fill_per_layer_independent(self, runtime):
+        runtime.add_request("r")
+        runtime.set_l1_fill("r", "layer.0", 10)
+        runtime.set_l1_fill("r", "layer.1", 20)
+        assert runtime.get_l1_fill("r", "layer.0") == 10
+        assert runtime.get_l1_fill("r", "layer.1") == 20
+
+    def test_l1_fill_missing_req_raises(self, runtime):
+        with pytest.raises(RuntimeError, match="missing request state"):
+            runtime.get_l1_fill("missing", "layer.0")
+
+    def test_l1_fill_set_missing_req_raises(self, runtime):
+        with pytest.raises(RuntimeError, match="missing request state"):
+            runtime.set_l1_fill("missing", "layer.0", 5)
+
+    def test_l1_fill_set_negative_raises(self, runtime):
+        runtime.add_request("r")
+        with pytest.raises(RuntimeError, match="l1_fill=-1 exceeds capacity"):
+            runtime.set_l1_fill("r", "layer.0", -1)
+
+
+# ---------------------------------------------------------------------------
+# State error tests
+# ---------------------------------------------------------------------------
+
+
+class TestStateError:
+    def test_state_error_includes_policy_and_phase(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="l1_l2")
+        runtime.add_request("r")
+        err = runtime.state_error("r", "L0", "test detail")
+        assert "req_id=r" in str(err)
+        assert "layer=L0" in str(err)
+        assert "policy=l1_l2" in str(err)
+        assert "phase=PREFILLING" in str(err)
+        assert "test detail" in str(err)
+
+    def test_state_error_unknown_request(self):
+        runtime = _make_runtime(max_num_reqs=4)
+        err = runtime.state_error("no_such", "L0", "gone")
+        assert "req_id=no_such" in str(err)
+        assert "phase=UNKNOWN" in str(err)
+
+
+# ---------------------------------------------------------------------------
+# Abort step tests
+# ---------------------------------------------------------------------------
+
+
+class TestAbortStep:
+    def test_abort_step_sets_all_invalid(self, runtime):
+        runtime.add_request("r1")
+        runtime.add_request("r2")
+        runtime.set_phase("r1", SwapAttentionPhase.READY)
+        runtime.set_phase("r2", SwapAttentionPhase.READY)
+        runtime.begin_step(_decode_batch(runtime, "r1", "r2"))
+        runtime.mark_layer_compressed("r1", "layer.0")
+        runtime.abort_step()
+        assert runtime.get_phase("r1") is SwapAttentionPhase.INVALID
+        assert runtime.get_phase("r2") is SwapAttentionPhase.INVALID
+        assert runtime._batch_ctx is None
+        assert runtime._step_layer_ready == {}
+        assert runtime._step_layer_compressed == {}
+
+    def test_abort_step_clears_partial_marks(self, runtime):
+        runtime.add_request("r")
+        runtime.begin_step(_final_prefill_batch(runtime, "r"))
+        runtime.mark_layer_ready("r", "layer.0")
+        runtime.abort_step()
+        assert runtime._step_layer_ready == {}
+        assert runtime._batch_ctx is None
+
+    def test_abort_step_noop_without_begin_step(self):
+        runtime = _make_runtime(max_num_reqs=4)
+        runtime.abort_step()
+
+
+# ---------------------------------------------------------------------------
+# Fill validator consistency tests
+# ---------------------------------------------------------------------------
+
+
+class TestFillValidation:
+    def test_tail_q_fill_bounds_enforced(self, runtime):
+        runtime.add_request("r")
+        runtime.set_tail_q_fill("r", "layer.0", 10)
+        assert runtime.get_tail_q_fill("r", "layer.0") == 10
+        with pytest.raises(RuntimeError, match="tail_q_fill=999 exceeds capacity"):
+            runtime.set_tail_q_fill("r", "layer.0", 999)
+
+    def test_l2_fill_bounds_enforced(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="l1_l2")
+        runtime.initialize_pool(
+            ["layer.0", "layer.1"],
+            kv_heads=4,
+            head_dim=32,
+            q_heads=8,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        runtime.add_request("r")
+        runtime.set_l2_fill("r", "layer.0", 10)
+        assert runtime.get_l2_fill("r", "layer.0") == 10
+        with pytest.raises(RuntimeError, match="l2_fill=999 exceeds capacity"):
+            runtime.set_l2_fill("r", "layer.0", 999)
+
+    def test_l3_fill_bounds_enforced(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="full")
+        runtime.initialize_pool(
+            ["layer.0", "layer.1"],
+            kv_heads=4,
+            head_dim=32,
+            q_heads=8,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        runtime.add_request("r")
+        runtime.set_l3_fill("r", "layer.0", 10)
+        assert runtime.get_l3_fill("r", "layer.0") == 10
+        with pytest.raises(RuntimeError, match="l3_fill=999 exceeds capacity"):
+            runtime.set_l3_fill("r", "layer.0", 999)
