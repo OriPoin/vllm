@@ -48,6 +48,10 @@ _REQUIRED_SCENARIO_KEYS = frozenset(
         "preemption_rebuild",
         "no_leak_after_batch",
         "inactive_layer_kv_preserved",
+        "forced_preemption",
+        "resource_reuse",
+        "cache_group_isolation",
+        "streaming_input",
     }
 )
 
