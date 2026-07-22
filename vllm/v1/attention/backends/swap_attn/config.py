@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SwapAttention configuration."""
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -16,6 +18,35 @@ CachePolicy = Literal[
     "full",
 ]
 VALID_POLICIES = frozenset({"passthrough", "l1_only", "l1_l2", "l1_l2_sink", "full"})
+
+_QWEN_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def parse_qwen_layer_index(layer_name: str) -> int | None:
+    match = _QWEN_LAYER_PATTERN.search(layer_name)
+    return int(match.group(1)) if match is not None else None
+
+
+def select_active_layer_names(
+    layer_names: Iterable[str],
+    config: "SwapAttentionConfig",
+    num_hidden_layers: int,
+) -> list[str]:
+    indexed: dict[int, str] = {}
+    for layer_name in layer_names:
+        layer_idx = parse_qwen_layer_index(layer_name)
+        if layer_idx is None or not config.is_active_layer(
+            layer_idx, num_hidden_layers
+        ):
+            continue
+        previous = indexed.get(layer_idx)
+        if previous is not None:
+            raise ValueError(
+                "SwapAttention: duplicate Qwen layer index "
+                f"{layer_idx}: {previous!r}, {layer_name!r}"
+            )
+        indexed[layer_idx] = layer_name
+    return [indexed[idx] for idx in sorted(indexed)]
 
 
 @dataclass(frozen=True)

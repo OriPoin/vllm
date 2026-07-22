@@ -277,6 +277,106 @@ class TestLayerIndexExtraction:
         assert m is None
 
 
+class TestParseQwenLayerIndex:
+    def test_parse_qwen_layer_index(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            parse_qwen_layer_index,
+        )
+
+        assert parse_qwen_layer_index("model.layers.4.self_attn.attn") == 4
+        assert parse_qwen_layer_index("model.layers.27.self_attn.attn") == 27
+        assert parse_qwen_layer_index("model.embed_tokens") is None
+
+    def test_parse_with_prefix(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            parse_qwen_layer_index,
+        )
+
+        assert (
+            parse_qwen_layer_index(
+                "language_model.model.layers.23.self_attn.attn"
+            )
+            == 23
+        )
+
+    def test_parse_double_digit(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            parse_qwen_layer_index,
+        )
+
+        assert (
+            parse_qwen_layer_index("model.layers.42.self_attn.attn") == 42
+        )
+
+    def test_parse_non_decoder_name(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            parse_qwen_layer_index,
+        )
+
+        assert parse_qwen_layer_index("model.lm_head") is None
+
+
+class TestSelectActiveLayerNames:
+    def test_default_active_layers_are_ordered_and_counted(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+            select_active_layer_names,
+        )
+
+        names = [
+            f"model.layers.{idx}.self_attn.attn" for idx in reversed(range(28))
+        ]
+        selected = select_active_layer_names(names, SwapAttentionConfig(), 28)
+        assert selected == [
+            f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
+        ]
+
+    def test_duplicate_active_layer_index_fails(self):
+        import pytest
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+            select_active_layer_names,
+        )
+
+        names = [
+            "model.layers.4.self_attn.attn",
+            "decoder.layers.4.self_attn.attn",
+        ]
+        with pytest.raises(ValueError, match="duplicate Qwen layer index 4"):
+            select_active_layer_names(names, SwapAttentionConfig(), 28)
+
+    def test_inactive_layers_filtered(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+            select_active_layer_names,
+        )
+
+        names = [
+            "model.layers.1.self_attn.attn",
+            "model.layers.5.self_attn.attn",
+            "model.embed_tokens",
+            "model.layers.10.self_attn.attn",
+        ]
+        selected = select_active_layer_names(names, SwapAttentionConfig(), 28)
+        assert selected == [
+            "model.layers.5.self_attn.attn",
+            "model.layers.10.self_attn.attn",
+        ]
+
+    def test_zero_active_layers(self):
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+            select_active_layer_names,
+        )
+
+        config = SwapAttentionConfig(start_layer=100, end_layer=-1)
+        names = [
+            f"model.layers.{idx}.self_attn.attn" for idx in range(28)
+        ]
+        selected = select_active_layer_names(names, config, 28)
+        assert selected == []
+
+
 class TestSpecOverrideOrdering:
     def test_override_called_before_sliding_window_checks(self):
         import vllm.model_executor.layers.attention.attention as attn_mod

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SwapAttention backend registration and metadata builder."""
 
-import re
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.v1.attention.backend import (
@@ -45,7 +44,10 @@ class SwapAttentionBackend(TritonAttentionBackend):
         layer: "Attention",
         vllm_config: "VllmConfig",
     ) -> "KVCacheSpec | None":
-        from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+            parse_qwen_layer_index,
+        )
         from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
         from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
@@ -54,10 +56,9 @@ class SwapAttentionBackend(TritonAttentionBackend):
             return None
 
         layer_name = layer.layer_name
-        m = re.search(r"layers\.(\d+)", layer_name)
-        if m is None:
+        layer_idx = parse_qwen_layer_index(layer_name)
+        if layer_idx is None:
             return None
-        layer_idx = int(m.group(1))
 
         num_hidden_layers = vllm_config.model_config.get_num_layers(
             vllm_config.parallel_config

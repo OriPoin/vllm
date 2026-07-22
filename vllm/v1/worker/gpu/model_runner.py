@@ -114,11 +114,15 @@ from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import KVBlockZeroer
 
-from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+from vllm.v1.attention.backends.swap_attn.config import (
+    SwapAttentionConfig,
+    select_active_layer_names,
+)
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
     SwapAttentionRuntime,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 logger = init_logger(__name__)
 
@@ -262,7 +266,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb = EPLBController(self.parallel_config, self.device)
 
         swap_config = SwapAttentionConfig.from_vllm_config(vllm_config)
-        if swap_config.policy != "passthrough":
+        if (
+            vllm_config.attention_config.backend == AttentionBackendEnum.SWAP_ATT
+            and swap_config.policy != "passthrough"
+        ):
             self.swapatt_runtime = SwapAttentionRuntime(
                 self.max_num_reqs, swap_config
             )
@@ -686,15 +693,65 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _init_swapatt_pool(self) -> None:
         assert self.swapatt_runtime is not None
-        active_layers = []
-        for name, layer in self.compilation_config.static_forward_context.items():
-            if not hasattr(layer, "get_attn_backend"):
+        assert hasattr(self, "vllm_config"), "vllm_config must be set before pool init"
+
+        from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
+
+        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
+        layer_names = list(
+            self.compilation_config.static_forward_context.keys()
+        )
+        num_hidden_layers = self.vllm_config.model_config.get_num_layers(
+            self.vllm_config.parallel_config
+        )
+        candidates = select_active_layer_names(
+            layer_names, swap_config, num_hidden_layers
+        )
+
+        active_layers: list[str] = []
+        for name in candidates:
+            layer = self.compilation_config.static_forward_context[name]
+            if not hasattr(layer, "get_kv_cache_spec"):
                 continue
-            if layer.get_attn_backend().get_name() == "swapatt":
-                active_layers.append(name)
+            spec = layer.get_kv_cache_spec(self.vllm_config)
+            if not isinstance(spec, SwapAttentionSpec):
+                continue
+            active_layers.append(name)
 
         if not active_layers:
-            return
+            if swap_config.policy == "passthrough":
+                return
+            raise RuntimeError(
+                "SwapAttention: zero active layers resolved by "
+                f"policy={swap_config.policy} "
+                f"start_layer={swap_config.start_layer} "
+                f"end_layer={swap_config.end_layer} "
+                f"num_hidden_layers={num_hidden_layers}"
+            )
+
+        expected_indices = {
+            idx
+            for idx in range(num_hidden_layers)
+            if swap_config.is_active_layer(idx, num_hidden_layers)
+        }
+        actual_indices: set[int] = set()
+        for name in active_layers:
+            from vllm.v1.attention.backends.swap_attn.config import (
+                parse_qwen_layer_index,
+            )
+            idx = parse_qwen_layer_index(name)
+            if idx is not None:
+                actual_indices.add(idx)
+
+        missing = expected_indices - actual_indices
+        extra = actual_indices - expected_indices
+        if missing or extra:
+            raise RuntimeError(
+                "SwapAttention: active layer mismatch. "
+                f"expected {sorted(expected_indices)}, "
+                f"got {sorted(actual_indices)}. "
+                f"missing={sorted(missing)}, extra={sorted(extra)}"
+            )
 
         first_layer = self.compilation_config.static_forward_context[
             active_layers[0]
