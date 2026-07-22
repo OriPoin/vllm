@@ -111,6 +111,9 @@ markers = [
     "split: run this test as part of a split",
     "distributed: run this test only in distributed GPU tests",
     "optional: optional tests that are automatically skipped, include --optional to run them",
+    "swapatt_e2e: real-model SwapAttention target test",
+    "swapatt_stress: repeated SwapAttention lifecycle or pressure test",
+    "swapatt_scenario(name): required P5.5 scenario key",
 ]
 
 [tool.ty.src]

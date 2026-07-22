@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""SwapAttention E2E shared helpers.
+
+Provides deterministic exact-length prompt generation, condition polling,
+snapshot collection, and a CLI for generating the checked-in seed fixture.
+"""
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from vllm.v1.metrics.reader import (
+    Counter,
+    Gauge,
+    Histogram,
+    Metric,
+    Vector,
+    get_metrics_snapshot,
+)
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[5]
+DEFAULT_MODEL_PATH = WORKSPACE_ROOT / "Model" / "Qwen3-0.6B"
+
+SEED_SIZE = 256
+SEED_MIN_ID = 1000
+
+_CACHED_SEED: list[int] | None = None
+
+
+def _load_tokenizer(model_path: Path | None = None):
+    from transformers import AutoTokenizer
+
+    path = model_path or DEFAULT_MODEL_PATH
+    return AutoTokenizer.from_pretrained(str(path), trust_remote_code=True)
+
+
+# ---------------------------------------------------------------------------
+#  Seed generation & verification
+# ---------------------------------------------------------------------------
+
+
+def _generate_seed_token_ids(tokenizer) -> list[int]:
+    special = set(tokenizer.all_special_ids)
+    ids = []
+    for i in range(tokenizer.vocab_size):
+        if i >= SEED_MIN_ID and i not in special:
+            ids.append(i)
+            if len(ids) >= SEED_SIZE:
+                break
+    if len(ids) < SEED_SIZE:
+        raise RuntimeError(
+            f"Only {len(ids)} seed candidates found; need {SEED_SIZE}"
+        )
+    return ids
+
+
+def _compute_tokenizer_sha256(model_path: Path) -> str:
+    tokenizer_json = (model_path / "tokenizer.json").read_bytes()
+    return hashlib.sha256(tokenizer_json).hexdigest()
+
+
+def _compute_payload_sha256(payload: dict) -> str:
+    pre = {k: v for k, v in payload.items() if k != "sha256"}
+    raw = json.dumps(pre, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def write_seed(output_path: Path) -> Path:
+    """Generate the seed fixture and write it atomically."""
+    model_path = DEFAULT_MODEL_PATH
+    tokenizer = _load_tokenizer(model_path)
+    token_ids = _generate_seed_token_ids(tokenizer)
+    tokenizer_sha256 = _compute_tokenizer_sha256(model_path)
+
+    payload = {
+        "model": "Qwen3-0.6B",
+        "tokenizer_sha256": tokenizer_sha256,
+        "token_ids": token_ids,
+    }
+    sha256 = _compute_payload_sha256(payload)
+    payload["sha256"] = sha256
+
+    tmp = output_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.rename(output_path)
+    return output_path
+
+
+def load_seed(model_path: Path | None = None) -> dict:
+    """Load and verify the checked-in seed fixture.
+
+    Raises ``AssertionError`` on any hash mismatch.
+    """
+    seed_path = Path(__file__).parent / "data" / "qwen3_prompt_seed.json"
+    data = json.loads(seed_path.read_text(encoding="utf-8"))
+
+    assert data["model"] == "Qwen3-0.6B", f"unexpected model: {data['model']}"
+
+    mp = model_path or DEFAULT_MODEL_PATH
+    expected_tok_sha = _compute_tokenizer_sha256(mp)
+    assert data["tokenizer_sha256"] == expected_tok_sha, (
+        f"tokenizer_sha256 mismatch: "
+        f"file={data['tokenizer_sha256']} "
+        f"computed={expected_tok_sha}"
+    )
+
+    expected_payload_sha = _compute_payload_sha256(data)
+    assert data["sha256"] == expected_payload_sha, (
+        f"sha256 mismatch: file={data['sha256']} computed={expected_payload_sha}"
+    )
+
+    assert len(data["token_ids"]) == SEED_SIZE
+    assert len(set(data["token_ids"])) == SEED_SIZE
+    for tid in data["token_ids"]:
+        assert isinstance(tid, int)
+        assert tid >= SEED_MIN_ID
+
+    return data
+
+
+def get_seed_token_ids(model_path: Path | None = None) -> list[int]:
+    """Return the 256 verified seed token IDs (cached)."""
+    global _CACHED_SEED
+    if _CACHED_SEED is not None:
+        return _CACHED_SEED
+    data = load_seed(model_path)
+    _CACHED_SEED = data["token_ids"]
+    return _CACHED_SEED
+
+
+# ---------------------------------------------------------------------------
+#  Exact-length prompts
+# ---------------------------------------------------------------------------
+
+_NON_SPECIAL_SEED: list[int] | None = None
+
+
+def _get_non_special_seed_entries() -> list[int]:
+    """Return seed entries guaranteed not to be special tokens."""
+    global _NON_SPECIAL_SEED
+    if _NON_SPECIAL_SEED is not None:
+        return _NON_SPECIAL_SEED
+    tokenizer = _load_tokenizer()
+    special = set(tokenizer.all_special_ids)
+    seed = get_seed_token_ids()
+    _NON_SPECIAL_SEED = [tid for tid in seed if tid not in special]
+    if len(_NON_SPECIAL_SEED) < 16:
+        raise RuntimeError(
+            f"Only {len(_NON_SPECIAL_SEED)} non-special seed entries"
+        )
+    return _NON_SPECIAL_SEED
+
+
+def exact_prompt_token_ids(
+    length: int, identity: int = 0
+) -> list[int]:
+    """Return a deterministic prompt of exactly *length* token IDs.
+
+    For ``identity=0`` the prompt repeats the verified seed. For nonzero
+    *identity* the final four tokens are replaced with four deterministic
+    non-special seed entries while preserving the length.
+
+    Args:
+        length: Desired prompt length in tokens.
+        identity: Ordinal modifier for prompt variance.
+
+    Returns:
+        A list of exactly *length* token IDs.
+    """
+    seed = get_seed_token_ids()
+    full_repeats = length // len(seed)
+    remainder = length % len(seed)
+    prompt = seed * full_repeats + seed[:remainder]
+
+    if identity != 0:
+        non_special = _get_non_special_seed_entries()
+        offset = (identity - 1) % (len(non_special) - 4)
+        replacements = non_special[offset : offset + 4]
+        prompt[-4:] = replacements
+
+    assert len(prompt) == length
+    return prompt
+
+
+# ---------------------------------------------------------------------------
+#  Condition wait
+# ---------------------------------------------------------------------------
+
+
+def wait_for_condition(
+    description: str,
+    probe,
+    predicate,
+    timeout_s: float = 600,
+) -> object:
+    """Poll *probe()* until *predicate(value)* is truthy.
+
+    Uses bounded exponential backoff from 10 ms to 250 ms. On timeout,
+    includes the last worker and metric snapshots in the assertion error.
+
+    Args:
+        description: Human-readable label for the waited-on condition.
+        probe: Zero-argument callable returning the subject.
+        predicate: Callable ``(probe_value) -> bool``.
+        timeout_s: Maximum wait time in seconds.
+
+    Returns:
+        The truthy *predicate* return value.
+    """
+    deadline = time.monotonic() + timeout_s
+    backoff = 0.01
+    last_value = None
+    last_worker = None
+    last_metrics = None
+    while time.monotonic() < deadline:
+        value = probe()
+        result = predicate(value)
+        if result:
+            return result
+        last_value = value
+        last_worker = worker_snapshot(None)
+        last_metrics = get_metrics_snapshot()
+        time.sleep(min(backoff, deadline - time.monotonic()))
+        backoff = min(backoff * 1.5, 0.250)
+    raise AssertionError(
+        f"Timed out waiting for condition: {description}\n"
+        f"last probe value: {last_value!r}\n"
+        f"last worker snapshot: {last_worker}\n"
+        f"last metric count: {len(last_metrics)}"
+    )
+
+
+# ---------------------------------------------------------------------------
+#  Snapshot helpers
+# ---------------------------------------------------------------------------
+
+
+def worker_snapshot(engine) -> dict[str, object] | None:
+    """Return the SwapAttention runtime snapshot from the engine's worker.
+
+    Returns ``None`` when no engine is available (pure-helper call).
+    """
+    if engine is None:
+        return None
+    try:
+        results = engine.llm_engine.collective_rpc(
+            "get_swap_attention_snapshot"
+        )
+        if results:
+            return results[0]
+        return None
+    except Exception:
+        return None
+
+
+def metric_snapshot(
+    name: str, labels: dict[str, str] | None = None
+) -> list[Metric]:
+    """Return Prometheus metrics matching *name* and optional *labels*."""
+    all_metrics = get_metrics_snapshot()
+    if labels is None:
+        return [m for m in all_metrics if m.name == name]
+    return [
+        m
+        for m in all_metrics
+        if m.name == name and all(m.labels.get(k) == v for k, v in labels.items())
+    ]
+
+
+# ---------------------------------------------------------------------------
+#  CLI: --write-seed
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--write-seed",
+        type=str,
+        help="Generate the seed fixture and write it to the given path.",
+    )
+    args = parser.parse_args()
+    if args.write_seed:
+        dest = write_seed(Path(args.write_seed))
+        print(f"Seed fixture written to {dest}")
+    else:
+        parser.print_usage()

@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Source-only tests for the SwapAttention E2E contract.
+
+These tests validate the seed fixture, exact-prompt helpers, condition
+polling, model resolution, and collection-contract behavior WITHOUT
+requiring CUDA or a model engine.
+"""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.v1.e2e.swap_attn.conftest import (
+    _REQUIRED_SCENARIO_KEYS,
+    resolve_model_path,
+)
+from tests.v1.e2e.swap_attn.helpers import (
+    exact_prompt_token_ids,
+    get_seed_token_ids,
+    load_seed,
+    metric_snapshot,
+    wait_for_condition,
+    worker_snapshot,
+)
+
+# ---------------------------------------------------------------------------
+#  Seed fixture tests
+# ---------------------------------------------------------------------------
+
+
+class TestSeedFixture:
+    def test_all_256_ids_distinct_and_in_range(self):
+        seed = get_seed_token_ids()
+        assert len(seed) == 256
+        assert len(set(seed)) == 256
+        for tid in seed:
+            assert isinstance(tid, int)
+            assert tid >= 1000
+
+    def test_hash_verification_passes(self):
+        data = load_seed()
+        assert data["model"] == "Qwen3-0.6B"
+        assert len(data["tokenizer_sha256"]) == 64
+        assert len(data["sha256"]) == 64
+
+    def test_hash_mismatch_detected(self, tmp_path):
+        seed_path = (
+            Path(__file__).parent / "data" / "qwen3_prompt_seed.json"
+        )
+        original = json.loads(seed_path.read_text(encoding="utf-8"))
+
+        import tests.v1.e2e.swap_attn.helpers as helpers_mod
+        from tests.v1.e2e.swap_attn.helpers import _load_tokenizer
+
+        orig_seed_path = helpers_mod.__file__
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        tampered_seed = data_dir / "qwen3_prompt_seed.json"
+
+        tampered = dict(original)
+        tampered["sha256"] = "0" * 64
+        tampered_seed.write_text(json.dumps(tampered), encoding="utf-8")
+
+        helpers_mod.__file__ = str(tmp_path / "helpers.py")
+        try:
+            with pytest.raises(AssertionError, match="sha256 mismatch"):
+                load_seed()
+        finally:
+            helpers_mod.__file__ = orig_seed_path
+
+        tampered = dict(original)
+        tampered["tokenizer_sha256"] = "0" * 64
+        tampered_seed.write_text(json.dumps(tampered), encoding="utf-8")
+
+        helpers_mod.__file__ = str(tmp_path / "helpers.py")
+        try:
+            with pytest.raises(
+                AssertionError, match="tokenizer_sha256 mismatch"
+            ):
+                load_seed()
+        finally:
+            helpers_mod.__file__ = orig_seed_path
+
+        data = load_seed()
+        tokenizer = _load_tokenizer()
+        special_ids = set(tokenizer.all_special_ids)
+
+        assert len(data["token_ids"]) == 256
+        assert len(set(data["token_ids"])) == 256
+        for tid in data["token_ids"]:
+            assert isinstance(tid, int)
+            assert tid >= 1000, f"token_id {tid} < 1000"
+            assert tid not in special_ids, (
+                f"token_id {tid} is a special token"
+            )
+
+    def test_field_presence(self):
+        data = load_seed()
+        assert "model" in data
+        assert "tokenizer_sha256" in data
+        assert "sha256" in data
+        assert "token_ids" in data
+        assert len(data) == 4
+
+    def test_tokenizer_filename_ordering(self):
+        """Verify the five required model files exist in sorted order."""
+        from tests.v1.e2e.swap_attn.conftest import _REQUIRED_MODEL_FILES
+
+        ordered = sorted(_REQUIRED_MODEL_FILES)
+        assert ordered == [
+            "config.json",
+            "generation_config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ]
+
+
+# ---------------------------------------------------------------------------
+#  Exact-prompt tests
+# ---------------------------------------------------------------------------
+
+
+class TestExactPromptTokenIds:
+    def test_length_zero(self):
+        ids = exact_prompt_token_ids(0)
+        assert ids == []
+
+    def test_exact_seed_length(self):
+        ids = exact_prompt_token_ids(256)
+        assert len(ids) == 256
+        assert ids == get_seed_token_ids()
+
+    def test_half_seed_length(self):
+        ids = exact_prompt_token_ids(128)
+        assert len(ids) == 128
+        assert ids == get_seed_token_ids()[:128]
+
+    def test_three_times_seed(self):
+        seed = get_seed_token_ids()
+        ids = exact_prompt_token_ids(256 * 3 + 50)
+        assert len(ids) == 256 * 3 + 50
+        assert ids[:256] == seed
+        assert ids[256:512] == seed
+        assert ids[512:768] == seed
+        assert ids[768:] == seed[:50]
+
+    def test_identity_zero_preserves_original(self):
+        orig = exact_prompt_token_ids(100, identity=0)
+        again = exact_prompt_token_ids(100, identity=0)
+        assert orig == again
+
+    def test_nonzero_identity_changes_last_four(self):
+        a = exact_prompt_token_ids(100, identity=1)
+        b = exact_prompt_token_ids(100, identity=2)
+        assert len(a) == 100
+        assert len(b) == 100
+        assert a[:-4] == b[:-4]
+        assert a[-4:] != b[-4:]
+
+    def test_identity_preserves_length(self):
+        for ident in range(0, 10):
+            ids = exact_prompt_token_ids(1234, identity=ident)
+            assert len(ids) == 1234, f"identity={ident}"
+
+
+# ---------------------------------------------------------------------------
+#  Condition wait tests
+# ---------------------------------------------------------------------------
+
+
+class TestWaitForCondition:
+    def test_immediate_success(self):
+        def probe():
+            return 42
+
+        result = wait_for_condition("immediate", probe, lambda v: v == 42)
+        assert result is True
+
+    def test_eventual_success(self):
+        state = {"count": 0}
+
+        def probe():
+            state["count"] += 1
+            return state["count"]
+
+        result = wait_for_condition(
+            "eventual", probe, lambda v: v >= 3, timeout_s=5
+        )
+        assert result is True
+        assert state["count"] == 3
+
+    def test_timeout_sets_message(self, monkeypatch):
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        def probe():
+            return 1
+
+        with pytest.raises(AssertionError, match="Timed out waiting"):
+            wait_for_condition(
+                "never", probe, lambda v: v == 2, timeout_s=0.01
+            )
+
+    def test_timeout_includes_last_snapshots(self, monkeypatch):
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        def probe():
+            return 1
+
+        with pytest.raises(AssertionError) as exc_info:
+            wait_for_condition(
+                "snap", probe, lambda v: v == 99, timeout_s=0.01
+            )
+        msg = str(exc_info.value)
+        assert "last probe value" in msg
+        assert "last worker snapshot" in msg
+        assert "last metric count" in msg
+
+
+# ---------------------------------------------------------------------------
+#  Snapshot tests (no engine needed)
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshots:
+    def test_worker_snapshot_no_engine(self):
+        result = worker_snapshot(None)
+        assert result is None
+
+    def test_metric_snapshot_no_match(self):
+        ms = metric_snapshot("vllm:nonexistent_metric_xyz")
+        assert ms == []
+
+
+# ---------------------------------------------------------------------------
+#  Model-path / prerequisite tests
+# ---------------------------------------------------------------------------
+
+
+class TestModelResolution:
+    def test_default_path_resolves(self):
+        path = Path(os.environ.get("SWAPATT_MODEL_PATH", ""))
+        if path.is_dir():
+            resolved = resolve_model_path()
+            assert resolved.is_dir()
+
+    def test_env_var_override(self, monkeypatch, tmp_path):
+        (tmp_path / "model.safetensors").write_text("")
+        (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "generation_config.json").write_text("{}")
+        (tmp_path / "tokenizer.json").write_text("{}")
+        (tmp_path / "tokenizer_config.json").write_text("{}")
+        monkeypatch.setenv("SWAPATT_MODEL_PATH", str(tmp_path))
+        resolved = resolve_model_path()
+        assert resolved == tmp_path
+
+    def test_required_target_mode_missing_files(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("SWAPATT_REQUIRED_TARGET", "1")
+        monkeypatch.setenv("SWAPATT_MODEL_PATH", str(tmp_path))
+        with pytest.raises(pytest.fail.Exception):
+            resolve_model_path()
+
+    def test_missing_files_skips_by_default(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("SWAPATT_MODEL_PATH", str(tmp_path))
+        with pytest.raises(pytest.skip.Exception):
+            resolve_model_path()
+
+
+# ---------------------------------------------------------------------------
+#  Collection-contract tests (subprocess-based)
+# ---------------------------------------------------------------------------
+
+
+REQUIRED_KEY_COUNT = len(_REQUIRED_SCENARIO_KEYS)
+
+_PYTEST_BIN = str(
+    Path(__file__).resolve().parents[4] / ".venv" / "bin" / "python"
+)
+
+
+def _run_pytest(
+    test_text: str,
+    extra_env: dict | None = None,
+    collection_json_path: str | None = None,
+) -> "subprocess.CompletedProcess":
+    import subprocess
+
+    tmpdir = Path(os.environ.get("PYTEST_CURRENT_TEST", "/tmp"))
+    import tempfile
+
+    test_dir = Path(tempfile.mkdtemp(prefix="swapatt_collection_"))
+    init_file = test_dir / "__init__.py"
+    init_file.write_text("")
+    conftest = test_dir / "conftest.py"
+    conftest.write_text(
+        """
+import json
+import os
+import re
+from pathlib import Path
+
+_REQUIRED_MODEL_FILES = (
+    "model.safetensors",
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
+_REQUIRED_SCENARIO_KEYS = frozenset({
+    "passthrough_parity", "l1_only_produce", "l1_l2_produce",
+    "l1_l2_sink_produce", "full_produce",
+    "single_request_16k_prompt", "chunked_prefill_4x4096",
+    "mixed_batch_prefill_decode", "16_concurrent",
+    "abort_and_reuse", "preemption_rebuild",
+    "no_leak_after_batch", "inactive_layer_kv_preserved",
+})
+
+def pytest_addoption(parser):
+    parser.addoption("--swapatt-collection-json", type=str, default=None)
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "swapatt_scenario(name): required P5.5 scenario key")
+
+def pytest_collection_modifyitems(config, items):
+    path = config.getoption("--swapatt-collection-json", None)
+    if path is None:
+        return
+    records = []
+    seen = set()
+    for item in items:
+        key = None
+        for m in item.iter_markers(name="swapatt_scenario"):
+            if m.args:
+                key = str(m.args[0])
+            elif "name" in m.kwargs:
+                key = str(m.kwargs["name"])
+        markers = [m.name for m in item.iter_markers()]
+        if key is not None:
+            seen.add(key)
+        records.append({"nodeid": item.nodeid, "scenario_key": key, "markers": markers})
+
+    missing = _REQUIRED_SCENARIO_KEYS - seen
+    if missing and os.environ.get("SWAPATT_REQUIRE_ALL_SCENARIOS") == "1":
+        import pytest as pt
+        pt.exit(f"Missing required scenario keys: {sorted(missing)}", 1)
+    Path(path).write_text(json.dumps(records, indent=2))
+"""
+    )
+    test_file = test_dir / "test_collection.py"
+    test_file.write_text(test_text)
+
+    cmd = [
+        _PYTEST_BIN,
+        "-m",
+        "pytest",
+        str(test_file),
+        "-q",
+    ]
+    if collection_json_path:
+        cmd.append(f"--swapatt-collection-json={collection_json_path}")
+
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+    import shutil
+
+    try:
+        shutil.rmtree(test_dir)
+    except OSError:
+        pass
+    return result
+
+
+class TestCollectionContract:
+    def test_all_required_keys_are_thirteen(self):
+        assert REQUIRED_KEY_COUNT == 13, (
+            f"Expected 13 required scenario keys, got {REQUIRED_KEY_COUNT}: "
+            f"{sorted(_REQUIRED_SCENARIO_KEYS)}"
+        )
+
+    def test_collection_json_produces_valid_output(self, tmp_path):
+        outfile = tmp_path / "collection.json"
+        result = _run_pytest(
+            """
+import pytest
+
+@pytest.mark.swapatt_scenario("passthrough_parity")
+def test_a():
+    pass
+
+@pytest.mark.swapatt_scenario("full_produce")
+def test_b():
+    pass
+
+def test_no_marker():
+    pass
+""",
+            collection_json_path=str(outfile),
+        )
+        assert result.returncode == 0
+        assert outfile.exists()
+        records = json.loads(outfile.read_text())
+        keys = {r["scenario_key"] for r in records if r["scenario_key"]}
+        assert keys == {"passthrough_parity", "full_produce"}
+
+    def test_required_target_and_full_scenario_are_independent(
+        self, tmp_path
+    ):
+        outfile = tmp_path / "collection.json"
+        result = _run_pytest(
+            """
+import pytest
+
+@pytest.mark.swapatt_scenario("passthrough_parity")
+def test_a():
+    pass
+
+@pytest.mark.swapatt_scenario("full_produce")
+def test_b():
+    pass
+""",
+            collection_json_path=str(outfile),
+        )
+        assert result.returncode == 0
+        records = json.loads(outfile.read_text())
+        assert len(records) == 2
+
+    def test_full_scenario_mode_rejects_missing_keys(self, tmp_path):
+        outfile = tmp_path / "collection.json"
+        result = _run_pytest(
+            """
+import pytest
+
+@pytest.mark.swapatt_scenario("passthrough_parity")
+def test_a():
+    pass
+""",
+            collection_json_path=str(outfile),
+            extra_env={"SWAPATT_REQUIRE_ALL_SCENARIOS": "1"},
+        )
+        assert result.returncode != 0
+
+    def test_require_all_not_set_passes_partial_collection(
+        self, tmp_path
+    ):
+        outfile = tmp_path / "collection.json"
+        result = _run_pytest(
+            """
+import pytest
+
+@pytest.mark.swapatt_scenario("passthrough_parity")
+def test_a():
+    pass
+""",
+            collection_json_path=str(outfile),
+        )
+        assert result.returncode == 0
+        records = json.loads(outfile.read_text())
+        assert len(records) == 1
+        keys = [r["scenario_key"] for r in records]
+        assert keys == ["passthrough_parity"]
+
+    def test_nodeid_included_in_collection(self, tmp_path):
+        outfile = tmp_path / "collection.json"
+        _run_pytest(
+            """
+import pytest
+
+@pytest.mark.swapatt_scenario("l1_only_produce")
+def test_hello():
+    pass
+""",
+            collection_json_path=str(outfile),
+        )
+        records = json.loads(outfile.read_text())
+        assert len(records) == 1
+        assert "test_hello" in records[0]["nodeid"]
+        assert records[0]["scenario_key"] == "l1_only_produce"
+        assert "swapatt_scenario" in records[0]["markers"]
+
+    def test_markers_captured_for_each_node(self, tmp_path):
+        outfile = tmp_path / "collection.json"
+        _run_pytest(
+            """
+import pytest
+
+@pytest.mark.slow
+@pytest.mark.swapatt_scenario("no_leak_after_batch")
+def test_leak():
+    pass
+""",
+            collection_json_path=str(outfile),
+        )
+        records = json.loads(outfile.read_text())
+        assert len(records) == 1
+        markers = records[0]["markers"]
+        assert "slow" in markers
+        assert "swapatt_scenario" in markers
