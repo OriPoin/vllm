@@ -21,6 +21,22 @@ class SwapAttentionPhase(Enum):
     INVALID = auto()
 
 
+@dataclass
+class SwapAttentionRuntimeCounters:
+    requests_added: int = 0
+    requests_removed: int = 0
+    compressions_completed: int = 0
+    request_restarts: int = 0
+    mixed_prefill_decode_steps: int = 0
+    bootstrap_layer_calls: int = 0
+    compact_decode_layer_calls: int = 0
+    native_full_attn_layer_calls: int = 0
+    l3_score_checks: int = 0
+    l3_triggered_rebalances: int = 0
+    l3_h2d_bytes: int = 0
+    l3_d2h_bytes: int = 0
+
+
 @dataclass(frozen=True)
 class SwapAttentionBatchContext:
     req_ids: tuple[str, ...]
@@ -43,7 +59,12 @@ class SwapAttentionLayerState:
 
 
 class SwapAttentionRuntime:
-    def __init__(self, max_num_reqs: int, config: SwapAttentionConfig):
+    def __init__(
+        self,
+        max_num_reqs: int,
+        config: SwapAttentionConfig,
+        metrics_enabled: bool = False,
+    ):
         self._max_num_reqs = max_num_reqs
         self._config = config
         self._req_id_to_slot: dict[str, tuple[int, int]] = {}
@@ -57,6 +78,11 @@ class SwapAttentionRuntime:
         self._phases: torch.Tensor = torch.full(
             (max_num_reqs,), SwapAttentionPhase.PREFILLING.value, dtype=torch.int32
         )
+        self._metrics_enabled = metrics_enabled
+        self._counters = SwapAttentionRuntimeCounters()
+        self._last_processed_tokens: list[int] = [0] * max_num_reqs
+        self._pending_restarts: dict[str, None] = {}
+        self._peak_active_slots: int = 0
 
     def initialize_pool(
         self,
@@ -136,15 +162,28 @@ class SwapAttentionRuntime:
             raise RuntimeError(
                 f"SwapAttention runtime: no free slots (max {self._max_num_reqs})"
             )
+        if req_id in self._pending_restarts:
+            del self._pending_restarts[req_id]
+            self.increment_counter("request_restarts")
         slot = self._free_slots.pop()
         self._req_id_to_slot[req_id] = (slot, 0)
+        active = len(self._req_id_to_slot)
+        if active > self._peak_active_slots:
+            self._peak_active_slots = active
+        self.increment_counter("requests_added")
 
-    def remove_request(self, req_id: str) -> None:
+    def remove_request(
+        self, req_id: str, *, preempted: bool = False
+    ) -> None:
+        self._pending_restarts.pop(req_id, None)
+        if preempted:
+            self._remember_pending_restart(req_id)
         entry = self._req_id_to_slot.pop(req_id, None)
         if entry is None:
             return
         slot, _gen = entry
         self._free_slots.append(slot)
+        self._last_processed_tokens[slot] = 0
 
         for marks_dict in (self._step_layer_ready, self._step_layer_compressed):
             for layer_marks in marks_dict.values():
@@ -166,6 +205,7 @@ class SwapAttentionRuntime:
                 self._pools[key][:, slot] = 0
         if "l3_staging" in self._pools:
             self._pools["l3_staging"][slot].zero_()
+        self.increment_counter("requests_removed")
 
     def get_layer_state(
         self, req_id: str, layer_name: str
@@ -310,10 +350,29 @@ class SwapAttentionRuntime:
     # Step management
     # ------------------------------------------------------------------
 
+    def _remember_pending_restart(self, req_id: str) -> None:
+        self._pending_restarts.pop(req_id, None)
+        self._pending_restarts[req_id] = None
+        while len(self._pending_restarts) > self._max_num_reqs:
+            del self._pending_restarts[next(iter(self._pending_restarts))]
+
+    def increment_counter(
+        self, name: str, value: int = 1
+    ) -> None:
+        if not self._metrics_enabled:
+            return
+        current = getattr(self._counters, name, None)
+        if current is not None:
+            setattr(self._counters, name, current + value)
+
     def begin_step(self, batch: SwapAttentionBatchContext) -> None:
         if self._batch_ctx is not None:
             raise RuntimeError("SwapAttention: nested begin_step transaction")
         self._batch_ctx = batch
+        has_prefill = any(bool(v) for v in batch.is_prefilling)
+        has_decode = any(not bool(v) for v in batch.is_prefilling)
+        if has_prefill and has_decode:
+            self.increment_counter("mixed_prefill_decode_steps")
 
     def _require_current_step_request(
         self, req_id: str, layer_name: str
@@ -470,6 +529,16 @@ class SwapAttentionRuntime:
         compressed_req_ids = [
             slot_to_req[slot] for slot in sorted(compressed_slots)
         ]
+
+        for i, req_id in enumerate(self._batch_ctx.req_ids):
+            entry = self._req_id_to_slot.get(req_id)
+            if entry is not None:
+                slot, _generation = entry
+                self._last_processed_tokens[slot] = int(
+                    self._batch_ctx.num_computed_tokens[i]
+                    + self._batch_ctx.num_scheduled_tokens[i]
+                )
+        self.increment_counter("compressions_completed", len(compressed_req_ids))
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
         self._batch_ctx = None
@@ -485,6 +554,92 @@ class SwapAttentionRuntime:
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
         self._batch_ctx = None
+
+    def snapshot(self) -> dict[str, object]:
+        active_layer_indices = sorted(self._layer_idx.values())
+        gpu_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in self._pools.values()
+            if tensor.device.type == "cuda"
+        )
+        cpu_pinned_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in self._pools.values()
+            if tensor.device.type == "cpu" and tensor.is_pinned()
+        )
+        phase_counts: dict[str, int] = {}
+        for slot in range(self._max_num_reqs):
+            val = int(self._phases[slot].item())
+            name = SwapAttentionPhase(val).name.lower()
+            phase_counts[name] = phase_counts.get(name, 0) + 1
+        return {
+            "pool_initialized": self.is_allocated,
+            "active_layer_indices": active_layer_indices,
+            "active_layer_count": len(active_layer_indices),
+            "slot_capacity": self._max_num_reqs,
+            "active_slots": len(self._req_id_to_slot),
+            "peak_active_slots": self._peak_active_slots,
+            "prefilling_slots": phase_counts.get("prefilling", 0),
+            "ready_slots": phase_counts.get("ready", 0),
+            "compressed_slots": phase_counts.get("compressed", 0),
+            "gpu_compact_pool_bytes": gpu_bytes,
+            "cpu_pinned_pool_bytes": cpu_pinned_bytes,
+            "counters": (
+                {
+                    "requests_added": self._counters.requests_added,
+                    "requests_removed": self._counters.requests_removed,
+                    "compressions_completed": self._counters.compressions_completed,
+                    "request_restarts": self._counters.request_restarts,
+                    "mixed_prefill_decode_steps": self._counters.mixed_prefill_decode_steps,
+                    "bootstrap_layer_calls": self._counters.bootstrap_layer_calls,
+                    "compact_decode_layer_calls": self._counters.compact_decode_layer_calls,
+                    "native_full_attn_layer_calls": self._counters.native_full_attn_layer_calls,
+                    "l3_score_checks": self._counters.l3_score_checks,
+                    "l3_triggered_rebalances": self._counters.l3_triggered_rebalances,
+                    "l3_h2d_bytes": self._counters.l3_h2d_bytes,
+                    "l3_d2h_bytes": self._counters.l3_d2h_bytes,
+                }
+                if self._metrics_enabled
+                else None
+            ),
+        }
+
+    def request_snapshot(
+        self, req_id: str
+    ) -> dict[str, object]:
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise RuntimeError(
+                f"SwapAttention: no state for req_id={req_id}"
+            )
+        slot, _gen = entry
+        phase = SwapAttentionPhase(int(self._phases[slot].item())).name
+        snapshot: dict[str, object] = {
+            "phase": phase,
+            "last_processed_tokens": self._last_processed_tokens[slot],
+        }
+        for name, li in self._layer_idx.items():
+            l1_fill = (
+                int(self._pools["l1_fill"][li, slot].item())
+                if "l1_fill" in self._pools
+                else 0
+            )
+            l2_fill = (
+                int(self._pools["l2_fill"][li, slot].item())
+                if "l2_fill" in self._pools
+                else 0
+            )
+            l3_fill = (
+                int(self._pools["l3_fill"][li, slot].item())
+                if "l3_fill" in self._pools
+                else 0
+            )
+            snapshot[f"fills.{name}"] = {
+                "l1": l1_fill,
+                "l2": l2_fill,
+                "l3": l3_fill,
+            }
+        return snapshot
 
     # ------------------------------------------------------------------
     # L3 accessors

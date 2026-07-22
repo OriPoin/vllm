@@ -36,9 +36,11 @@ def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
     return config
 
 
-def _make_runtime(max_num_reqs: int = 16, policy: str = "full") -> SwapAttentionRuntime:
+def _make_runtime(
+    max_num_reqs: int = 16, policy: str = "full", metrics_enabled: bool = False
+) -> SwapAttentionRuntime:
     config = _make_config(policy=policy)
-    return SwapAttentionRuntime(max_num_reqs, config)
+    return SwapAttentionRuntime(max_num_reqs, config, metrics_enabled=metrics_enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -717,3 +719,139 @@ class TestFillValidation:
         assert runtime.get_l3_fill("r", "layer.0") == 10
         with pytest.raises(RuntimeError, match="l3_fill=999 exceeds capacity"):
             runtime.set_l3_fill("r", "layer.0", 999)
+
+
+# ---------------------------------------------------------------------------
+# Snapshot tests
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshot:
+    def test_snapshot_structural_fields_are_always_available(self):
+        runtime = _make_runtime(max_num_reqs=8, policy="l1_l2")
+        runtime.initialize_pool(
+            ["layer_0", "layer_1"],
+            kv_heads=4,
+            head_dim=64,
+            q_heads=8,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        runtime._layer_names = ["layer_0", "layer_1"]
+        runtime._layer_idx = {"layer_0": 0, "layer_1": 1}
+        runtime.add_request("req_0")
+        runtime.add_request("req_1")
+
+        snapshot = runtime.snapshot()
+        assert snapshot["pool_initialized"] is True
+        assert snapshot["active_layer_indices"] == [0, 1]
+        assert snapshot["gpu_compact_pool_bytes"] >= 0
+        assert snapshot["cpu_pinned_pool_bytes"] >= 0
+        assert snapshot["counters"] is None
+
+    def test_snapshot_counters_are_monotonic(self):
+        runtime = _make_runtime(max_num_reqs=8, policy="l1_only", metrics_enabled=True)
+        before = runtime.snapshot()["counters"]
+        assert before is not None
+        runtime.add_request("r")
+        runtime.remove_request("r")
+        after = runtime.snapshot()["counters"]
+        assert after["requests_added"] - before["requests_added"] == 1
+        assert after["requests_removed"] - before["requests_removed"] == 1
+
+    def test_snapshot_without_pool(self):
+        runtime = _make_runtime(max_num_reqs=4)
+        snapshot = runtime.snapshot()
+        assert snapshot["pool_initialized"] is False
+        assert snapshot["active_layer_indices"] == []
+        assert snapshot["gpu_compact_pool_bytes"] == 0
+
+    def test_request_snapshot_includes_fills(self):
+        runtime = _make_runtime(max_num_reqs=8, policy="full")
+        runtime.initialize_pool(
+            ["layer_0", "layer_1"],
+            kv_heads=4,
+            head_dim=64,
+            q_heads=8,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        runtime._layer_names = ["layer_0", "layer_1"]
+        runtime._layer_idx = {"layer_0": 0, "layer_1": 1}
+        runtime.add_request("req_0")
+        runtime.set_l1_fill("req_0", "layer_0", 10)
+        runtime.set_l2_fill("req_0", "layer_0", 20)
+        runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
+
+        snap = runtime.request_snapshot("req_0")
+        assert snap["phase"] == "COMPRESSED"
+        assert snap["last_processed_tokens"] == 0
+        assert snap["fills.layer_0"]["l1"] == 10
+        assert snap["fills.layer_0"]["l2"] == 20
+
+    def test_last_processed_tokens_tracked_in_finish_step(self):
+        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
+        runtime._layer_names = ["L0", "L1"]
+        runtime._layer_idx = {"L0": 0, "L1": 1}
+        runtime.add_request("req_a")
+        runtime.add_request("req_b")
+        runtime.set_phase("req_a", SwapAttentionPhase.READY)
+        runtime.set_phase("req_b", SwapAttentionPhase.READY)
+
+        batch = SwapAttentionBatchContext(
+            req_ids=("req_a", "req_b"),
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            num_scheduled_tokens=np.full(2, 1, dtype=np.int32),
+            num_computed_tokens=np.array([50, 80], dtype=np.int32),
+            prefill_lens=np.full(2, 100, dtype=np.int32),
+            is_prefilling=np.full(2, False),
+            runtime=runtime,
+        )
+        runtime.begin_step(batch)
+        runtime.mark_layer_compressed("req_a", "L0")
+        runtime.mark_layer_compressed("req_a", "L1")
+        runtime.mark_layer_compressed("req_b", "L0")
+        runtime.mark_layer_compressed("req_b", "L1")
+        runtime.finish_step()
+
+        snap_a = runtime.request_snapshot("req_a")
+        assert snap_a["last_processed_tokens"] == 51
+        snap_b = runtime.request_snapshot("req_b")
+        assert snap_b["last_processed_tokens"] == 81
+
+    def test_pending_restart_detected_on_readd(self):
+        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
+        runtime.add_request("req_p")
+        runtime.remove_request("req_p", preempted=True)
+        before = runtime.snapshot()["counters"]["request_restarts"]
+        runtime.add_request("req_p")
+        after = runtime.snapshot()["counters"]["request_restarts"]
+        assert after - before == 1
+
+    def test_last_processed_tokens_cleared_on_remove(self):
+        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        runtime.add_request("r")
+        runtime.set_phase("r", SwapAttentionPhase.READY)
+
+        batch = SwapAttentionBatchContext(
+            req_ids=("r",),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            num_scheduled_tokens=np.array([1], dtype=np.int32),
+            num_computed_tokens=np.array([10], dtype=np.int32),
+            prefill_lens=np.array([20], dtype=np.int32),
+            is_prefilling=np.array([False]),
+            runtime=runtime,
+        )
+        runtime.begin_step(batch)
+        runtime.mark_layer_compressed("r", "L0")
+        runtime.finish_step()
+
+        snap = runtime.request_snapshot("r")
+        assert snap["last_processed_tokens"] == 11
+
+        runtime.remove_request("r")
+        runtime.add_request("r")
+        snap2 = runtime.request_snapshot("r")
+        assert snap2["last_processed_tokens"] == 0

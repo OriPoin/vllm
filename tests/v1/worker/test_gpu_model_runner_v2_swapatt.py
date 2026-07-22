@@ -621,3 +621,179 @@ def _phase(name: str):
         SwapAttentionPhase,
     )
     return getattr(SwapAttentionPhase, name)
+
+
+# ---------------------------------------------------------------------------
+# Finish requests with preemption
+# ---------------------------------------------------------------------------
+
+
+class TestFinishRequestsPreemption:
+    def test_finish_requests_passes_preempted_flag(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.swapatt_runtime._layer_names = ["L0"]
+        runner.swapatt_runtime._layer_idx = {"L0": 0}
+
+        runner._remove_request = lambda req_id: True
+
+        runner.swapatt_runtime.add_request("req_0")
+        runner.swapatt_runtime.add_request("req_1")
+
+        preemptive_remove_calls: list[tuple[str, bool]] = []
+        orig_remove = runner.swapatt_runtime.remove_request
+
+        def track_remove(req_id, *, preempted=False):
+            preemptive_remove_calls.append((req_id, preempted))
+            return orig_remove(req_id, preempted=preempted)
+
+        runner.swapatt_runtime.remove_request = track_remove
+
+        scheduler_output = SimpleNamespace(
+            finished_req_ids={"req_0"},
+            preempted_req_ids={"req_1"},
+        )
+        runner.finish_requests(scheduler_output)
+
+        assert ("req_0", False) in preemptive_remove_calls
+        assert ("req_1", True) in preemptive_remove_calls
+
+    def test_finish_requests_preempted_added_is_restart(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.swapatt_runtime._metrics_enabled = True
+
+        runner._remove_request = lambda req_id: True
+
+        runner.swapatt_runtime.add_request("req_pre")
+
+        scheduler_output = SimpleNamespace(
+            finished_req_ids=set(),
+            preempted_req_ids={"req_pre"},
+        )
+        runner.finish_requests(scheduler_output)
+
+        assert not runner.swapatt_runtime.has_request("req_pre")
+        assert runner.swapatt_runtime._counters.request_restarts == 0
+
+        runner.swapatt_runtime.add_request("req_pre")
+        assert runner.swapatt_runtime._counters.request_restarts == 1
+
+
+# ---------------------------------------------------------------------------
+# Capacity snapshot tests
+# ---------------------------------------------------------------------------
+
+
+class TestCapacitySnapshot:
+    def test_capacity_snapshot_includes_kv_layout(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.model_memory_usage = 1000000
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+
+        from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
+        from vllm.v1.kv_cache_interface import (
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            KVCacheTensor,
+        )
+
+        from vllm.v1.kv_cache_interface import KVQuantMode
+
+        spec = SwapAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=64,
+            head_size_v=64,
+            dtype=torch.float16,
+            kv_quant_mode=KVQuantMode.NONE,
+            l1_budget=128,
+        )
+        group = KVCacheGroupSpec(
+            layer_names=["L0"],
+            kv_cache_spec=spec,
+        )
+        runner.kv_cache_config = KVCacheConfig(
+            num_blocks=100,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=100 * 16 * 2 * 64 * 2,
+                    shared_by=["L0"],
+                ),
+            ],
+            kv_cache_groups=[group],
+        )
+
+        snap = runner.get_swap_attention_capacity_snapshot()
+        assert snap["model_memory_bytes"] == 1000000
+        assert snap["paged_kv_tensor_bytes"] == 100 * 16 * 2 * 64 * 2
+        assert snap["paged_kv_blocks"] == 100
+        assert "torch_allocated_bytes" in snap
+        assert "torch_reserved_bytes" in snap
+        assert "torch_max_allocated_bytes" in snap
+        assert len(snap["kv_cache_groups"]) == 1
+        assert snap["kv_cache_groups"][0]["layer_count"] == 1
+
+    def test_capacity_snapshot_swap_attention_none(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.model_memory_usage = 500000
+        runner.swapatt_runtime = None
+
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+
+        spec = SimpleNamespace(block_size=16, page_size_bytes=16 * 2 * 64 * 2)
+        group = KVCacheGroupSpec(layer_names=["L0"], kv_cache_spec=spec)
+        runner.kv_cache_config = KVCacheConfig(
+            num_blocks=50,
+            kv_cache_tensors=[
+                KVCacheTensor(size=50 * 16 * 2 * 64 * 2, shared_by=["L0"]),
+            ],
+            kv_cache_groups=[group],
+        )
+
+        snap = runner.get_swap_attention_capacity_snapshot()
+        assert snap["model_memory_bytes"] == 500000
+        assert snap["compact_gpu_bytes"] == 0
+        assert snap["compact_cpu_pinned_bytes"] == 0
+        assert snap["swap_attention"] is None

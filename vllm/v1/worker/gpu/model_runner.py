@@ -271,7 +271,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and swap_config.policy != "passthrough"
         ):
             self.swapatt_runtime = SwapAttentionRuntime(
-                self.max_num_reqs, swap_config
+                self.max_num_reqs,
+                swap_config,
+                metrics_enabled=(
+                    vllm_config.observability_config.swap_attention_metrics
+                ),
             )
             self._swapatt_pool_initialized = False
         else:
@@ -852,11 +856,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         finished_req_ids = scheduler_output.finished_req_ids
         preempted_req_ids = scheduler_output.preempted_req_ids
-        if preempted_req_ids:
-            finished_req_ids = finished_req_ids.union(preempted_req_ids)
-        for req_id in finished_req_ids:
+        for req_id in finished_req_ids | preempted_req_ids:
             if self.swapatt_runtime is not None:
-                self.swapatt_runtime.remove_request(req_id)
+                self.swapatt_runtime.remove_request(
+                    req_id, preempted=req_id in preempted_req_ids
+                )
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
@@ -1680,6 +1684,71 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.postprocess_num_computed_tokens(input_batch)
         return async_output
+
+    def _swap_attention_kv_layout_groups(
+        self,
+    ) -> list[dict[str, object]]:
+        if not hasattr(self, "kv_cache_config"):
+            return []
+        from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
+
+        groups: list[dict[str, object]] = []
+        for group in self.kv_cache_config.kv_cache_groups:
+            groups.append({
+                "kind": get_kv_cache_spec_kind(group.kv_cache_spec).value,
+                "spec_class": group.kv_cache_spec.__class__.__name__,
+                "block_size": group.kv_cache_spec.block_size,
+                "page_size_bytes": group.kv_cache_spec.page_size_bytes,
+                "layer_count": len(group.layer_names),
+            })
+        return groups
+
+    def get_swap_attention_capacity_snapshot(
+        self,
+    ) -> dict[str, object]:
+        runtime = (
+            self.swapatt_runtime.snapshot()
+            if self.swapatt_runtime is not None
+            else None
+        )
+        return {
+            "model_memory_bytes": int(self.model_memory_usage),
+            "paged_kv_tensor_bytes": int(
+                sum(
+                    tensor.size
+                    for tensor in self.kv_cache_config.kv_cache_tensors
+                )
+            ),
+            "paged_kv_blocks": int(self.kv_cache_config.num_blocks),
+            "compact_gpu_bytes": int(
+                runtime["gpu_compact_pool_bytes"]
+                if runtime is not None
+                else 0
+            ),
+            "compact_cpu_pinned_bytes": int(
+                runtime["cpu_pinned_pool_bytes"]
+                if runtime is not None
+                else 0
+            ),
+            "torch_allocated_bytes": int(
+                torch.cuda.memory_allocated(self.device)
+            ),
+            "torch_reserved_bytes": int(
+                torch.cuda.memory_reserved(self.device)
+            ),
+            "torch_max_allocated_bytes": int(
+                torch.cuda.max_memory_allocated(self.device)
+            ),
+            "torch_max_reserved_bytes": int(
+                torch.cuda.max_memory_reserved(self.device)
+            ),
+            "kv_cache_groups": self._swap_attention_kv_layout_groups(),
+            "swap_attention": runtime,
+        }
+
+    def reset_swap_attention_capacity_peaks(self) -> None:
+        torch.cuda.synchronize(self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.

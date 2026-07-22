@@ -853,3 +853,31 @@ class TestDpDeviceIdSharding:
             get_physical_gpu_ids_for_local_dp_rank(
                 evar, local_dp_rank=2, world_size=2, user_assigned_gpu_ids=[4, 5, 6, 7]
             )
+
+
+class TestSwapAttentionMetrics:
+    def test_swap_attention_metrics_defaults_off(self):
+        from vllm.engine.arg_utils import EngineArgs
+
+        args = EngineArgs(model="facebook/opt-125m")
+        assert args.swap_attention_metrics is False
+        assert args.create_observability_config().swap_attention_metrics is False
+
+    def test_swap_attention_metrics_propagates(self):
+        from vllm.engine.arg_utils import EngineArgs
+
+        args = EngineArgs(
+            model="facebook/opt-125m", swap_attention_metrics=True
+        )
+        assert args.create_observability_config().swap_attention_metrics is True
+
+    def test_swap_attention_metrics_cli_flag(self):
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        parser = FlexibleArgumentParser()
+        EngineArgs.add_cli_args(parser)
+        namespace = parser.parse_args(
+            ["--model", "facebook/opt-125m", "--swap-attention-metrics"]
+        )
+        assert namespace.swap_attention_metrics is True

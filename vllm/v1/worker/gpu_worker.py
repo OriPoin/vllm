@@ -948,6 +948,49 @@ class Worker(WorkerBase):
         if runtime is not None:
             runtime.abort_step()
 
+    def get_swap_attention_snapshot(self) -> dict[str, object]:
+        runtime = getattr(self.model_runner, "swapatt_runtime", None)
+        if runtime is None:
+            return {
+                "pool_initialized": False,
+                "active_layer_count": 0,
+                "active_layer_indices": [],
+                "slot_capacity": 0,
+                "active_slots": 0,
+                "peak_active_slots": 0,
+                "prefilling_slots": 0,
+                "ready_slots": 0,
+                "compressed_slots": 0,
+                "gpu_compact_pool_bytes": 0,
+                "cpu_pinned_pool_bytes": 0,
+                "counters": None,
+            }
+        return runtime.snapshot()
+
+    def get_swap_attention_request_snapshot(
+        self, req_id: str
+    ) -> dict[str, object]:
+        runtime = getattr(self.model_runner, "swapatt_runtime", None)
+        if runtime is None:
+            return {"phase": "UNKNOWN", "last_processed_tokens": 0}
+        return runtime.request_snapshot(req_id)
+
+    def get_swap_attention_kv_layout(self) -> dict[str, object]:
+        if not hasattr(self.model_runner, "kv_cache_config"):
+            return {"num_blocks": 0, "groups": []}
+        return {
+            "num_blocks": self.model_runner.kv_cache_config.num_blocks,
+            "groups": self.model_runner._swap_attention_kv_layout_groups(),
+        }
+
+    def get_swap_attention_capacity_snapshot(
+        self,
+    ) -> dict[str, object]:
+        return self.model_runner.get_swap_attention_capacity_snapshot()
+
+    def reset_swap_attention_capacity_peaks(self) -> None:
+        self.model_runner.reset_swap_attention_capacity_peaks()
+
     @torch.inference_mode()
     @with_gpu_sync_check
     def sample_tokens(

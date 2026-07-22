@@ -47,9 +47,9 @@ def _make_config(policy: str = "l1_l2", **overrides) -> SwapAttentionConfig:
 
 
 def _make_runtime(
-    max_num_reqs: int = 8, policy: str = "l1_l2"
+    max_num_reqs: int = 8, policy: str = "l1_l2", metrics_enabled: bool = False
 ) -> SwapAttentionRuntime:
-    return SwapAttentionRuntime(max_num_reqs, _make_config(policy=policy))
+    return SwapAttentionRuntime(max_num_reqs, _make_config(policy=policy), metrics_enabled=metrics_enabled)
 
 
 def _make_vllm_config():

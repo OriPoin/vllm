@@ -69,6 +69,9 @@ class ObservabilityConfig:
     """Enable collection of timing statistics for multimodal processor operations.
     This is for internal use only (e.g., benchmarks) and is not exposed as a CLI
     argument."""
+    swap_attention_metrics: bool = False
+    """Enable SwapAttention per-request and per-layer monotonic counters exposed
+    through worker snapshots. Disabled by default to avoid overhead."""
 
     enable_logging_iteration_details: bool = False
     """Enable detailed logging of iteration details.

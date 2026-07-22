@@ -213,6 +213,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
         # Step 2: For full policy, score L3 and optionally rebalance L2/L3
         if layer_config.uses_l3:
+            runtime.increment_counter("l3_score_checks")
             l3_fill = runtime.get_l3_fill(req_id, layer_name)
 
             l2_k_valid = state.l2_k[:l2_fill] if l2_fill > 0 else state.l2_k[:0]
@@ -223,12 +224,15 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
                 l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
                 staging = runtime._pools["l3_staging"]
+                l3_elem_bytes = l3_pinned_k.element_size()
+                l3_token_bytes = l3_pinned_k.shape[-2] * l3_pinned_k.shape[-1] * l3_elem_bytes
                 staging[slot, 0, :l3_fill].copy_(
                     l3_pinned_k[:l3_fill], non_blocking=False
                 )
                 staging[slot, 1, :l3_fill].copy_(
                     l3_pinned_v[:l3_fill], non_blocking=False
                 )
+                runtime.increment_counter("l3_h2d_bytes", l3_fill * l3_token_bytes * 2)
                 l3_staging_k = staging[slot, 0]
                 l3_staging_v = staging[slot, 1]
 
@@ -255,6 +259,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     and l3_sc.numel() > 0
                     and l3_sc.max() > competitive_l2.min()
                 ):
+                    runtime.increment_counter("l3_triggered_rebalances")
                     pool_k = torch.cat(
                         [l2_k_valid, l3_staging_k[:l3_fill]], dim=0
                     )
@@ -293,6 +298,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     l3_pinned_v[:l3_new_n].copy_(
                         l3_rem_v, non_blocking=False
                     )
+                    runtime.increment_counter("l3_d2h_bytes", l3_new_n * l3_token_bytes * 2)
                     runtime.set_l3_fill(req_id, layer_name, l3_new_n)
 
         # Step 3: Append current K/V to L1 before attention
@@ -374,10 +380,6 @@ class SwapAttentionImpl(TritonAttentionImpl):
         if swapatt_ctx is None:
             return result
 
-        layer_name = layer.layer_name
-        if not self._is_configured_active_layer(layer_name):
-            return result
-
         runtime = swapatt_ctx.runtime
         req_ids = swapatt_ctx.req_ids
         num_scheduled = swapatt_ctx.num_scheduled_tokens
@@ -385,6 +387,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
         prefill_lens = swapatt_ctx.prefill_lens
         q_start = swapatt_ctx.query_start_loc.cpu().numpy()
         l1_budget = runtime._config.l1_budget
+
+        layer_name = layer.layer_name
+        if not self._is_configured_active_layer(layer_name):
+            runtime.increment_counter("native_full_attn_layer_calls", len(req_ids))
+            return result
 
         # --- PREFILL PATH: capture tail-Q ---
         from vllm.v1.attention.backends.swap_attn.runtime import (
@@ -465,6 +472,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
             # --- BOOTSTRAP: initialize compact state from KV cache ---
             if phase == SwapAttentionPhase.READY:
+                runtime.increment_counter("bootstrap_layer_calls")
                 block_table = attn_metadata.block_table[i].long()
                 num_history = int(num_computed[i])
                 if num_history == 0:
@@ -538,6 +546,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                                 runtime.set_l3_fill(req_id, layer_name, l3_cand)
 
             # --- COMPACT DECODE for all non-passthrough policies ---
+            runtime.increment_counter("compact_decode_layer_calls")
             compact_out = self._compact_decode(
                 runtime, state, req_id, layer_name,
                 decode_q, decode_k, decode_v,
