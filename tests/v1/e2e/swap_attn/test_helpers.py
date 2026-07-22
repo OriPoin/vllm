@@ -381,9 +381,9 @@ def pytest_collection_modifyitems(config, items):
 
 
 class TestCollectionContract:
-    def test_all_required_keys_are_thirteen(self):
-        assert REQUIRED_KEY_COUNT == 13, (
-            f"Expected 13 required scenario keys, got {REQUIRED_KEY_COUNT}: "
+    def test_all_required_keys_count(self):
+        assert REQUIRED_KEY_COUNT == 19, (
+            f"Expected 19 required scenario keys, got {REQUIRED_KEY_COUNT}: "
             f"{sorted(_REQUIRED_SCENARIO_KEYS)}"
         )
 

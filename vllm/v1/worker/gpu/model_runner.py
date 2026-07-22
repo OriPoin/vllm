@@ -855,7 +855,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         finished_req_ids = scheduler_output.finished_req_ids
-        preempted_req_ids = scheduler_output.preempted_req_ids
+        preempted_req_ids = scheduler_output.preempted_req_ids or set()
         for req_id in finished_req_ids | preempted_req_ids:
             if self.swapatt_runtime is not None:
                 self.swapatt_runtime.remove_request(

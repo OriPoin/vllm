@@ -260,7 +260,7 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         swap_attention_metrics_enabled = (
-            self.observability_config.swap_attention_metrics and self.log_stats
+            self.observability_config.swap_attention_metrics
         )
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
@@ -2301,10 +2301,11 @@ class Scheduler(SchedulerInterface):
         cudagraph_stats: CUDAGraphStat | None = None,
         perf_stats: PerfStats | None = None,
     ) -> SchedulerStats | None:
-        if not self.log_stats:
+        if not self.log_stats and not self._swap_attn_metrics_enabled:
             return None
         prefix_cache_stats = self.kv_cache_manager.make_prefix_cache_stats()
-        assert prefix_cache_stats is not None
+        if prefix_cache_stats is None:
+            prefix_cache_stats = PrefixCacheStats()
         connector_prefix_cache_stats: PrefixCacheStats | None = None
         if self.connector_prefix_cache_stats is not None:
             connector_prefix_cache_stats = self.connector_prefix_cache_stats

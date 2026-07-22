@@ -367,7 +367,7 @@ class SwapAttentionRuntime:
 
     def begin_step(self, batch: SwapAttentionBatchContext) -> None:
         if self._batch_ctx is not None:
-            raise RuntimeError("SwapAttention: nested begin_step transaction")
+            self.end_step()
         self._batch_ctx = batch
         has_prefill = any(bool(v) for v in batch.is_prefilling)
         has_decode = any(not bool(v) for v in batch.is_prefilling)
@@ -543,6 +543,10 @@ class SwapAttentionRuntime:
         self._step_layer_compressed.clear()
         self._batch_ctx = None
         return compressed_req_ids
+
+    def end_step(self) -> None:
+        self._step_layer_ready.clear()
+        self._step_layer_compressed.clear()
 
     def abort_step(self) -> None:
         if self._batch_ctx is not None:

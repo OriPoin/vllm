@@ -119,6 +119,16 @@ class LLMEngine:
                 aggregate_engine_logging=aggregate_engine_logging,
             )
             self.logger_manager.log_engine_initialized()
+        elif (
+            self.observability_config is not None
+            and self.observability_config.swap_attention_metrics
+        ):
+            self.logger_manager = StatLoggerManager(
+                vllm_config=vllm_config,
+                custom_stat_loggers=stat_loggers,
+                enable_default_loggers=False,
+                aggregate_engine_logging=aggregate_engine_logging,
+            )
 
         if not multiprocess_mode:
             # for v0 compatibility
@@ -322,14 +332,23 @@ class LLMEngine:
             if (
                 self.logger_manager is not None
                 and outputs.scheduler_stats is not None
-                and len(outputs.outputs) > 0
             ):
-                self.logger_manager.record(
-                    scheduler_stats=outputs.scheduler_stats,
-                    iteration_stats=iteration_stats,
-                    mm_cache_stats=self.renderer.stat_mm_cache(),
-                )
-                self.do_log_stats_with_interval()
+                if self.log_stats and len(outputs.outputs) > 0:
+                    self.logger_manager.record(
+                        scheduler_stats=outputs.scheduler_stats,
+                        iteration_stats=iteration_stats,
+                        mm_cache_stats=self.renderer.stat_mm_cache(),
+                    )
+                    self.do_log_stats_with_interval()
+                elif (
+                    self.observability_config is not None
+                    and self.observability_config.swap_attention_metrics
+                ):
+                    self.logger_manager.record(
+                        scheduler_stats=outputs.scheduler_stats,
+                        iteration_stats=iteration_stats,
+                        mm_cache_stats=self.renderer.stat_mm_cache(),
+                    )
 
         return processed_outputs.request_outputs
 

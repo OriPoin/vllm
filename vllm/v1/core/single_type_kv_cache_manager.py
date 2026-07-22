@@ -46,7 +46,9 @@ class SingleTypeKVCacheManager(ABC):
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
         max_admission_blocks_per_request: int | None = None,
+        **kwargs,
     ) -> None:
+        del kwargs
         """
         Initializes the SingleTypeKVCacheManager.
         Args:
