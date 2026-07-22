@@ -376,6 +376,106 @@ class TestSwapAttentionManager:
         expected_retained = 64 // 16  # 4 blocks
         assert retained == expected_retained
 
+    def test_swap_attention_manager_stats_non_null(self):
+        spec = make_spec(block_size=16, l1_budget=64)
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=16
+        )
+        manager = SwapAttentionManager(
+            spec,
+            block_pool=block_pool,
+            enable_caching=False,
+            kv_cache_group_id=0,
+            scheduler_block_size=spec.block_size,
+            swap_attention_metrics_enabled=True,
+        )
+        manager.allocate_new_blocks("req1", 160, 160)
+        null_count, non_null_count = manager._count_live_blocks()
+        assert non_null_count > 0
+        assert null_count == 0
+
+
+class TestSwapAttentionManagerDeltas:
+    def _make_request(self, block_size=16):
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        )
+        spec = make_spec(block_size=block_size, l1_budget=64)
+        manager = SwapAttentionManager(
+            spec,
+            block_pool=block_pool,
+            enable_caching=False,
+            kv_cache_group_id=0,
+            scheduler_block_size=spec.block_size,
+            swap_attention_metrics_enabled=True,
+        )
+        manager.allocate_new_blocks("req1", 160, 160)
+        return manager
+
+    def test_ack_then_next_allocation_reclaims_once(self):
+        manager = self._make_request()
+        manager.mark_compressed("req1")
+        before = manager.snapshot_and_drain_deltas()
+        assert before.compressed_acknowledgements == 1
+
+        manager.remove_skipped_blocks("req1", total_computed_tokens=160)
+        after = manager.snapshot_and_drain_deltas()
+        assert after.reclaim_events == 1
+        assert after.reclaimed_physical_blocks > 0
+
+        manager.remove_skipped_blocks("req1", total_computed_tokens=160)
+        repeated = manager.snapshot_and_drain_deltas()
+        assert repeated.reclaim_events == 0
+        assert repeated.reclaimed_physical_blocks == 0
+
+    def test_deltas_zero_when_disabled(self):
+        spec = make_spec(block_size=16, l1_budget=64)
+        block_pool = BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=16
+        )
+        manager = SwapAttentionManager(
+            spec,
+            block_pool=block_pool,
+            enable_caching=False,
+            kv_cache_group_id=0,
+            scheduler_block_size=spec.block_size,
+            swap_attention_metrics_enabled=False,
+        )
+        manager.allocate_new_blocks("req1", 160, 160)
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", total_computed_tokens=160)
+        stats = manager.snapshot_and_drain_deltas()
+        assert stats.compressed_acknowledgements == 0
+        assert stats.reclaim_events == 0
+        assert stats.reclaimed_physical_blocks == 0
+        assert stats.block_table_rewrites == 0
+
+    def test_block_table_rewrite_counts_when_enabled(self):
+        manager = self._make_request()
+        manager.mark_compressed("req1")
+        manager.remove_skipped_blocks("req1", total_computed_tokens=160)
+        manager.take_block_table_rewrite("req1")
+        manager.take_block_table_rewrite("req1")
+        stats = manager.snapshot_and_drain_deltas()
+        assert stats.block_table_rewrites == 1
+
+    def test_active_compressed_requests_gauge(self):
+        manager = self._make_request()
+        manager.mark_compressed("req1")
+        manager.allocate_new_blocks("req2", 160, 160)
+        manager.mark_compressed("req2")
+        stats = manager.snapshot_and_drain_deltas()
+        assert stats.active_compressed_requests == 2
+        manager.free("req1")
+        stats = manager.snapshot_and_drain_deltas()
+        assert stats.active_compressed_requests == 1
+
+    def test_live_blocks_gauge(self):
+        manager = self._make_request()
+        stats = manager.snapshot_and_drain_deltas()
+        assert stats.live_non_null_blocks > 0
+        assert stats.live_null_blocks == 0
+
 
 class TestSwapAttentionRegistry:
     def test_get_manager_class_returns_swap_attention_manager(self):
@@ -417,3 +517,90 @@ class TestSwapAttentionRegistry:
         assert not UniformTypeKVCacheSpecs.is_uniform_type(
             {"layer_0": swap_spec, "layer_1": full_spec}
         )
+
+
+class TestAllocateSlotsIntegration:
+    def test_allocate_slots_reclaims_after_compressed_ack(self):
+        from tests.v1.core.utils import create_requests
+        from vllm.v1.core.kv_cache_manager import KVCacheManager
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+        spec = make_spec(block_size=16, l1_budget=32)
+        kv_config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["swap.layer"], spec)],
+        )
+        cache_manager = KVCacheManager(
+            kv_cache_config=kv_config,
+            max_model_len=512,
+            max_num_batched_tokens=512,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=False,
+            log_stats=True,
+            swap_attention_metrics_enabled=True,
+        )
+        request = create_requests(
+            1,
+            num_tokens=161,
+            max_tokens=16,
+            block_size=16,
+            req_ids=["req"],
+        )[0]
+        first = cache_manager.allocate_slots(request, num_new_tokens=160)
+        assert first is not None
+        request.num_computed_tokens = 160
+        cache_manager.mark_compressed(request.request_id)
+        free_before = cache_manager.block_pool.get_num_free_blocks()
+
+        second = cache_manager.allocate_slots(request, num_new_tokens=1)
+
+        assert second is not None
+        assert cache_manager.block_pool.get_num_free_blocks() == free_before + 7
+        assert cache_manager.take_block_table_rewrite(request.request_id) is True
+
+    def test_allocate_slots_metrics_disabled_still_reclaims(self):
+        from tests.v1.core.utils import create_requests
+        from vllm.v1.core.kv_cache_manager import KVCacheManager
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+        spec = make_spec(block_size=16, l1_budget=32)
+        kv_config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["swap.layer"], spec)],
+        )
+        cache_manager = KVCacheManager(
+            kv_cache_config=kv_config,
+            max_model_len=512,
+            max_num_batched_tokens=512,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=False,
+            log_stats=True,
+            swap_attention_metrics_enabled=False,
+        )
+        request = create_requests(
+            1,
+            num_tokens=161,
+            max_tokens=16,
+            block_size=16,
+            req_ids=["req"],
+        )[0]
+        first = cache_manager.allocate_slots(request, num_new_tokens=160)
+        assert first is not None
+        request.num_computed_tokens = 160
+        cache_manager.mark_compressed(request.request_id)
+        free_before = cache_manager.block_pool.get_num_free_blocks()
+
+        second = cache_manager.allocate_slots(request, num_new_tokens=1)
+
+        assert second is not None
+        assert cache_manager.block_pool.get_num_free_blocks() == free_before + 7
+        assert cache_manager.take_block_table_rewrite(request.request_id) is True
+        result = cache_manager.get_swap_attention_stats()
+        assert result is not None
+        total, _ = result
+        assert total.reclaim_events == 0
+        assert total.reclaimed_physical_blocks == 0

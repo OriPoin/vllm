@@ -76,6 +76,7 @@ class KVCacheCoordinator(ABC):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        swap_attention_metrics_enabled: bool = False,
     ):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
@@ -115,6 +116,7 @@ class KVCacheCoordinator(ABC):
                 dcp_world_size=dcp_world_size,
                 pcp_world_size=pcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
+                swap_attention_metrics_enabled=swap_attention_metrics_enabled,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
@@ -384,6 +386,42 @@ class KVCacheCoordinator(ABC):
             if hasattr(manager, "mark_compressed"):
                 manager.mark_compressed(request_id)
 
+    def get_swap_attention_stats(self):
+        from vllm.v1.attention.backends.swap_attn.manager import (
+            SwapAttentionManager,
+            SwapAttentionManagerStats,
+        )
+
+        total = SwapAttentionManagerStats()
+        inactive_full_attn = SwapAttentionManagerStats()
+        has_swap = False
+        for manager in self.single_type_managers:
+            if isinstance(manager, SwapAttentionManager):
+                has_swap = True
+                stats = manager.snapshot_and_drain_deltas()
+                total.compressed_acknowledgements += stats.compressed_acknowledgements
+                total.reclaim_events += stats.reclaim_events
+                total.reclaimed_physical_blocks += stats.reclaimed_physical_blocks
+                total.block_table_rewrites += stats.block_table_rewrites
+                total.active_compressed_requests += stats.active_compressed_requests
+                total.live_null_blocks += stats.live_null_blocks
+                total.live_non_null_blocks += stats.live_non_null_blocks
+            elif isinstance(manager, SingleTypeKVCacheManager) and not hasattr(
+                manager, "mark_compressed"
+            ):
+                null_count, non_null_count = 0, 0
+                for blocks in manager.req_to_blocks.values():
+                    for b in blocks:
+                        if b.is_null:
+                            null_count += 1
+                        else:
+                            non_null_count += 1
+                inactive_full_attn.live_null_blocks += null_count
+                inactive_full_attn.live_non_null_blocks += non_null_count
+        if not has_swap:
+            return None
+        return total, inactive_full_attn
+
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
     """
@@ -405,6 +443,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        swap_attention_metrics_enabled: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -418,6 +457,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
         )
         self.num_single_type_manager = len(self.single_type_managers)
 
@@ -455,6 +495,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        swap_attention_metrics_enabled: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -468,6 +509,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
         )
         self.kv_cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
         self.block_size = self.kv_cache_spec.block_size
@@ -541,6 +583,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        swap_attention_metrics_enabled: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -554,6 +597,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
         )
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -802,6 +846,7 @@ def get_kv_cache_coordinator(
     scheduler_block_size: int,
     hash_block_size: int,
     metrics_collector: KVCacheMetricsCollector | None = None,
+    swap_attention_metrics_enabled: bool = False,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -815,6 +860,7 @@ def get_kv_cache_coordinator(
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
@@ -829,6 +875,7 @@ def get_kv_cache_coordinator(
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
         )
     return HybridKVCacheCoordinator(
         kv_cache_config,
@@ -842,4 +889,5 @@ def get_kv_cache_coordinator(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
+        swap_attention_metrics_enabled=swap_attention_metrics_enabled,
     )

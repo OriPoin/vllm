@@ -1459,6 +1459,7 @@ def get_manager_for_kv_cache_spec(
     kv_cache_spec: KVCacheSpec,
     max_num_batched_tokens: int,
     max_model_len: int,
+    swap_attention_metrics_enabled: bool = False,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
     """
@@ -1472,6 +1473,7 @@ def get_manager_for_kv_cache_spec(
         kv_cache_spec: The KVCacheSpec instance
         max_num_batched_tokens: The maximum number of tokens in a batch
         max_model_len: The maximum context length the model could serve
+        swap_attention_metrics_enabled: If True, enable SwapAttention metrics
     Returns:
         An instance of the appropriate SingleTypeKVCacheManager subclass
     """
@@ -1495,6 +1497,7 @@ def get_manager_for_kv_cache_spec(
                 max_model_len=max_model_len,
             )
         )
+    kwargs["swap_attention_metrics_enabled"] = swap_attention_metrics_enabled
     manager = manager_class(kv_cache_spec, **kwargs)
     return manager
 

@@ -168,6 +168,19 @@ class KVCacheEvictionEvent:
 
 
 @dataclass
+class SwapAttentionSchedulerStats:
+    compressed_acknowledgements: int = 0
+    reclaim_events: int = 0
+    reclaimed_physical_blocks: int = 0
+    block_table_rewrites: int = 0
+    active_compressed_requests: int = 0
+    current_free_blocks: int = 0
+    minimum_free_blocks: int = 0
+    live_null_blocks_by_group: dict[str, int] = field(default_factory=dict)
+    live_non_null_blocks_by_group: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
 class SchedulerStats:
     """Stats associated with the scheduler."""
 
@@ -196,6 +209,8 @@ class SchedulerStats:
     cudagraph_stats: CUDAGraphStat | None = None
 
     perf_stats: PerfStats | None = None
+
+    swap_attention: SwapAttentionSchedulerStats | None = None
 
 
 @dataclass

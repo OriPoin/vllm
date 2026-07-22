@@ -127,8 +127,10 @@ class KVCacheManager:
         pcp_world_size: int = 1,
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
+        swap_attention_metrics_enabled: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
+        self.swap_attention_metrics_enabled = swap_attention_metrics_enabled
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -156,6 +158,7 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            swap_attention_metrics_enabled=self.swap_attention_metrics_enabled,
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
@@ -497,6 +500,9 @@ class KVCacheManager:
 
     def mark_compressed(self, request_id: str) -> None:
         self.coordinator.mark_compressed(request_id)
+
+    def get_swap_attention_stats(self):
+        return self.coordinator.get_swap_attention_stats()
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without

@@ -1036,6 +1036,114 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 ],
             )
 
+        #
+        # SwapAttention metrics (only when enabled)
+        #
+        self._swap_attn_metrics_enabled = (
+            vllm_config.observability_config.swap_attention_metrics
+        )
+        self.counter_swap_attn_compressed_acks: dict[int, Counter] = {}
+        self.counter_swap_attn_reclaim_events: dict[int, Counter] = {}
+        self.counter_swap_attn_reclaimed_blocks: dict[int, Counter] = {}
+        self.counter_swap_attn_block_table_rewrites: dict[int, Counter] = {}
+        self.gauge_swap_attn_active_compressed: dict[int, Gauge] = {}
+        self.gauge_swap_attn_current_free_blocks: dict[int, Gauge] = {}
+        self.gauge_swap_attn_minimum_free_blocks: dict[int, Gauge] = {}
+        self.gauge_swap_attn_live_null_blocks: dict[str, dict[int, Gauge]] = {}
+        self.gauge_swap_attn_live_non_null_blocks: dict[str, dict[int, Gauge]] = {}
+        if self._swap_attn_metrics_enabled:
+            counter_compressed_acks = self._counter_cls(
+                name="vllm:swap_attention_compressed_acknowledgements",
+                documentation="SwapAttention compressed acknowledgements.",
+                labelnames=labelnames,
+            )
+            self.counter_swap_attn_compressed_acks = create_metric_per_engine(
+                counter_compressed_acks, per_engine_labelvalues
+            )
+            counter_reclaim_events = self._counter_cls(
+                name="vllm:swap_attention_reclaim_events",
+                documentation="SwapAttention reclaim events.",
+                labelnames=labelnames,
+            )
+            self.counter_swap_attn_reclaim_events = create_metric_per_engine(
+                counter_reclaim_events, per_engine_labelvalues
+            )
+            counter_reclaimed_blocks = self._counter_cls(
+                name="vllm:swap_attention_reclaimed_physical_blocks",
+                documentation="SwapAttention reclaimed physical blocks.",
+                labelnames=labelnames,
+            )
+            self.counter_swap_attn_reclaimed_blocks = create_metric_per_engine(
+                counter_reclaimed_blocks, per_engine_labelvalues
+            )
+            counter_block_table_rewrites = self._counter_cls(
+                name="vllm:swap_attention_block_table_rewrites",
+                documentation="SwapAttention block table rewrites.",
+                labelnames=labelnames,
+            )
+            self.counter_swap_attn_block_table_rewrites = create_metric_per_engine(
+                counter_block_table_rewrites, per_engine_labelvalues
+            )
+            gauge_active_compressed = self._gauge_cls(
+                name="vllm:swap_attention_active_compressed_requests",
+                documentation="SwapAttention active compressed requests.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames,
+            )
+            self.gauge_swap_attn_active_compressed = create_metric_per_engine(
+                gauge_active_compressed, per_engine_labelvalues
+            )
+            gauge_current_free_blocks = self._gauge_cls(
+                name="vllm:swap_attention_current_free_blocks",
+                documentation="SwapAttention current free blocks.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames,
+            )
+            self.gauge_swap_attn_current_free_blocks = create_metric_per_engine(
+                gauge_current_free_blocks, per_engine_labelvalues
+            )
+            gauge_minimum_free_blocks = self._gauge_cls(
+                name="vllm:swap_attention_minimum_free_blocks",
+                documentation="SwapAttention minimum free blocks.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames,
+            )
+            self.gauge_swap_attn_minimum_free_blocks = create_metric_per_engine(
+                gauge_minimum_free_blocks, per_engine_labelvalues
+            )
+            gauge_live_null_blocks = self._gauge_cls(
+                name="vllm:swap_attention_live_null_blocks",
+                documentation="SwapAttention live null blocks by group kind.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames + ["group_kind"],
+            )
+            for group_kind in ("swap_attention", "inactive_full_attention"):
+                self.gauge_swap_attn_live_null_blocks[group_kind] = (
+                    create_metric_per_engine(
+                        gauge_live_null_blocks,
+                        {
+                            idx: labelvalues + [group_kind]
+                            for idx, labelvalues in per_engine_labelvalues.items()
+                        },
+                    )
+                )
+            gauge_live_non_null_blocks = self._gauge_cls(
+                name="vllm:swap_attention_live_non_null_blocks",
+                documentation="SwapAttention live non-null blocks by group kind.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames + ["group_kind"],
+            )
+            for group_kind in ("swap_attention", "inactive_full_attention"):
+                self.gauge_swap_attn_live_non_null_blocks[group_kind] = (
+                    create_metric_per_engine(
+                        gauge_live_non_null_blocks,
+                        {
+                            idx: labelvalues + [group_kind]
+                            for idx, labelvalues in per_engine_labelvalues.items()
+                        },
+                    )
+                )
+
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
         metrics_info["engine"] = ""
@@ -1112,6 +1220,44 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
+
+            if scheduler_stats.swap_attention is not None:
+                sa = scheduler_stats.swap_attention
+                if engine_idx in self.counter_swap_attn_compressed_acks:
+                    self.counter_swap_attn_compressed_acks[engine_idx].inc(
+                        sa.compressed_acknowledgements
+                    )
+                    self.counter_swap_attn_reclaim_events[engine_idx].inc(
+                        sa.reclaim_events
+                    )
+                    self.counter_swap_attn_reclaimed_blocks[engine_idx].inc(
+                        sa.reclaimed_physical_blocks
+                    )
+                    self.counter_swap_attn_block_table_rewrites[engine_idx].inc(
+                        sa.block_table_rewrites
+                    )
+                    self.gauge_swap_attn_active_compressed[engine_idx].set(
+                        sa.active_compressed_requests
+                    )
+                    self.gauge_swap_attn_current_free_blocks[engine_idx].set(
+                        sa.current_free_blocks
+                    )
+                    self.gauge_swap_attn_minimum_free_blocks[engine_idx].set(
+                        sa.minimum_free_blocks
+                    )
+                for group_kind in ("swap_attention", "inactive_full_attention"):
+                    if group_kind in self.gauge_swap_attn_live_null_blocks:
+                        self.gauge_swap_attn_live_null_blocks[group_kind][
+                            engine_idx
+                        ].set(
+                            sa.live_null_blocks_by_group.get(group_kind, 0)
+                        )
+                    if group_kind in self.gauge_swap_attn_live_non_null_blocks:
+                        self.gauge_swap_attn_live_non_null_blocks[group_kind][
+                            engine_idx
+                        ].set(
+                            sa.live_non_null_blocks_by_group.get(group_kind, 0)
+                        )
 
             if (
                 self.kv_cache_metrics_enabled

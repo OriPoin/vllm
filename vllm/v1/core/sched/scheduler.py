@@ -54,7 +54,7 @@ from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
-from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
+from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats, SwapAttentionSchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -259,6 +259,9 @@ class Scheduler(SchedulerInterface):
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
+        swap_attention_metrics_enabled = (
+            self.observability_config.swap_attention_metrics and self.log_stats
+        )
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -273,6 +276,13 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            swap_attention_metrics_enabled=swap_attention_metrics_enabled,
+        )
+        self._swap_attn_metrics_enabled = swap_attention_metrics_enabled
+        self._swap_attn_min_free_blocks: int = (
+            self.kv_cache_manager.block_pool.get_num_free_blocks()
+            if swap_attention_metrics_enabled
+            else 0
         )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
@@ -2308,6 +2318,33 @@ class Scheduler(SchedulerInterface):
         connector_stats_payload = (
             kv_connector_stats.data if kv_connector_stats else None
         )
+
+        swap_attn_stats = None
+        if self._swap_attn_metrics_enabled:
+            current_free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+            if current_free < self._swap_attn_min_free_blocks:
+                self._swap_attn_min_free_blocks = current_free
+            result = self.kv_cache_manager.get_swap_attention_stats()
+            if result is not None:
+                total, inactive_full_attn = result
+                swap_attn_stats = SwapAttentionSchedulerStats(
+                    compressed_acknowledgements=total.compressed_acknowledgements,
+                    reclaim_events=total.reclaim_events,
+                    reclaimed_physical_blocks=total.reclaimed_physical_blocks,
+                    block_table_rewrites=total.block_table_rewrites,
+                    active_compressed_requests=total.active_compressed_requests,
+                    current_free_blocks=current_free,
+                    minimum_free_blocks=self._swap_attn_min_free_blocks,
+                    live_null_blocks_by_group={
+                        "swap_attention": total.live_null_blocks,
+                        "inactive_full_attention": inactive_full_attn.live_null_blocks,
+                    },
+                    live_non_null_blocks_by_group={
+                        "swap_attention": total.live_non_null_blocks,
+                        "inactive_full_attention": inactive_full_attn.live_non_null_blocks,
+                    },
+                )
+
         return SchedulerStats(
             num_running_reqs=len(self.running),
             num_waiting_reqs=len(self.waiting),
@@ -2320,6 +2357,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
+            swap_attention=swap_attn_stats,
         )
 
     def make_spec_decoding_stats(
