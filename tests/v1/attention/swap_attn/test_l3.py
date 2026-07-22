@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 import torch
 
+_SEED = 42
+
 from vllm.forward_context import (
     create_forward_context,
     override_forward_context,
@@ -835,3 +837,312 @@ class TestL3Rebalance:
             l3_fill = runtime.get_l3_fill("req_0", self.LAYER_NAME)
             assert l2_fill <= L2_BUDGET
             assert l3_fill <= L3_BUDGET
+
+
+# =============================================================================
+# Qwen3-shape forced-trigger test (CUDA only, FP16)
+# =============================================================================
+
+_QWEN3_Q_HEADS = 16
+_QWEN3_KV_HEADS = 8
+_QWEN3_HEAD_DIM = 128
+_QWEN3_SCALE = _QWEN3_HEAD_DIM ** -0.5
+_QWEN3_L1 = 4
+_QWEN3_L2 = 8
+_QWEN3_L3 = 12
+_QWEN3_BLOCK = 16
+_QWEN3_SINK = 2
+
+
+def _make_qwen3_full_config(**overrides) -> SwapAttentionConfig:
+    kwargs = {
+        "policy": "full",
+        "l1_budget": _QWEN3_L1,
+        "l2_budget": _QWEN3_L2,
+        "l3_budget": _QWEN3_L3,
+        "num_sink_tokens": _QWEN3_SINK,
+    }
+    kwargs.update(overrides)
+    config = SwapAttentionConfig(**kwargs)
+    config.validate()
+    return config
+
+
+def _build_qwen3_paged_kv_cache(
+    num_prompt_tokens: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, list[int]]:
+    full_blocks = (num_prompt_tokens + _QWEN3_BLOCK - 1) // _QWEN3_BLOCK
+    num_blocks = full_blocks + 8
+    kv_cache = torch.zeros(
+        num_blocks, 2, _QWEN3_BLOCK, _QWEN3_KV_HEADS, _QWEN3_HEAD_DIM,
+        dtype=torch.float16, device=device,
+    )
+    # Non-contiguous block IDs: skip some blocks to create gaps
+    rng = torch.Generator(device=device).manual_seed(_SEED)
+    block_pool = list(range(num_blocks))
+    block_ids = block_pool[::2][:full_blocks]
+    if len(block_ids) < full_blocks:
+        extra = [b for b in block_pool if b not in block_ids]
+        block_ids.extend(extra[: full_blocks - len(block_ids)])
+
+    for t in range(num_prompt_tokens):
+        bid = block_ids[t // _QWEN3_BLOCK]
+        off = t % _QWEN3_BLOCK
+        kv = torch.randn(_QWEN3_KV_HEADS, _QWEN3_HEAD_DIM, device=device,
+                          dtype=torch.float16, generator=rng) * 0.1 + t * 0.01
+        kv_cache[bid, 0, off] = kv
+        kv_cache[bid, 1, off] = kv + 1.0
+    return kv_cache, block_ids
+
+
+class TestQwen3ForcedTrigger:
+    LAYER_NAME = "model.layers.5.self_attn.attn"
+
+    @pytest.fixture(autouse=True)
+    def _clear_forward_context(self):
+        if hasattr(set_forward_context, "_forward_context"):
+            set_forward_context._forward_context = None
+        yield
+        try:
+            set_forward_context._forward_context = None
+        except Exception:
+            pass
+
+    def _run_decode_forward(
+        self,
+        impl,
+        layer,
+        query,
+        key,
+        value,
+        output,
+        kv_cache,
+        block_table,
+        runtime,
+        req_ids,
+        num_scheduled,
+        num_computed,
+        is_prefilling,
+    ):
+        vllm_config = MagicMock()
+        vllm_config.compilation_config.static_forward_context = {}
+        vllm_config.compilation_config.fast_moe_cold_start = False
+        vllm_config.parallel_config.data_parallel_size = 1
+        vllm_config.parallel_config.is_moe_model = False
+
+        q_start_list = [0]
+        for n in num_scheduled:
+            q_start_list.append(q_start_list[-1] + n)
+
+        batch_ctx = SwapAttentionBatchContext(
+            req_ids=tuple(req_ids),
+            query_start_loc=torch.tensor(q_start_list, dtype=torch.int32),
+            num_scheduled_tokens=np.array(num_scheduled, dtype=np.int32),
+            num_computed_tokens=np.array(num_computed, dtype=np.int32),
+            prefill_lens=np.array(num_computed, dtype=np.int32),
+            is_prefilling=np.array(is_prefilling, dtype=bool),
+            runtime=runtime,
+        )
+
+        attn_metadata = MagicMock()
+        attn_metadata.block_table = block_table
+
+        fwd_ctx = create_forward_context(
+            attn_metadata={"layer_0": MagicMock()},
+            vllm_config=vllm_config,
+            additional_kwargs={"swapatt": batch_ctx},
+        )
+        runtime.begin_step(batch_ctx)
+        with override_forward_context(fwd_ctx):
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                output=output,
+            )
+        try:
+            runtime.finish_step()
+        except RuntimeError:
+            pass
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA reference test")
+    def test_qwen3_forced_trigger(self, monkeypatch):
+        """Construct L3 keys with strictly larger query logit than the weakest non-sink L2 key."""
+        device = torch.device("cuda:0")
+        torch.manual_seed(_SEED)
+        config = _make_qwen3_full_config()
+        runtime = SwapAttentionRuntime(max_num_reqs=4, config=config)
+
+        layer_name = self.LAYER_NAME
+        runtime._layer_names = [layer_name]
+        runtime._layer_idx = {layer_name: 0}
+
+        l1, l2, l3 = _QWEN3_L1, _QWEN3_L2, _QWEN3_L3
+        qh, kvh, d = _QWEN3_Q_HEADS, _QWEN3_KV_HEADS, _QWEN3_HEAD_DIM
+        fp16 = torch.float16
+
+        runtime._pools["tail_q"] = torch.zeros(
+            1, 4, l1, qh, d, dtype=fp16, device=device,
+        )
+        runtime._pools["tail_q_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
+        runtime._pools["l1_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
+        runtime._pools["l1_k"] = torch.zeros(1, 4, l1, kvh, d, dtype=fp16, device=device)
+        runtime._pools["l1_v"] = torch.zeros(1, 4, l1, kvh, d, dtype=fp16, device=device)
+        runtime._pools["l2_k"] = torch.zeros(1, 4, l2, kvh, d, dtype=fp16, device=device)
+        runtime._pools["l2_v"] = torch.zeros(1, 4, l2, kvh, d, dtype=fp16, device=device)
+        runtime._pools["l2_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
+        runtime._pools["l3_k"] = torch.zeros(
+            1, 4, l3, kvh, d, dtype=fp16, pin_memory=True,
+        )
+        runtime._pools["l3_v"] = torch.zeros(
+            1, 4, l3, kvh, d, dtype=fp16, pin_memory=True,
+        )
+        runtime._pools["l3_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
+        runtime._pools["l3_staging"] = torch.zeros(
+            4, 2, l3, kvh, d, dtype=fp16, device=device,
+        )
+
+        runtime.add_request("req_0")
+
+        slot = runtime._req_id_to_slot["req_0"][0]
+        l2_k = runtime._pools["l2_k"][0, slot]
+        l2_v = runtime._pools["l2_v"][0, slot]
+
+        rng = torch.Generator(device=device).manual_seed(_SEED + 1)
+        for i in range(l2):
+            l2_k[i] = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+            l2_v[i] = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+        runtime.set_l2_fill("req_0", layer_name, l2)
+
+        l1_k = runtime._pools["l1_k"][0, slot]
+        l1_v = runtime._pools["l1_v"][0, slot]
+        for i in range(l1):
+            l1_k[i] = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+            l1_v[i] = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+        runtime.set_l1_fill("req_0", layer_name, l1)
+
+        tail_q = runtime._pools["tail_q"][0, slot]
+        tail_q[:l1] = torch.randn(l1, qh, d, device=device, dtype=fp16, generator=rng) * 0.1
+        runtime.set_tail_q_fill("req_0", layer_name, l1)
+
+        runtime._phases[slot] = SwapAttentionPhase.COMPRESSED.value
+
+        num_prompt_tokens = 80
+        kv_cache, block_ids = _build_qwen3_paged_kv_cache(num_prompt_tokens, device)
+        block_table = torch.tensor([block_ids], dtype=torch.int32, device=device)
+
+        decode_q = torch.randn(qh, d, device=device, dtype=fp16, generator=rng) * 0.1
+        decode_k = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+        decode_v = torch.randn(kvh, d, device=device, dtype=fp16, generator=rng) * 0.1
+
+        from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+        def mock_forward(
+            self_, layer, query, key, value, kv_cache, attn_metadata,
+            output, output_scale=None, output_block_scale=None,
+        ):
+            return output
+
+        monkeypatch.setattr(TritonAttentionImpl, "forward", mock_forward)
+
+        impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+        impl.scale = _QWEN3_SCALE
+        impl.num_heads = qh
+        impl.num_kv_heads = kvh
+
+        layer = MagicMock()
+        layer.layer_name = layer_name
+
+        num_kv_groups = qh // kvh
+
+        l2_k_valid = l2_k[:l2]
+        l2_sc = score_keys(decode_q.unsqueeze(0), l2_k_valid, num_kv_groups, _QWEN3_SCALE)
+        l2_sc_cpu = l2_sc.cpu()
+
+        sink_n = _QWEN3_SINK
+        non_sink_l2_sc = l2_sc_cpu[sink_n:]
+        weakest_non_sink_score = non_sink_l2_sc.min().item()
+
+        l3_pinned_k = runtime._pools["l3_k"][0, slot]
+        l3_pinned_v = runtime._pools["l3_v"][0, slot]
+
+        l3_fill_val = min(5, l3)
+        for i in range(l3_fill_val):
+            basis = decode_q[:kvh].clone()
+            l3_pinned_k[i] = basis.to(fp16) * 10.0
+            l3_pinned_v[i] = torch.randn(kvh, d, dtype=fp16) * 0.1
+
+        l3_sc_check = score_keys(
+            decode_q.unsqueeze(0),
+            l3_pinned_k[:l3_fill_val].to(device),
+            num_kv_groups,
+            _QWEN3_SCALE,
+        )
+        assert l3_sc_check.max().item() > weakest_non_sink_score, (
+            "L3 keys must score higher than weakest non-sink L2 key for trigger"
+        )
+
+        runtime.set_l3_fill("req_0", layer_name, l3_fill_val)
+
+        old_l2_k = l2_k[:l2].clone()
+        old_l3_k = l3_pinned_k[:l3_fill_val].clone()
+
+        output = torch.zeros(1, qh, d, dtype=fp16, device=device)
+
+        self._run_decode_forward(
+            impl,
+            layer,
+            decode_q.unsqueeze(0),
+            decode_k.unsqueeze(0),
+            decode_v.unsqueeze(0),
+            output,
+            kv_cache,
+            block_table,
+            runtime,
+            req_ids=["req_0"],
+            num_scheduled=[1],
+            num_computed=[num_prompt_tokens],
+            is_prefilling=[False],
+        )
+
+        new_l2_fill = runtime.get_l2_fill("req_0", layer_name)
+        new_l3_fill = runtime.get_l3_fill("req_0", layer_name)
+        new_l2_k = l2_k[:new_l2_fill]
+
+        sink_survived = torch.equal(new_l2_k[:sink_n], old_l2_k[:sink_n])
+
+        l3_did_promote = False
+        for i in range(min(l3_fill_val, len(old_l3_k))):
+            l3_row = old_l3_k[i]
+            found = False
+            for j in range(new_l2_fill - sink_n):
+                if torch.equal(new_l2_k[sink_n + j], l3_row.to(device, copy=True)):
+                    found = True
+                    break
+            if found:
+                l3_did_promote = True
+                break
+
+        assert new_l2_fill == l2, (
+            f"L2 should be full after trigger; got fill={new_l2_fill}"
+        )
+        assert new_l3_fill <= l3, (
+            f"L3 fill={new_l3_fill} exceeds budget={l3}"
+        )
+        assert sink_survived, (
+            "Sink tokens should survive the merge"
+        )
+        assert l3_did_promote, (
+            "At least one forced L3 key should have been promoted into L2"
+        )
+        assert torch.isfinite(output).all(), (
+            "Output should be finite after L3 trigger"
+        )
+
+        output_cpu = output.cpu()
+        assert not torch.isnan(output_cpu).any()
+        assert not torch.isinf(output_cpu).any()
