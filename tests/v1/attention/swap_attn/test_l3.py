@@ -115,6 +115,9 @@ def _build_full_runtime_with_state(
         1, 4, l1, q_heads, head_dim, dtype=dtype, device=device
     )
     runtime._pools["tail_q_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
+    runtime._pools["l1_fill"] = torch.zeros(
+        1, 4, dtype=torch.int32, device="cpu"
+    )
     runtime._pools["l1_k"] = torch.zeros(
         1, 4, l1, kv_heads, head_dim, dtype=dtype, device=device
     )
@@ -568,7 +571,7 @@ class TestL3Rebalance:
         assert not torch.isnan(output[0]).any()
         l2_fill_after = runtime.get_l2_fill("req_0", self.LAYER_NAME)
         assert l2_fill_after == l2_fill_before
-        assert runtime.get_l3_fill("req_0", self.LAYER_NAME) == 0
+        assert runtime.get_l3_fill("req_0", self.LAYER_NAME) == 1
 
     # ------------------------------------------------------------------
     # L3 respects budget after swap

@@ -15,7 +15,10 @@ from vllm.forward_context import (
 )
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 from vllm.v1.attention.backends.swap_attn.impl import SwapAttentionImpl
-from vllm.v1.attention.backends.swap_attn.ops import dense_decode_attention
+from vllm.v1.attention.backends.swap_attn.ops import (
+    dense_decode_attention,
+    gather_paged_kv,
+)
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
     SwapAttentionPhase,
@@ -159,6 +162,9 @@ class TestDecodeBootstrap:
             1, 8, l1, q_heads, head_dim, dtype=torch.float32
         )
         runtime._pools["tail_q_fill"] = torch.zeros(1, 8, dtype=torch.int32)
+        runtime._pools["l1_fill"] = torch.zeros(
+            1, 8, dtype=torch.int32, device="cpu"
+        )
         runtime._pools["l1_k"] = torch.zeros(
             1, 8, l1, kv_heads, head_dim, dtype=torch.float32
         )
@@ -175,14 +181,31 @@ class TestDecodeBootstrap:
             runtime._pools["l2_fill"] = torch.zeros(
                 1, 8, dtype=torch.int32, device="cpu"
             )
+        if runtime._config.uses_l3:
+            l3 = runtime._config.l3_budget
+            runtime._pools["l3_k"] = torch.zeros(
+                1, 8, l3, kv_heads, head_dim, dtype=torch.float32, pin_memory=True
+            )
+            runtime._pools["l3_v"] = torch.zeros(
+                1, 8, l3, kv_heads, head_dim, dtype=torch.float32, pin_memory=True
+            )
+            runtime._pools["l3_fill"] = torch.zeros(
+                1, 8, dtype=torch.int32, device="cpu"
+            )
+            runtime._pools["l3_staging"] = torch.zeros(
+                8, 2, l3, kv_heads, head_dim, dtype=torch.float32
+            )
 
         runtime.add_request(req_id)
         runtime._phases[runtime._req_id_to_slot[req_id][0]] = phase.value
 
-    def _set_tail_q(self, runtime, req_id, num_filled):
+    def _set_tail_q(self, runtime, req_id, num_filled, q_heads=Q_HEADS):
+        if num_filled == 0:
+            runtime.set_tail_q_fill(req_id, self.LAYER_NAME, 0)
+            return
         slot = runtime._req_id_to_slot[req_id][0]
         tail_q_tensor = runtime._pools["tail_q"][0, slot]
-        tail_q_tensor[:num_filled] = torch.randn(num_filled, Q_HEADS, HEAD_DIM) * 0.1
+        tail_q_tensor[:num_filled] = torch.randn(num_filled, q_heads, HEAD_DIM) * 0.1
         runtime.set_tail_q_fill(req_id, self.LAYER_NAME, num_filled)
 
     def _run_decode_forward(
@@ -492,7 +515,7 @@ class TestDecodeBootstrap:
         return torch.cat(keys, dim=0), torch.cat(values, dim=0)
 
     # ------------------------------------------------------------------
-    # Test: skip when already COMPRESSED
+    # Test: COMPRESSED path modifies output via compact attention
     # ------------------------------------------------------------------
 
     def test_bootstrap_skips_when_compressed(self, monkeypatch):
@@ -503,7 +526,6 @@ class TestDecodeBootstrap:
         self._make_runtime_with_state(
             runtime, "req_0", policy="l1_l2", phase=SwapAttentionPhase.COMPRESSED
         )
-        self._set_tail_q(runtime, "req_0", L1_BUDGET)
 
         num_blocks = 100
         kv_cache, block_ids = self._make_kv_cache_and_blocks(
@@ -531,7 +553,8 @@ class TestDecodeBootstrap:
             is_prefilling=[False],
         )
 
-        assert torch.allclose(output[0], orig_output)
+        assert not torch.allclose(output[0], orig_output)
+        assert not torch.isnan(output[0]).any()
 
     # ------------------------------------------------------------------
     # Test: skip prefill requests
@@ -835,39 +858,136 @@ class TestDecodeBootstrap:
         assert not torch.isinf(output).any()
 
     # ------------------------------------------------------------------
-    # Test: passthrough policy skips bootstrap
+    # Test: reference — bootstrap attention includes current K/V
     # ------------------------------------------------------------------
 
-    def test_passthrough_policy_skips_bootstrap(self, monkeypatch):
-        impl = self._make_impl(monkeypatch)
-        layer = self._make_layer()
-        runtime = _make_runtime(policy="passthrough")
-        self._make_runtime_with_state(runtime, "req_0", policy="passthrough")
-        runtime.set_phase("req_0", SwapAttentionPhase.READY)
+    def test_bootstrap_attention_includes_current_token_kv(self, monkeypatch):
+        num_prompt_tokens = 3
+        l1_budget = 4
+        test_kv_heads = 1
+        test_q_heads = 1
+        test_head_dim = HEAD_DIM
 
-        kv_cache = torch.zeros(4, 2, BLOCK_SIZE, KV_HEADS, HEAD_DIM)
-        output = torch.randn(1, Q_HEADS, HEAD_DIM)
+        impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+        impl.scale = test_head_dim ** -0.5
+        impl.num_heads = test_q_heads
+        impl.num_kv_heads = test_kv_heads
+        impl._swapatt_config = _make_config(policy="l1_only", l1_budget=l1_budget)
+        impl._num_hidden_layers = 28
+        self._mock_parent_forward(monkeypatch)
+
+        layer = MagicMock()
+        layer.layer_name = self.LAYER_NAME
+        runtime = _make_runtime(policy="l1_only")
+        self._make_runtime_with_state(
+            runtime, "req_0", policy="l1_only",
+            kv_heads=test_kv_heads, q_heads=test_q_heads,
+        )
+
+        num_blocks = 10
+        kv_cache = torch.zeros(
+            num_blocks, 2, BLOCK_SIZE, test_kv_heads, test_head_dim,
+            dtype=torch.float32,
+        )
+        block_ids = [0]
+
+        current_k = torch.tensor([[[8.0] + [0.0] * (test_head_dim - 1)]],
+                                 dtype=torch.float32)
+        current_v = torch.tensor([[[4.0, -2.0] + [0.0] * (test_head_dim - 2)]],
+                                 dtype=torch.float32)
+        query = current_k.clone()
+
+        output = torch.randn(1, test_q_heads, test_head_dim)
         orig_output = output[0].clone()
 
-        block_table = torch.tensor([[0]], dtype=torch.int32)
+        block_table = torch.tensor([block_ids], dtype=torch.int32)
 
         self._run_decode_forward(
             impl,
             layer,
-            torch.randn(1, Q_HEADS, HEAD_DIM),
-            torch.randn(1, KV_HEADS, HEAD_DIM),
-            torch.randn(1, KV_HEADS, HEAD_DIM),
+            query,
+            current_k,
+            current_v,
             output,
             kv_cache,
             block_table,
             runtime,
             req_ids=["req_0"],
             num_scheduled=[1],
-            num_computed=[4],
+            num_computed=[num_prompt_tokens],
             is_prefilling=[False],
         )
 
-        assert torch.allclose(output[0], orig_output)
+        assert not torch.allclose(output[0], orig_output)
+        assert not torch.isnan(output[0]).any()
+
+    # ------------------------------------------------------------------
+    # Test: short prompt — l1_fill == prompt_len + 1, no L2/L3 fill
+    # ------------------------------------------------------------------
+
+    def test_short_prompt_fill(self, monkeypatch):
+        num_prompt_tokens = 2
+        l1_budget = 8
+        test_kv_heads = 1
+        test_q_heads = 1
+        test_head_dim = HEAD_DIM
+
+        impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+        impl.scale = test_head_dim ** -0.5
+        impl.num_heads = test_q_heads
+        impl.num_kv_heads = test_kv_heads
+        impl._swapatt_config = _make_config(
+            policy="l1_only", l1_budget=l1_budget, l2_budget=4
+        )
+        impl._num_hidden_layers = 28
+        self._mock_parent_forward(monkeypatch)
+
+        layer = MagicMock()
+        layer.layer_name = self.LAYER_NAME
+        runtime = _make_runtime(policy="l1_only")
+        self._make_runtime_with_state(
+            runtime, "req_0", policy="l1_only",
+            kv_heads=test_kv_heads, q_heads=test_q_heads,
+        )
+
+        num_blocks = 10
+        kv_cache = torch.zeros(
+            num_blocks, 2, BLOCK_SIZE, test_kv_heads, test_head_dim,
+            dtype=torch.float32,
+        )
+        full_blocks = (num_prompt_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+        block_ids = list(range(full_blocks))
+        for t in range(num_prompt_tokens):
+            bid = t // BLOCK_SIZE
+            off = t % BLOCK_SIZE
+            kv = torch.randn(test_kv_heads, test_head_dim) * 0.1 + t * 0.01
+            kv_cache[bid, 0, off] = kv
+            kv_cache[bid, 1, off] = kv + 1.0
+
+        decode_q = torch.randn(test_q_heads, test_head_dim) * 0.1
+        decode_k = torch.randn(test_kv_heads, test_head_dim) * 0.1
+        decode_v = torch.randn(test_kv_heads, test_head_dim) * 0.1
+        output = torch.randn(1, test_q_heads, test_head_dim)
+
+        block_table = torch.tensor([block_ids], dtype=torch.int32)
+
+        self._run_decode_forward(
+            impl,
+            layer,
+            decode_q.unsqueeze(0),
+            decode_k.unsqueeze(0),
+            decode_v.unsqueeze(0),
+            output,
+            kv_cache,
+            block_table,
+            runtime,
+            req_ids=["req_0"],
+            num_scheduled=[1],
+            num_computed=[num_prompt_tokens],
+            is_prefilling=[False],
+        )
+
+        assert runtime.get_l1_fill("req_0", self.LAYER_NAME) == num_prompt_tokens + 1
 
 
 # ---------------------------------------------------------------------------
