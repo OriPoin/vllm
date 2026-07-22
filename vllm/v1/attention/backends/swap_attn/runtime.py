@@ -528,3 +528,24 @@ class SwapAttentionRuntime:
 
     def has_request(self, req_id: str) -> bool:
         return req_id in self._req_id_to_slot
+
+    def is_active_layer(self, layer_name: str) -> bool:
+        return layer_name in self._layer_idx
+
+    def require_layer_state(
+        self, req_id: str, layer_name: str
+    ) -> SwapAttentionLayerState:
+        if not self.is_active_layer(layer_name):
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                f"policy={self._config.policy} phase=UNKNOWN; "
+                "layer is not active"
+            )
+        try:
+            return self.get_layer_state(req_id, layer_name)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                f"policy={self._config.policy} phase=UNKNOWN; "
+                "missing request state"
+            ) from error

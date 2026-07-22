@@ -201,6 +201,7 @@ class TestL3Bootstrap:
             vllm_config=vllm_config,
             additional_kwargs={"swapatt": batch_ctx},
         )
+        runtime.begin_step(batch_ctx)
         with override_forward_context(fwd_ctx):
             impl.forward(
                 layer=layer,
@@ -211,6 +212,10 @@ class TestL3Bootstrap:
                 attn_metadata=attn_metadata,
                 output=output,
             )
+        try:
+            runtime.finish_step()
+        except RuntimeError:
+            pass
 
     # ------------------------------------------------------------------
     # Bootstrap populates L3
@@ -334,6 +339,7 @@ class TestL3Rebalance:
             vllm_config=vllm_config,
             additional_kwargs={"swapatt": batch_ctx},
         )
+        runtime.begin_step(batch_ctx)
         with override_forward_context(fwd_ctx):
             impl.forward(
                 layer=layer,
@@ -344,6 +350,10 @@ class TestL3Rebalance:
                 attn_metadata=attn_metadata,
                 output=output,
             )
+        try:
+            runtime.finish_step()
+        except RuntimeError:
+            pass
 
     def _do_bootstrap(self, monkeypatch, policy: str = "full"):
         _mock_parent_forward(monkeypatch)

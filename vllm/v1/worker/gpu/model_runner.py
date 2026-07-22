@@ -881,6 +881,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
             # with the updated prompt_token_ids and mm_features.
+            if self.swapatt_runtime is not None and self.swapatt_runtime.has_request(req_id):
+                self.swapatt_runtime.remove_request(req_id)
             self._remove_request(req_id)
 
             prompt_len = len(new_req_data.prompt_token_ids)

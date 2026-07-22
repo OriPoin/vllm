@@ -12,6 +12,38 @@ from vllm.v1.attention.backends.triton_attn import (
 
 
 class SwapAttentionImpl(TritonAttentionImpl):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        from vllm.config import get_current_vllm_config
+        from vllm.v1.attention.backends.swap_attn.config import (
+            SwapAttentionConfig,
+        )
+
+        vllm_config = get_current_vllm_config()
+        self._swapatt_config = SwapAttentionConfig.from_vllm_config(vllm_config)
+        self._num_hidden_layers = vllm_config.model_config.get_num_layers(
+            vllm_config.parallel_config
+        )
+
+    def _is_configured_active_layer(self, layer_name: str) -> bool:
+        config = getattr(self, "_swapatt_config", None)
+        if config is None:
+            return layer_name is not None
+        if config.policy == "passthrough":
+            return False
+        from vllm.v1.attention.backends.swap_attn.config import (
+            parse_qwen_layer_index,
+        )
+
+        num_layers = getattr(self, "_num_hidden_layers", None)
+        if num_layers is None:
+            return layer_name is not None
+
+        layer_idx = parse_qwen_layer_index(layer_name)
+        return layer_idx is not None and config.is_active_layer(
+            layer_idx, num_layers
+        )
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -36,6 +68,9 @@ class SwapAttentionImpl(TritonAttentionImpl):
             output_block_scale,
         )
 
+        if attn_metadata is None:
+            return result
+
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
         if not is_forward_context_available():
@@ -46,8 +81,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
         if swapatt_ctx is None:
             return result
 
-        runtime = swapatt_ctx.runtime
         layer_name = layer.layer_name
+        if not self._is_configured_active_layer(layer_name):
+            return result
+
+        runtime = swapatt_ctx.runtime
         req_ids = swapatt_ctx.req_ids
         num_scheduled = swapatt_ctx.num_scheduled_tokens
         num_computed = swapatt_ctx.num_computed_tokens
@@ -66,10 +104,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 continue
             has_prefills = True
 
-            try:
-                state = runtime.get_layer_state(req_id, layer_name)
-            except RuntimeError:
-                continue
+            state = runtime.require_layer_state(req_id, layer_name)
 
             tail_q = state.tail_q
             if tail_q is None:
@@ -98,7 +133,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
             runtime.set_tail_q_fill(req_id, layer_name, new_fill)
 
             if int(num_computed[i]) + int(num_scheduled[i]) >= int(prefill_lens[i]):
-                runtime.set_phase(req_id, SwapAttentionPhase.READY)
+                if state.phase == SwapAttentionPhase.PREFILLING:
+                    runtime.mark_layer_ready(req_id, layer_name)
 
         # --- DECODE PATH: first single-token decode bootstrap ---
         from vllm.v1.attention.backends.swap_attn.ops import (
@@ -116,10 +152,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if int(num_scheduled[i]) != 1:
                 continue
 
-            try:
-                state = runtime.get_layer_state(req_id, layer_name)
-            except RuntimeError:
-                continue
+            state = runtime.require_layer_state(req_id, layer_name)
 
             phase = state.phase
             layer_config = runtime._config

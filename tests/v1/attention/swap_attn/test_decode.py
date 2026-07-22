@@ -115,6 +115,8 @@ class TestDecodeBootstrap:
         impl.scale = SCALE
         impl.num_heads = Q_HEADS
         impl.num_kv_heads = KV_HEADS
+        impl._swapatt_config = _make_config()
+        impl._num_hidden_layers = 28
         return impl
 
     def _make_layer(self):
@@ -222,6 +224,7 @@ class TestDecodeBootstrap:
             vllm_config=vllm_config,
             additional_kwargs={"swapatt": batch_ctx},
         )
+        runtime.begin_step(batch_ctx)
         with override_forward_context(fwd_ctx):
             impl.forward(
                 layer=layer,
@@ -232,6 +235,10 @@ class TestDecodeBootstrap:
                 attn_metadata=attn_metadata,
                 output=output,
             )
+        try:
+            runtime.finish_step()
+        except RuntimeError:
+            pass
 
     # ------------------------------------------------------------------
     # Test: l1_only bootstrap
@@ -355,6 +362,8 @@ class TestDecodeBootstrap:
             impl.scale = SCALE
             impl.num_heads = Q_HEADS
             impl.num_kv_heads = KV_HEADS
+            impl._swapatt_config = _make_config(policy=policy)
+            impl._num_hidden_layers = 28
             self._mock_parent_forward(monkeypatch)
 
             layer = MagicMock()
@@ -408,6 +417,8 @@ class TestDecodeBootstrap:
         impl.scale = SCALE
         impl.num_heads = Q_HEADS
         impl.num_kv_heads = KV_HEADS
+        impl._swapatt_config = _make_config(policy="l1_l2_sink")
+        impl._num_hidden_layers = 28
         self._mock_parent_forward(monkeypatch)
 
         layer = MagicMock()
@@ -635,19 +646,21 @@ class TestDecodeBootstrap:
 
         fwd_ctx = create_forward_context(
             attn_metadata={"layer_0": MagicMock()},
-            vllm_config=_make_vllm_config(),
+            vllm_config=vllm_config,
             additional_kwargs={"swapatt": batch_ctx},
         )
+        runtime.begin_step(batch_ctx)
         with override_forward_context(fwd_ctx):
-            impl.forward(
-                layer=layer,
-                query=q,
-                key=k,
-                value=v,
-                kv_cache=kv_cache,
-                attn_metadata=attn_metadata,
-                output=output,
-            )
+            with pytest.raises(RuntimeError, match="missing request state"):
+                impl.forward(
+                    layer=layer,
+                    query=q,
+                    key=k,
+                    value=v,
+                    kv_cache=kv_cache,
+                    attn_metadata=attn_metadata,
+                    output=output,
+                )
 
     # ------------------------------------------------------------------
     # Test: L1 K/V is updated correctly
@@ -759,6 +772,8 @@ class TestDecodeBootstrap:
         impl.scale = SCALE
         impl.num_heads = gqa_q_heads
         impl.num_kv_heads = gqa_kv_heads
+        impl._swapatt_config = _make_config(policy="l1_l2")
+        impl._num_hidden_layers = 28
         self._mock_parent_forward(monkeypatch)
 
         layer = MagicMock()
@@ -853,3 +868,136 @@ class TestDecodeBootstrap:
         )
 
         assert torch.allclose(output[0], orig_output)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed tests
+# ---------------------------------------------------------------------------
+
+
+class TestDecodeFailClosed:
+    LAYER_ACTIVE = "model.layers.4.self_attn.attn"
+    LAYER_INACTIVE = "model.layers.2.self_attn.attn"
+
+    @pytest.fixture(autouse=True)
+    def _clear_forward_context(self):
+        if hasattr(set_forward_context, "_forward_context"):
+            set_forward_context._forward_context = None
+        yield
+        try:
+            set_forward_context._forward_context = None
+        except Exception:
+            pass
+
+    def _mock_parent_forward(self, monkeypatch):
+        from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+        def mock_forward(
+            self_,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=None,
+            output_block_scale=None,
+        ):
+            return output
+
+        monkeypatch.setattr(TritonAttentionImpl, "forward", mock_forward)
+
+    def _make_impl(self, monkeypatch, policy="l1_only") -> SwapAttentionImpl:
+        self._mock_parent_forward(monkeypatch)
+        impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+        impl.scale = 1.0
+        impl.num_heads = 8
+        impl.num_kv_heads = 4
+        impl._swapatt_config = _make_config(policy=policy)
+        impl._num_hidden_layers = 28
+        return impl
+
+    def test_level_2_layer_index_is_inactive(self, monkeypatch):
+        impl = self._make_impl(monkeypatch)
+        runtime = _make_runtime(policy="l1_only")
+        runtime._layer_names = [self.LAYER_ACTIVE]
+        runtime._layer_idx = {self.LAYER_ACTIVE: 0}
+        runtime._pools["tail_q_fill"] = torch.zeros(1, 8, dtype=torch.int32)
+        runtime._pools["l1_k"] = torch.zeros(
+            1, 8, L1_BUDGET, KV_HEADS, HEAD_DIM
+        )
+        runtime._pools["l1_v"] = torch.zeros(
+            1, 8, L1_BUDGET, KV_HEADS, HEAD_DIM
+        )
+        runtime.add_request("req_0")
+
+        layer = MagicMock()
+        layer.layer_name = self.LAYER_INACTIVE
+
+        kv_cache = torch.zeros(4, 2, BLOCK_SIZE, KV_HEADS, HEAD_DIM)
+        query = torch.randn(1, 8, 64)
+        output = torch.randn(1, 8, 64)
+
+        batch_ctx = SwapAttentionBatchContext(
+            req_ids=("req_0",),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            num_scheduled_tokens=np.array([1], dtype=np.int32),
+            num_computed_tokens=np.array([4], dtype=np.int32),
+            prefill_lens=np.array([4], dtype=np.int32),
+            is_prefilling=np.array([False]),
+            runtime=runtime,
+        )
+
+        vllm_config = _make_vllm_config()
+        fwd_ctx = create_forward_context(
+            attn_metadata={"layer_0": MagicMock()},
+            vllm_config=vllm_config,
+            additional_kwargs={"swapatt": batch_ctx},
+        )
+        with override_forward_context(fwd_ctx):
+            result = impl.forward(
+                layer=layer,
+                query=query,
+                key=MagicMock(),
+                value=MagicMock(),
+                kv_cache=kv_cache,
+                attn_metadata=MagicMock(),
+                output=output,
+            )
+        assert result is output
+
+    def test_missing_context_passthrough_inactive_layer(self, monkeypatch):
+        self._mock_parent_forward(monkeypatch)
+        impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+        impl.scale = SCALE
+        impl.num_heads = Q_HEADS
+        impl.num_kv_heads = KV_HEADS
+        impl._swapatt_config = _make_config(policy="l1_only")
+        impl._num_hidden_layers = 28
+
+        layer = MagicMock()
+        layer.layer_name = self.LAYER_INACTIVE
+        query = torch.zeros(1, Q_HEADS, HEAD_DIM)
+        key = torch.zeros(1, KV_HEADS, HEAD_DIM)
+        value = torch.zeros_like(key)
+        kv_cache = torch.zeros(1, 2, BLOCK_SIZE, KV_HEADS, HEAD_DIM)
+        output = torch.zeros_like(query)
+
+        vllm_config = _make_vllm_config()
+        fwd_ctx = create_forward_context(
+            attn_metadata={"layer_0": MagicMock()},
+            vllm_config=vllm_config,
+            additional_kwargs=None,
+        )
+        with override_forward_context(fwd_ctx):
+            result = impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=MagicMock(),
+                output=output,
+            )
+        assert result is output

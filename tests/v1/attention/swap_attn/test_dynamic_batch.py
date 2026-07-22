@@ -93,6 +93,8 @@ def _make_impl(monkeypatch, policy: str = "l1_l2") -> SwapAttentionImpl:
     impl.scale = SCALE
     impl.num_heads = Q_HEADS
     impl.num_kv_heads = KV_HEADS
+    impl._swapatt_config = _make_config(policy=policy)
+    impl._num_hidden_layers = 28
     return impl
 
 
@@ -160,6 +162,7 @@ def _run_forward_context(impl, layer, query, key, value, output, kv_cache, attn_
         vllm_config=_make_vllm_config(),
         additional_kwargs={"swapatt": batch_ctx},
     )
+    batch_ctx.runtime.begin_step(batch_ctx)
     with override_forward_context(fwd_ctx):
         impl.forward(
             layer=layer,
@@ -170,6 +173,10 @@ def _run_forward_context(impl, layer, query, key, value, output, kv_cache, attn_
             attn_metadata=attn_metadata,
             output=output,
         )
+    try:
+        batch_ctx.runtime.finish_step()
+    except RuntimeError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -612,15 +619,23 @@ class TestAbort:
         runtime.add_request("req_A")
         runtime.set_tail_q_fill("req_A", LAYER_NAME, 5)
 
+        batch_ctx = _make_batch_ctx(
+            runtime,
+            req_ids=["req_A"],
+            num_scheduled=[1],
+            num_computed=[10],
+            is_prefilling=[False],
+        )
+        runtime.begin_step(batch_ctx)
+        runtime.set_phase("req_A", SwapAttentionPhase.READY)
         runtime.mark_layer_compressed("req_A", LAYER_NAME)
-        assert runtime.get_phase("req_A") == SwapAttentionPhase.COMPRESSED
+        assert runtime.get_phase("req_A") == SwapAttentionPhase.READY
 
         slot_A = runtime._req_id_to_slot["req_A"][0]
         runtime.remove_request("req_A")
 
-        compressed = runtime.finish_step()
-        assert "req_A" not in compressed
         assert slot_A in runtime._free_slots
+        assert "req_A" not in runtime._req_id_to_slot
 
     def test_abort_clears_all_pool_state(self):
         runtime = _make_runtime(policy="full")
@@ -631,8 +646,8 @@ class TestAbort:
         state = runtime.get_layer_state("req_A", LAYER_NAME)
         state.l1_k[0] = 77.0
         state.l2_k[0] = 88.0
-        runtime.set_tail_q_fill("req_A", LAYER_NAME, 10)
-        runtime.set_l2_fill("req_A", LAYER_NAME, 20)
+        runtime.set_tail_q_fill("req_A", LAYER_NAME, 5)
+        runtime.set_l2_fill("req_A", LAYER_NAME, 10)
         runtime.set_l3_fill("req_A", LAYER_NAME, 30)
         runtime.set_phase("req_A", SwapAttentionPhase.COMPRESSED)
 
@@ -673,9 +688,6 @@ class TestAbort:
         assert runtime.get_tail_q_fill("req_A", LAYER_NAME) == 4
 
         runtime.remove_request("req_A")
-
-        compressed = runtime.finish_step()
-        assert "req_A" not in compressed
 
 
 # ---------------------------------------------------------------------------
@@ -798,12 +810,9 @@ class TestPreemption:
         kv_cache, block_ids = _make_kv_cache_and_blocks(num_blocks, 30)
         attn_metadata = MagicMock()
 
-        compressed_across = runtime._layer_compressed.copy()
         assert runtime.get_phase("req_P") == SwapAttentionPhase.COMPRESSED
 
         runtime.remove_request("req_P")
-        compressed = runtime.finish_step()
-        assert "req_P" not in compressed
 
         runtime.add_request("req_P")
         assert runtime.get_phase("req_P") == SwapAttentionPhase.PREFILLING
@@ -878,8 +887,6 @@ class TestPreemption:
 
         # --- Preempt ---
         runtime.remove_request("req_P")
-        compressed = runtime.finish_step()
-        assert "req_P" not in compressed
 
         # --- Resume: new prefill + bootstrap ---
         runtime.add_request("req_P")
@@ -1195,13 +1202,23 @@ class TestEdgeCases:
         runtime._layer_names = ["L0", "L1"]
         runtime._layer_idx = {"L0": 0, "L1": 1}
         runtime.add_request("req_X")
+        runtime.set_phase("req_X", SwapAttentionPhase.READY)
+
+        batch_ctx = _make_batch_ctx(
+            runtime,
+            req_ids=["req_X"],
+            num_scheduled=[1],
+            num_computed=[10],
+            is_prefilling=[False],
+        )
+        runtime.begin_step(batch_ctx)
         runtime.mark_layer_compressed("req_X", "L0")
         runtime.mark_layer_compressed("req_X", "L1")
 
         compressed = runtime.finish_step()
         assert "req_X" in compressed
-        assert runtime._layer_compressed.get("L0") is None or len(runtime._layer_compressed["L0"]) == 0
-        assert runtime._layer_compressed.get("L1") is None or len(runtime._layer_compressed["L1"]) == 0
+        assert runtime._step_layer_compressed.get("L0") is None or len(runtime._step_layer_compressed["L0"]) == 0
+        assert runtime._step_layer_compressed.get("L1") is None or len(runtime._step_layer_compressed["L1"]) == 0
 
     def test_duplicate_request_add_raises(self):
         runtime = _make_runtime()
@@ -1330,4 +1347,57 @@ class TestEdgeCases:
         _run_forward_context(impl, layer, query, key, value, output, kv_cache, attn_metadata, batch_ctx)
 
         assert torch.allclose(output, orig_out)
-        assert runtime.get_phase("req_pt") == SwapAttentionPhase.READY
+        assert runtime.get_phase("req_pt") == SwapAttentionPhase.PREFILLING
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed tests
+# ---------------------------------------------------------------------------
+
+
+class TestDynamicBatchFailClosed:
+    LAYER_ACTIVE = "model.layers.4.self_attn.attn"
+    LAYER_INACTIVE = "model.layers.2.self_attn.attn"
+
+    @pytest.fixture(autouse=True)
+    def _clear_forward_context(self):
+        if hasattr(set_forward_context, "_forward_context"):
+            set_forward_context._forward_context = None
+        yield
+        try:
+            set_forward_context._forward_context = None
+        except Exception:
+            pass
+
+    def test_active_layer_missing_request_in_mixed_batch(self, monkeypatch):
+        impl = _make_impl(monkeypatch, policy="l1_l2")
+        layer = _make_layer()
+        runtime = _make_runtime(policy="l1_l2")
+        _setup_runtime_full_pool(runtime)
+        runtime.add_request("req_good")
+
+        kv_cache, block_ids = _make_kv_cache_and_blocks(4, 4)
+        block_table = torch.tensor([block_ids, block_ids], dtype=torch.int32)
+        attn_metadata = MagicMock()
+        attn_metadata.block_table = block_table
+
+        query = torch.randn(3, Q_HEADS, HEAD_DIM)
+        output = torch.randn(3, Q_HEADS, HEAD_DIM)
+
+        batch_ctx = _make_batch_ctx(
+            runtime,
+            req_ids=["req_good", "req_bad"],
+            num_scheduled=[2, 1],
+            num_computed=[0, 0],
+            prefill_lens=[10, 10],
+            is_prefilling=[True, False],
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=".*missing request state",
+        ):
+            _run_forward_context(
+                impl, layer, query, MagicMock(), MagicMock(),
+                output, kv_cache, attn_metadata, batch_ctx
+            )

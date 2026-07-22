@@ -5,6 +5,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -357,3 +358,266 @@ class TestSwapAttPoolInit:
             match="SwapAttention.*zero active layers",
         ):
             runner._init_swapatt_pool()
+
+
+# ---------------------------------------------------------------------------
+# Finish requests and streaming update tests
+# ---------------------------------------------------------------------------
+
+
+class TestFinishRequests:
+    def test_finish_removes_from_runtime(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.swapatt_runtime._layer_names = ["L0"]
+        runner.swapatt_runtime._layer_idx = {"L0": 0}
+
+        runner._remove_request = lambda req_id: True
+
+        runner.swapatt_runtime.add_request("req_0")
+        runner.swapatt_runtime.add_request("req_1")
+
+        scheduler_output = SimpleNamespace(
+            finished_req_ids={"req_0"},
+            preempted_req_ids=set(),
+        )
+        runner.finish_requests(scheduler_output)
+
+        assert not runner.swapatt_runtime.has_request("req_0")
+        assert runner.swapatt_runtime.has_request("req_1")
+
+    def test_finish_includes_preempted_ids(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.swapatt_runtime._layer_names = ["L0"]
+        runner.swapatt_runtime._layer_idx = {"L0": 0}
+
+        runner._remove_request = lambda req_id: True
+
+        runner.swapatt_runtime.add_request("req_0")
+        runner.swapatt_runtime.add_request("req_1")
+
+        scheduler_output = SimpleNamespace(
+            finished_req_ids={"req_0"},
+            preempted_req_ids={"req_1"},
+        )
+        runner.finish_requests(scheduler_output)
+
+        assert not runner.swapatt_runtime.has_request("req_0")
+        assert not runner.swapatt_runtime.has_request("req_1")
+
+
+class TestAddRequestsStreaming:
+    def test_streaming_update_calls_runtime_remove(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.req_states = SimpleNamespace(
+            add_request=lambda req_id=None, prompt_len=None, all_token_ids=None,
+            num_computed_tokens=None, max_tokens=None: None,
+            req_id_to_index={"req_stream": 0},
+            apply_staged_writes=lambda: None,
+            remove_request=lambda req_id: 0,
+        )
+        runner.encoder_cache = None
+        runner.model_state = SimpleNamespace(
+            add_request=lambda *args, **kwargs: None,
+            apply_staged_writes=lambda: None,
+            remove_request=lambda req_id: True,
+        )
+        runner.block_tables = SimpleNamespace(
+            append_block_ids=lambda *args, **kwargs: None,
+        )
+        runner.lora_state = SimpleNamespace(
+            add_request=lambda *args, **kwargs: None,
+            remove_request=lambda req_id: True,
+        )
+        runner.sampler = None
+        runner.prompt_logprobs_worker = None
+        runner.is_last_pp_rank = False
+        runner.pp_handler = None
+
+        runner.swapatt_runtime.add_request("req_stream")
+
+        new_req = SimpleNamespace(
+            req_id="req_stream",
+            prompt_token_ids=[1, 2, 3],
+            prefill_token_ids=[1, 2, 3],
+            num_computed_tokens=0,
+            mm_features=None,
+            block_ids=[],
+            lora_request=None,
+            sampling_params=None,
+        )
+        scheduler_output = SimpleNamespace(scheduled_new_reqs=[new_req])
+
+        runner.add_requests(scheduler_output)
+
+        assert runner.swapatt_runtime.has_request("req_stream")
+
+    def test_streaming_no_duplicate_on_readd(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runner.req_states = SimpleNamespace(
+            add_request=lambda req_id=None, prompt_len=None, all_token_ids=None,
+            num_computed_tokens=None, max_tokens=None: None,
+            req_id_to_index={"req_stream": 0},
+            apply_staged_writes=lambda: None,
+            remove_request=lambda req_id: 0,
+        )
+        runner.encoder_cache = None
+        runner.model_state = SimpleNamespace(
+            add_request=lambda *args, **kwargs: None,
+            apply_staged_writes=lambda: None,
+            remove_request=lambda req_id: True,
+        )
+        runner.block_tables = SimpleNamespace(
+            append_block_ids=lambda *args, **kwargs: None,
+        )
+        runner.lora_state = SimpleNamespace(
+            add_request=lambda *args, **kwargs: None,
+            remove_request=lambda req_id: True,
+        )
+        runner.sampler = None
+        runner.prompt_logprobs_worker = None
+        runner.is_last_pp_rank = False
+        runner.pp_handler = None
+
+        runner.swapatt_runtime.add_request("req_stream")
+
+        new_req = SimpleNamespace(
+            req_id="req_stream",
+            prompt_token_ids=[1, 2, 3],
+            prefill_token_ids=[1, 2, 3],
+            num_computed_tokens=0,
+            mm_features=None,
+            block_ids=[],
+            lora_request=None,
+            sampling_params=None,
+        )
+        scheduler_output = SimpleNamespace(scheduled_new_reqs=[new_req])
+
+        called_remove = False
+        orig_remove = runner._remove_request
+        def tracking_remove(req_id):
+            nonlocal called_remove
+            called_remove = True
+            return True
+        runner._remove_request = tracking_remove
+
+        runner.add_requests(scheduler_output)
+
+        assert called_remove
+        assert runner.swapatt_runtime.has_request("req_stream")
+        assert len(runner.swapatt_runtime._req_id_to_slot) == 1
+
+
+class TestAbortStepWorker:
+    def test_abort_step_on_model_exception(self):
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "l1_only"
+
+        runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        runtime.add_request("req_0")
+
+        from vllm.v1.attention.backends.swap_attn.runtime import (
+            SwapAttentionBatchContext,
+        )
+
+        batch_ctx = SwapAttentionBatchContext(
+            req_ids=("req_0",),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            num_scheduled_tokens=np.array([1], dtype=np.int32),
+            num_computed_tokens=np.array([0], dtype=np.int32),
+            prefill_lens=np.array([10], dtype=np.int32),
+            is_prefilling=np.array([True]),
+            runtime=runtime,
+        )
+        runtime.begin_step(batch_ctx)
+        runtime.mark_layer_ready("req_0", "L0")
+        assert runtime._step_layer_ready["L0"] == {runtime._req_id_to_slot["req_0"][0]}
+
+        runtime.abort_step()
+
+        assert runtime._batch_ctx is None
+        assert runtime._step_layer_ready == {}
+        assert runtime._step_layer_compressed == {}
+        assert runtime.get_phase("req_0") == _phase("INVALID")
+
+
+class TestSmallIntegration:
+    def test_require_layer_state_raises_for_inactive(self):
+        from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+
+        config = SwapAttentionConfig(policy="l1_only", l1_budget=8, l2_budget=16)
+        config.validate()
+        runtime = SwapAttentionRuntime(4, config)
+
+        assert runtime.is_active_layer("L0") is False
+
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        assert runtime.is_active_layer("L0") is True
+
+        assert runtime.has_request("r") is False
+        with pytest.raises(RuntimeError, match="layer is not active"):
+            runtime.require_layer_state("r", "L99")
+
+        runtime.add_request("r")
+        with pytest.raises(RuntimeError, match="missing request state"):
+            runtime.require_layer_state("r2", "L0")
+
+
+def _phase(name: str):
+    from vllm.v1.attention.backends.swap_attn.runtime import (
+        SwapAttentionPhase,
+    )
+    return getattr(SwapAttentionPhase, name)
