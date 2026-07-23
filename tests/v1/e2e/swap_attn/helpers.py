@@ -41,6 +41,46 @@ def _load_tokenizer(model_path: Path | None = None):
 
 
 # ---------------------------------------------------------------------------
+#  Golden identity validation
+# ---------------------------------------------------------------------------
+
+
+def validate_golden_identity(
+    golden: dict, model_path: Path, seed_path: Path, repo_root: Path
+) -> None:
+    """Verify golden identity fingerprints match current computed values.
+
+    Raises ``AssertionError`` with exact diff information on any mismatch.
+    """
+    from tests.v1.e2e.swap_attn.golden.identity import (
+        compute_code_fingerprint,
+        compute_model_fingerprint,
+        compute_seed_fingerprint,
+    )
+
+    model_fingerprint = compute_model_fingerprint(model_path)
+    assert golden["model_sha256"] == model_fingerprint, (
+        f"model_sha256 mismatch:\n"
+        f"  golden:  {golden['model_sha256']}\n"
+        f"  current: {model_fingerprint}"
+    )
+
+    seed_fingerprint = compute_seed_fingerprint(seed_path)
+    assert golden["seed_sha256"] == seed_fingerprint, (
+        f"seed_sha256 mismatch:\n"
+        f"  golden:  {golden['seed_sha256']}\n"
+        f"  current: {seed_fingerprint}"
+    )
+
+    code_fingerprint = compute_code_fingerprint(repo_root)
+    assert golden["code_fingerprint"] == code_fingerprint, (
+        f"code_fingerprint mismatch:\n"
+        f"  golden:  {golden['code_fingerprint']}\n"
+        f"  current: {code_fingerprint}"
+    )
+
+
+# ---------------------------------------------------------------------------
 #  Seed generation & verification
 # ---------------------------------------------------------------------------
 

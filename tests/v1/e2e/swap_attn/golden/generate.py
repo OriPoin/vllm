@@ -43,13 +43,18 @@ Output JSON schema
 """
 
 import argparse
-import hashlib
 import json
 import os
 import sys
 from pathlib import Path
 
 from vllm import LLM, SamplingParams
+
+from tests.v1.e2e.swap_attn.golden.identity import (
+    compute_code_fingerprint,
+    compute_model_fingerprint,
+    compute_seed_fingerprint,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[5]
 DEFAULT_MODEL = PROJECT_ROOT / "Model" / "Qwen3-0.6B"
@@ -61,14 +66,6 @@ TEST_SINK = 4
 TEST_BLOCK = 16
 MAX_MODEL_LEN = 16384
 DECODE_TOKENS = 8
-
-APPROVED_FILES = [
-    "tests/v1/e2e/swap_attn/golden/generate.py",
-    "tests/v1/e2e/swap_attn/golden/__init__.py",
-    "tests/v1/e2e/swap_attn/conftest.py",
-    "tests/v1/e2e/swap_attn/helpers.py",
-    "tests/v1/e2e/swap_attn/data/qwen3_prompt_seed.json",
-]
 
 SCENARIO_KEYS = [
     "startup_passthrough",
@@ -82,35 +79,6 @@ SCENARIO_KEYS = [
     "policy_full_short",
     "exact_16k_chunked",
 ]
-
-
-def _compute_model_sha256(model_path: Path) -> str:
-    h = hashlib.sha256()
-    for name in sorted(
-        ["model.safetensors", "config.json", "generation_config.json",
-         "tokenizer.json", "tokenizer_config.json"]
-    ):
-        data = (model_path / name).read_bytes()
-        h.update(f"{name}:{len(data)}:".encode())
-        h.update(data)
-    return h.hexdigest()
-
-
-def _compute_seed_sha256() -> str:
-    seed_path = (
-        Path(__file__).resolve().parent.parent / "data" / "qwen3_prompt_seed.json"
-    )
-    return hashlib.sha256(seed_path.read_bytes()).hexdigest()
-
-
-def _compute_code_fingerprint() -> str:
-    h = hashlib.sha256()
-    for rel in sorted(APPROVED_FILES):
-        path = PROJECT_ROOT / rel
-        data = path.read_bytes()
-        h.update(f"{rel}:{len(data)}:".encode())
-        h.update(data)
-    return h.hexdigest()
 
 
 def _build_engine_kwargs(model_path: Path, policy: str, max_num_batched_tokens=None, max_model_len=None):
@@ -159,9 +127,12 @@ def generate(args):
 
     from tests.v1.e2e.swap_attn.helpers import exact_prompt_token_ids
 
-    model_sha256 = _compute_model_sha256(model_path)
-    seed_sha256 = _compute_seed_sha256()
-    code_fingerprint = _compute_code_fingerprint()
+    model_sha256 = compute_model_fingerprint(model_path)
+    seed_path = (
+        Path(__file__).resolve().parent.parent / "data" / "qwen3_prompt_seed.json"
+    )
+    seed_sha256 = compute_seed_fingerprint(seed_path)
+    code_fingerprint = compute_code_fingerprint(PROJECT_ROOT)
 
     prompt_ids = {}
 

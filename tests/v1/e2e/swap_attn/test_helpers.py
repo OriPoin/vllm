@@ -242,6 +242,246 @@ class TestSnapshots:
 # ---------------------------------------------------------------------------
 
 
+class TestGoldenIdentity:
+    """Source-only tests for golden fingerprint and validation functions."""
+
+    def test_compute_model_fingerprint(self, tmp_path):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            compute_model_fingerprint,
+        )
+
+        for name in ["config.json", "generation_config.json",
+                     "model.safetensors", "tokenizer.json",
+                     "tokenizer_config.json"]:
+            (tmp_path / name).write_text(name)
+
+        fp = compute_model_fingerprint(tmp_path)
+        assert len(fp) == 64
+        assert fp == compute_model_fingerprint(tmp_path)
+
+        (tmp_path / "config.json").write_text("changed")
+        assert fp != compute_model_fingerprint(tmp_path)
+
+    def test_model_fingerprint_nul_separated(self, tmp_path):
+        import hashlib
+
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            compute_model_fingerprint,
+        )
+
+        for name in ["config.json", "generation_config.json",
+                     "model.safetensors", "tokenizer.json",
+                     "tokenizer_config.json"]:
+            (tmp_path / name).write_text(name)
+
+        hasher = hashlib.sha256()
+        for name in sorted(["config.json", "generation_config.json",
+                           "model.safetensors", "tokenizer.json",
+                           "tokenizer_config.json"]):
+            hasher.update(name.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update((tmp_path / name).read_bytes())
+        expected = hasher.hexdigest()
+        assert compute_model_fingerprint(tmp_path) == expected
+
+    def test_compute_seed_fingerprint(self, tmp_path):
+        import json
+
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            compute_seed_fingerprint,
+        )
+
+        seed_path = tmp_path / "seed.json"
+        payload = {
+            "model": "test",
+            "tokenizer_sha256": "a" * 64,
+            "token_ids": [1, 2, 3],
+            "sha256": "b" * 64,
+        }
+        seed_path.write_text(json.dumps(payload))
+
+        fp = compute_seed_fingerprint(seed_path)
+        assert len(fp) == 64
+
+        payload["token_ids"].append(4)
+        seed_path.write_text(json.dumps(payload))
+        assert fp != compute_seed_fingerprint(seed_path)
+
+    def test_seed_fingerprint_ignores_sha256_key(self, tmp_path):
+        import json
+
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            compute_seed_fingerprint,
+        )
+
+        seed_path = tmp_path / "seed.json"
+        payload = {
+            "model": "test",
+            "token_ids": [1, 2, 3],
+            "sha256": "a" * 64,
+        }
+        seed_path.write_text(json.dumps(payload))
+        fp1 = compute_seed_fingerprint(seed_path)
+
+        payload["sha256"] = "c" * 64
+        seed_path.write_text(json.dumps(payload))
+        fp2 = compute_seed_fingerprint(seed_path)
+
+        assert fp1 == fp2, "seed fingerprint should ignore sha256 key"
+
+    def test_compute_code_fingerprint(self, tmp_path):
+        import hashlib
+
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+            compute_code_fingerprint,
+        )
+
+        seen = set()
+        for rel in _APPROVED_SOURCE:
+            if rel in seen:
+                continue
+            seen.add(rel)
+            full = tmp_path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(f"content:{rel}")
+
+        fp = compute_code_fingerprint(tmp_path)
+        assert len(fp) == 64
+
+    def test_code_fingerprint_deterministic(self, tmp_path):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+            compute_code_fingerprint,
+        )
+
+        for rel in _APPROVED_SOURCE:
+            full = tmp_path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(f"content:{rel}")
+
+        fp1 = compute_code_fingerprint(tmp_path)
+        fp2 = compute_code_fingerprint(tmp_path)
+        assert fp1 == fp2
+
+    def test_get_approved_source(self):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+            get_approved_source,
+        )
+
+        source = get_approved_source()
+        assert len(source) == len(_APPROVED_SOURCE)
+        assert "tests/v1/e2e/swap_attn/helpers.py" in source
+
+    def test_validate_golden_identity_pass(self, tmp_path):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+            compute_code_fingerprint,
+            compute_model_fingerprint,
+            compute_seed_fingerprint,
+        )
+        from tests.v1.e2e.swap_attn.helpers import validate_golden_identity
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        for name in ["config.json", "generation_config.json",
+                     "model.safetensors", "tokenizer.json",
+                     "tokenizer_config.json"]:
+            (model_dir / name).write_text(name)
+
+        seed_path = tmp_path / "seed.json"
+        seed_path.write_text(
+            json.dumps({"model": "test", "token_ids": [1], "sha256": "x" * 64})
+        )
+
+        for rel in _APPROVED_SOURCE:
+            full = tmp_path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(f"content:{rel}")
+
+        golden = {
+            "model_sha256": compute_model_fingerprint(model_dir),
+            "seed_sha256": compute_seed_fingerprint(seed_path),
+            "code_fingerprint": compute_code_fingerprint(tmp_path),
+        }
+
+        validate_golden_identity(golden, model_dir, seed_path, tmp_path)
+
+    def test_validate_golden_identity_mismatch(self, tmp_path):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+        )
+        from tests.v1.e2e.swap_attn.helpers import validate_golden_identity
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        for name in ["config.json", "generation_config.json",
+                     "model.safetensors", "tokenizer.json",
+                     "tokenizer_config.json"]:
+            (model_dir / name).write_text(name)
+
+        seed_path = tmp_path / "seed.json"
+        seed_path.write_text(
+            json.dumps({"model": "test", "token_ids": [1], "sha256": "x" * 64})
+        )
+
+        for rel in _APPROVED_SOURCE:
+            full = tmp_path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(f"content:{rel}")
+
+        golden = {
+            "model_sha256": "0" * 64,
+            "seed_sha256": "1" * 64,
+            "code_fingerprint": "2" * 64,
+        }
+
+        with pytest.raises(AssertionError, match="model_sha256 mismatch"):
+            validate_golden_identity(golden, model_dir, seed_path, tmp_path)
+
+    def test_validate_golden_identity_model_only(self, tmp_path):
+        from tests.v1.e2e.swap_attn.golden.identity import (
+            _APPROVED_SOURCE,
+            compute_model_fingerprint,
+            compute_seed_fingerprint,
+            compute_code_fingerprint,
+        )
+        from tests.v1.e2e.swap_attn.helpers import validate_golden_identity
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        for name in ["config.json", "generation_config.json",
+                     "model.safetensors", "tokenizer.json",
+                     "tokenizer_config.json"]:
+            (model_dir / name).write_text(name)
+
+        seed_path = tmp_path / "seed.json"
+        seed_path.write_text(
+            json.dumps({"model": "test", "token_ids": [1], "sha256": "x" * 64})
+        )
+
+        for rel in _APPROVED_SOURCE:
+            full = tmp_path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(f"content:{rel}")
+
+        golden = {
+            "model_sha256": compute_model_fingerprint(model_dir),
+            "seed_sha256": compute_seed_fingerprint(seed_path),
+            "code_fingerprint": compute_code_fingerprint(tmp_path),
+        }
+
+        golden["model_sha256"] = "0" * 64
+        with pytest.raises(AssertionError, match="model_sha256 mismatch"):
+            validate_golden_identity(golden, model_dir, seed_path, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+#  Model-path / prerequisite tests
+# ---------------------------------------------------------------------------
+
+
 class TestModelResolution:
     def test_default_path_resolves(self):
         path = Path(os.environ.get("SWAPATT_MODEL_PATH", ""))

@@ -129,7 +129,7 @@ def test_startup_passthrough_parity(swapatt_model_path: Path, scenario_recorder)
     _check_hardware_prerequisites()
 
     prompt_ids = exact_prompt_token_ids(128)
-    sampling_params = SamplingParams(temperature=0, max_tokens=16)
+    sampling_params = SamplingParams(temperature=0, max_tokens=TEST_DECODE_TOKENS)
 
     triton_kwargs = _make_triton_engine_kwargs(swapatt_model_path)
     llm_triton = LLM(**triton_kwargs)

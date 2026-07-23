@@ -1,8 +1,8 @@
 {
-  "model_sha256": "d7f7ea76ab09574c195e54348ceec9169926cb394036053bcc92b7b757d750e3",
-  "seed_sha256": "21547ef90c867fced1b4c66b6f169ee47430bbd2a8603835bab0fde5e0a7c6f3",
-  "code_fingerprint": "4a02234f0f85a91345a804713e95828a81519fb3a3e35fdf9be855524b3bcbac",
-  "change_reason": "P5.5 compact decode correctness closure",
+  "model_sha256": "146ff1cfe4b98e5f5b2333a3d5eb92662cabf69787f974954b4e7aec9fd493b4",
+  "seed_sha256": "ca9cf7ee6ac7891dd58d3d95e7455931307447078d748e74769677f8f377eefe",
+  "code_fingerprint": "e622b102a6ef32c00c029583e2afe1b80e5f701a2bd94bf19f4038de7aebd6e4",
+  "change_reason": "P5.5.1 formal identity repair (unified fingerprints)",
   "engine_config": {
     "dtype": "float16",
     "l1_budget": 32,
