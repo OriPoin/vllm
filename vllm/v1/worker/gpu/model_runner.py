@@ -1732,15 +1732,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             "torch_allocated_bytes": int(
                 torch.cuda.memory_allocated(self.device)
+                if self.device.type == "cuda"
+                else 0
             ),
             "torch_reserved_bytes": int(
                 torch.cuda.memory_reserved(self.device)
+                if self.device.type == "cuda"
+                else 0
             ),
             "torch_max_allocated_bytes": int(
                 torch.cuda.max_memory_allocated(self.device)
+                if self.device.type == "cuda"
+                else 0
             ),
             "torch_max_reserved_bytes": int(
                 torch.cuda.max_memory_reserved(self.device)
+                if self.device.type == "cuda"
+                else 0
             ),
             "kv_cache_groups": self._swap_attention_kv_layout_groups(),
             "swap_attention": runtime,

@@ -245,7 +245,7 @@ def test_begin_step_stores_batch_context():
     assert runtime._batch_ctx is batch
 
 
-def test_begin_step_rejects_nested():
+def test_begin_step_end_step_clears_context():
     runtime = _make_runtime(max_num_reqs=4)
     batch = SwapAttentionBatchContext(
         req_ids=("a",),
@@ -257,8 +257,33 @@ def test_begin_step_rejects_nested():
         runtime=runtime,
     )
     runtime.begin_step(batch)
-    with pytest.raises(RuntimeError, match="nested begin_step"):
-        runtime.begin_step(batch)
+    runtime.end_step()
+    assert runtime._batch_ctx is None
+
+
+def test_begin_step_replaces_unfinished_step():
+    runtime = _make_runtime(max_num_reqs=4)
+    batch1 = SwapAttentionBatchContext(
+        req_ids=("a",),
+        query_start_loc=torch.tensor([0, 2]),
+        num_scheduled_tokens=np.array([2]),
+        num_computed_tokens=np.array([0]),
+        prefill_lens=np.array([10]),
+        is_prefilling=np.array([True]),
+        runtime=runtime,
+    )
+    batch2 = SwapAttentionBatchContext(
+        req_ids=("b",),
+        query_start_loc=torch.tensor([0, 1]),
+        num_scheduled_tokens=np.array([1]),
+        num_computed_tokens=np.array([0]),
+        prefill_lens=np.array([5]),
+        is_prefilling=np.array([True]),
+        runtime=runtime,
+    )
+    runtime.begin_step(batch1)
+    runtime.begin_step(batch2)
+    assert runtime._batch_ctx is batch2
 
 
 def test_finish_step_without_begin_step_raises():

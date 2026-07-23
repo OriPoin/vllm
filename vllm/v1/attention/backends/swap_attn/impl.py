@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SwapAttention passthrough implementation skeleton."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.v1.attention.backend import AttentionLayer
@@ -9,6 +13,12 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
     TritonAttentionMetadata,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.swap_attn.runtime import (
+        SwapAttentionLayerState,
+        SwapAttentionRuntime,
+    )
 
 
 class SwapAttentionImpl(TritonAttentionImpl):
@@ -46,8 +56,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
     def _append_l1(
         self,
-        runtime: "SwapAttentionRuntime",
-        state: "SwapAttentionLayerState",
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
         new_k: torch.Tensor,
@@ -69,8 +79,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
     def _update_l2_from_eviction(
         self,
-        runtime: "SwapAttentionRuntime",
-        state: "SwapAttentionLayerState",
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
         query: torch.Tensor,
@@ -127,8 +137,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
     def _append_l3(
         self,
-        runtime: "SwapAttentionRuntime",
-        state: "SwapAttentionLayerState",
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
         query: torch.Tensor,
@@ -178,8 +188,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
     def _compact_decode(
         self,
-        runtime: "SwapAttentionRuntime",
-        state: "SwapAttentionLayerState",
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
         query: torch.Tensor,
@@ -225,7 +235,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
                 staging = runtime._pools["l3_staging"]
                 l3_elem_bytes = l3_pinned_k.element_size()
-                l3_token_bytes = l3_pinned_k.shape[-2] * l3_pinned_k.shape[-1] * l3_elem_bytes
+                l3_token_bytes = (
+                    l3_pinned_k.shape[-2]
+                    * l3_pinned_k.shape[-1]
+                    * l3_elem_bytes
+                )
                 staging[slot, 0, :l3_fill].copy_(
                     l3_pinned_k[:l3_fill], non_blocking=False
                 )
@@ -298,7 +312,9 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     l3_pinned_v[:l3_new_n].copy_(
                         l3_rem_v, non_blocking=False
                     )
-                    runtime.increment_counter("l3_d2h_bytes", l3_new_n * l3_token_bytes * 2)
+                    runtime.increment_counter(
+                        "l3_d2h_bytes", l3_new_n * l3_token_bytes * 2
+                    )
                     runtime.set_l3_fill(req_id, layer_name, l3_new_n)
 
         # Step 3: Append current K/V to L1 before attention
@@ -370,7 +386,10 @@ class SwapAttentionImpl(TritonAttentionImpl):
         if attn_metadata is None:
             return result
 
-        from vllm.forward_context import get_forward_context, is_forward_context_available
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
 
         if not is_forward_context_available():
             return result
@@ -398,11 +417,9 @@ class SwapAttentionImpl(TritonAttentionImpl):
             SwapAttentionPhase,
         )
 
-        has_prefills = False
         for i, req_id in enumerate(req_ids):
             if not swapatt_ctx.is_prefilling[i]:
                 continue
-            has_prefills = True
 
             state = runtime.require_layer_state(req_id, layer_name)
 
@@ -432,9 +449,12 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
             runtime.set_tail_q_fill(req_id, layer_name, new_fill)
 
-            if int(num_computed[i]) + int(num_scheduled[i]) >= int(prefill_lens[i]):
-                if state.phase == SwapAttentionPhase.PREFILLING:
-                    runtime.mark_layer_ready(req_id, layer_name)
+            if (
+                int(num_computed[i]) + int(num_scheduled[i])
+                >= int(prefill_lens[i])
+                and state.phase == SwapAttentionPhase.PREFILLING
+            ):
+                runtime.mark_layer_ready(req_id, layer_name)
 
         # --- DECODE PATH: single-token decode ---
         from vllm.v1.attention.backends.swap_attn.ops import (
@@ -458,7 +478,10 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if layer_config.policy == "passthrough":
                 continue
 
-            if phase != SwapAttentionPhase.READY and phase != SwapAttentionPhase.COMPRESSED:
+            if (
+                phase != SwapAttentionPhase.READY
+                and phase != SwapAttentionPhase.COMPRESSED
+            ):
                 raise RuntimeError(
                     f"SwapAttention: unexpected phase {phase} for "
                     f"req_id={req_id}. Expected READY or COMPRESSED for decode."
@@ -519,8 +542,12 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
                         l2_indices = select_with_sink(scores, l2_budget, sink_count)
                         n_selected = min(l2_indices.shape[0], state.l2_k.shape[0])
-                        state.l2_k[:n_selected] = history_prefix_k[l2_indices[:n_selected]]
-                        state.l2_v[:n_selected] = history_prefix_v[l2_indices[:n_selected]]
+                        state.l2_k[:n_selected] = history_prefix_k[
+                            l2_indices[:n_selected]
+                        ]
+                        state.l2_v[:n_selected] = history_prefix_v[
+                            l2_indices[:n_selected]
+                        ]
                         runtime.set_l2_fill(req_id, layer_name, n_selected)
 
                         if layer_config.uses_l3:

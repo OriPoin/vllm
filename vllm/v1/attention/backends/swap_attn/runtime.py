@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SwapAttention per-request runtime state management."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 
 import numpy as np
@@ -547,6 +547,7 @@ class SwapAttentionRuntime:
     def end_step(self) -> None:
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
+        self._batch_ctx = None
 
     def abort_step(self) -> None:
         if self._batch_ctx is not None:
@@ -594,12 +595,22 @@ class SwapAttentionRuntime:
                     "requests_removed": self._counters.requests_removed,
                     "compressions_completed": self._counters.compressions_completed,
                     "request_restarts": self._counters.request_restarts,
-                    "mixed_prefill_decode_steps": self._counters.mixed_prefill_decode_steps,
-                    "bootstrap_layer_calls": self._counters.bootstrap_layer_calls,
-                    "compact_decode_layer_calls": self._counters.compact_decode_layer_calls,
-                    "native_full_attn_layer_calls": self._counters.native_full_attn_layer_calls,
+                    "mixed_prefill_decode_steps": (
+                        self._counters.mixed_prefill_decode_steps
+                    ),
+                    "bootstrap_layer_calls": (
+                        self._counters.bootstrap_layer_calls
+                    ),
+                    "compact_decode_layer_calls": (
+                        self._counters.compact_decode_layer_calls
+                    ),
+                    "native_full_attn_layer_calls": (
+                        self._counters.native_full_attn_layer_calls
+                    ),
                     "l3_score_checks": self._counters.l3_score_checks,
-                    "l3_triggered_rebalances": self._counters.l3_triggered_rebalances,
+                    "l3_triggered_rebalances": (
+                        self._counters.l3_triggered_rebalances
+                    ),
                     "l3_h2d_bytes": self._counters.l3_h2d_bytes,
                     "l3_d2h_bytes": self._counters.l3_d2h_bytes,
                 }

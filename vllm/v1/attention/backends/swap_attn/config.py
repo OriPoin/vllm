@@ -88,7 +88,9 @@ class SwapAttentionConfig:
         if self.uses_l3 and self.l3_budget <= 0:
             raise ValueError(f"l3_budget must be > 0, got {self.l3_budget}")
         if self.num_sink_tokens < 0:
-            raise ValueError(f"num_sink_tokens must be >= 0, got {self.num_sink_tokens}")
+            raise ValueError(
+                f"num_sink_tokens must be >= 0, got {self.num_sink_tokens}"
+            )
         if self.uses_sink and self.num_sink_tokens > self.l2_budget:
             raise ValueError(
                 f"num_sink_tokens ({self.num_sink_tokens}) "

@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SwapAttention single-type KV cache manager."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 
