@@ -57,13 +57,15 @@ def _prom_counter(name: str, metrics_snapshot: list) -> int:
     return 0
 
 
-def _make_preempt_engine_args(model_path: Path) -> AsyncEngineArgs:
+def _make_preempt_engine_args(
+    model_path: Path, candidate_blocks: int | None = None
+) -> AsyncEngineArgs:
     return AsyncEngineArgs(
         model=str(model_path),
         dtype="float16",
         enforce_eager=True,
         gpu_memory_utilization=PREEMPT_GPU_UTIL,
-        max_model_len=PREEMPT_MAX_MODEL_LEN,
+        max_model_len=2304 if candidate_blocks is not None else PREEMPT_MAX_MODEL_LEN,
         max_num_seqs=PREEMPT_MAX_NUM_SEQS,
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -73,6 +75,8 @@ def _make_preempt_engine_args(model_path: Path) -> AsyncEngineArgs:
         async_scheduling=False,
         enable_prefix_caching=False,
         block_size=PREEMPT_BLOCK_SIZE,
+        num_gpu_blocks_override=candidate_blocks,
+        scheduling_policy="priority" if candidate_blocks is not None else "fcfs",
         attention_config={
             "backend": "SWAP_ATT",
             "swap_policy": "full",
@@ -165,7 +169,12 @@ async def test_forced_preemption(swapatt_model_path: Path):
     mpatch = __import__("pytest").MonkeyPatch()
     mpatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     try:
-        engine_args = _make_preempt_engine_args(swapatt_model_path)
+        preempt_blocks_int = (
+            int(preempt_blocks_str) if preempt_blocks_str is not None else None
+        )
+        engine_args = _make_preempt_engine_args(
+            swapatt_model_path, candidate_blocks=preempt_blocks_int
+        )
         engine = AsyncLLM.from_engine_args(engine_args)
     except Exception:
         mpatch.undo()
@@ -347,7 +356,7 @@ async def test_forced_preemption(swapatt_model_path: Path):
             _write_calibration_result(
                 "accepted",
                 counter_deltas,
-                PREEMPT_L1_BUDGET // PREEMPT_BLOCK_SIZE,
+                preempt_blocks_int,
                 restart_delta,
             )
             return
@@ -357,7 +366,7 @@ async def test_forced_preemption(swapatt_model_path: Path):
             _write_calibration_result(
                 "probe_error",
                 {},
-                PREEMPT_L1_BUDGET // PREEMPT_BLOCK_SIZE,
+                preempt_blocks_int,
                 0,
             )
         raise

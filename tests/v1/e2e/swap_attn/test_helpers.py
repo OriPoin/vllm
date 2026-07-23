@@ -505,3 +505,32 @@ def test_leak():
         markers = records[0]["markers"]
         assert "slow" in markers
         assert "swapatt_scenario" in markers
+
+
+# ---------------------------------------------------------------------------
+#  Preempt engine args construction tests (source-only, no GPU)
+# ---------------------------------------------------------------------------
+
+
+class TestPreemptEngineArgs:
+    def test_candidate_blocks_injected(self):
+        from tests.v1.e2e.swap_attn.test_preemption import (
+            _make_preempt_engine_args,
+        )
+
+        args = _make_preempt_engine_args(
+            Path("/fake/model"), candidate_blocks=417
+        )
+        assert args.num_gpu_blocks_override == 417
+        assert args.scheduling_policy == "priority"
+        assert args.max_model_len == 2304
+        assert args.max_num_seqs == 8
+
+    def test_no_candidate_blocks_preserves_defaults(self):
+        from tests.v1.e2e.swap_attn.test_preemption import (
+            _make_preempt_engine_args,
+        )
+
+        args = _make_preempt_engine_args(Path("/fake/model"))
+        assert args.num_gpu_blocks_override is None
+        assert args.max_model_len == 16384
