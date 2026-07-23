@@ -6,6 +6,7 @@ Uses priority scheduling with A=10 (victim) and B=0 (protected) to force
 SwapAttention preemption, then validates restart semantics and cleanup.
 """
 
+import asyncio
 import json
 import os
 import time
@@ -27,6 +28,9 @@ from tests.v1.e2e.swap_attn.conftest import (
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
+)
+from tests.v1.e2e.swap_attn.preemption_contract import (
+    classify_preemption_observation,
 )
 
 PREEMPT_L1_BUDGET = 1968
@@ -205,12 +209,10 @@ async def test_forced_preemption(swapatt_model_path: Path):
                 ):
                     for completion in out.outputs:
                         a_tokens.extend(completion.token_ids)
-            except Exception:
-                pass
             finally:
                 a_done = True
 
-        task_a = __import__("asyncio").create_task(_drain_a())
+        task_a = asyncio.create_task(_drain_a())
 
         await _await_condition(
             lambda: _get_worker_snapshot(engine),
@@ -260,12 +262,10 @@ async def test_forced_preemption(swapatt_model_path: Path):
                 ):
                     for completion in out.outputs:
                         b_tokens.extend(completion.token_ids)
-            except Exception:
-                pass
             finally:
                 b_done = True
 
-        task_b = __import__("asyncio").create_task(_drain_b())
+        task_b = asyncio.create_task(_drain_b())
 
         async def _both_compressed_probe():
             snap = await _get_worker_snapshot(engine)
@@ -304,10 +304,20 @@ async def test_forced_preemption(swapatt_model_path: Path):
             f"B advanced by {b_advance} tokens before preemption, expected <= 64"
         )
 
-        await __import__("asyncio").sleep(2.0)
+        await asyncio.gather(task_a, task_b, return_exceptions=True)
 
-        while not (a_done and b_done):
-            await __import__("asyncio").sleep(0.01)
+        for t in (task_a, task_b):
+            exc = t.exception()
+            if exc is not None:
+                if calibration_mode:
+                    _write_calibration_result(
+                        "probe_error",
+                        {},
+                        preempt_blocks_int,
+                        0,
+                    )
+                    return
+                raise exc
 
         after_snap = await _get_worker_snapshot(engine)
         after_metrics = await _get_metrics()
@@ -353,8 +363,15 @@ async def test_forced_preemption(swapatt_model_path: Path):
                     - _snapshot_counter(before_snap, "compressions_completed")
                 ),
             }
+            outcome = classify_preemption_observation(
+                both_compressed=True,
+                restart_delta=restart_delta,
+                b_advance=b_advance,
+                a_completed=a_done,
+                b_completed=b_done,
+            )
             _write_calibration_result(
-                "accepted",
+                outcome,
                 counter_deltas,
                 preempt_blocks_int,
                 restart_delta,

@@ -534,3 +534,106 @@ class TestPreemptEngineArgs:
         args = _make_preempt_engine_args(Path("/fake/model"))
         assert args.num_gpu_blocks_override is None
         assert args.max_model_len == 16384
+
+
+# ---------------------------------------------------------------------------
+#  Preemption classification tests (source-only, no GPU)
+# ---------------------------------------------------------------------------
+
+
+class TestClassifyPreemptionObservation:
+    def test_classify_too_small(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=False,
+                restart_delta=1,
+                b_advance=0,
+                a_completed=False,
+                b_completed=False,
+            )
+            == "too_small"
+        )
+
+    def test_classify_accepted(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=True,
+                restart_delta=1,
+                b_advance=32,
+                a_completed=True,
+                b_completed=True,
+            )
+            == "accepted"
+        )
+
+    def test_classify_too_large(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=True,
+                restart_delta=0,
+                b_advance=65,
+                a_completed=False,
+                b_completed=True,
+            )
+            == "too_large"
+        )
+
+    def test_classify_too_large_b_advance(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=True,
+                restart_delta=2,
+                b_advance=65,
+                a_completed=True,
+                b_completed=True,
+            )
+            == "too_large"
+        )
+
+    def test_classify_probe_error_not_accepted(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=True,
+                restart_delta=1,
+                b_advance=32,
+                a_completed=False,
+                b_completed=False,
+            )
+            == "probe_error"
+        )
+
+    def test_classify_probe_error_no_restart_no_compress(self):
+        from tests.v1.e2e.swap_attn.preemption_contract import (
+            classify_preemption_observation,
+        )
+
+        assert (
+            classify_preemption_observation(
+                both_compressed=False,
+                restart_delta=0,
+                b_advance=0,
+                a_completed=False,
+                b_completed=False,
+            )
+            == "probe_error"
+        )
