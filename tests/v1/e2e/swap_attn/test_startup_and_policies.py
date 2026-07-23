@@ -125,7 +125,7 @@ def _snapshot_counter(snapshot: dict | None, counter_name: str) -> int:
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("startup_passthrough")
-def test_startup_passthrough_parity(swapatt_model_path: Path):
+def test_startup_passthrough_parity(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     prompt_ids = exact_prompt_token_ids(128)
@@ -146,12 +146,33 @@ def test_startup_passthrough_parity(swapatt_model_path: Path):
     swap_kwargs = _make_swap_engine_kwargs(swapatt_model_path, "passthrough")
     llm_swap = LLM(**swap_kwargs)
     try:
+        before_worker = worker_snapshot(llm_swap)
+        before_prom = get_metrics_snapshot()
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_worker, before_prom)
+
         result_swap = llm_swap.generate(
             {"prompt_token_ids": prompt_ids}, sampling_params
         )
         tokens_swap = list(result_swap[0].outputs[0].token_ids)
 
         snap = worker_snapshot(llm_swap)
+        after_prom = get_metrics_snapshot()
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(tokens_swap)
+            scenario_recorder.record_after(snap, after_prom)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_prom
+            )
+            scenario_recorder.record_final_resources(
+                snap.get("active_slots", 0) if snap else 0,
+                snap.get("compressed_slots", 0) if snap else 0,
+                free_blocks,
+            )
+            scenario_recorder.record_golden_comparison(
+                "startup_passthrough", tokens_triton, tokens_swap
+            )
+
         assert snap is not None
         assert snap["gpu_compact_pool_bytes"] == 0, (
             "passthrough should have zero compact bytes"
@@ -182,6 +203,7 @@ def _run_policy_test(
     prompt_len: int,
     decode_tokens: int = TEST_DECODE_TOKENS,
     ignore_eos: bool = True,
+    scenario_recorder=None,
 ):
     _check_hardware_prerequisites()
 
@@ -195,6 +217,8 @@ def _run_policy_test(
     try:
         before_prom = get_metrics_snapshot()
         before_worker = worker_snapshot(llm)
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_worker, before_prom)
 
         result = llm.generate(
             {"prompt_token_ids": prompt_ids}, sampling_params
@@ -203,6 +227,26 @@ def _run_policy_test(
 
         after_worker = worker_snapshot(llm)
         after_prom = get_metrics_snapshot()
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(output_tokens)
+            scenario_recorder.record_after(after_worker, after_prom)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_prom
+            )
+            scenario_recorder.record_final_resources(
+                after_worker.get("active_slots", 0) if after_worker else 0,
+                after_worker.get("compressed_slots", 0) if after_worker else 0,
+                free_blocks,
+            )
+            g = _load_golden()
+            expected = (
+                g.get("outputs", {}).get(scenario_key)
+                if g is not None else None
+            )
+            scenario_recorder.record_golden_comparison(
+                scenario_key, expected, output_tokens
+            )
 
         comp_ack_delta = (
             _snapshot_counter(after_worker, "compressions_completed")
@@ -286,30 +330,30 @@ def _run_policy_test(
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_only")
-def test_policy_l1_only(swapatt_model_path: Path):
+def test_policy_l1_only(swapatt_model_path: Path, scenario_recorder):
     _run_policy_test(swapatt_model_path, "l1_only", "policy_l1_only",
-                     prompt_len=128)
+                     prompt_len=128, scenario_recorder=scenario_recorder)
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_l2")
-def test_policy_l1_l2(swapatt_model_path: Path):
+def test_policy_l1_l2(swapatt_model_path: Path, scenario_recorder):
     _run_policy_test(swapatt_model_path, "l1_l2", "policy_l1_l2",
-                     prompt_len=128)
+                     prompt_len=128, scenario_recorder=scenario_recorder)
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_l2_sink")
-def test_policy_l1_l2_sink(swapatt_model_path: Path):
+def test_policy_l1_l2_sink(swapatt_model_path: Path, scenario_recorder):
     _run_policy_test(swapatt_model_path, "l1_l2_sink", "policy_l1_l2_sink",
-                     prompt_len=128)
+                     prompt_len=128, scenario_recorder=scenario_recorder)
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_full")
-def test_policy_full(swapatt_model_path: Path):
+def test_policy_full(swapatt_model_path: Path, scenario_recorder):
     _run_policy_test(swapatt_model_path, "full", "policy_full",
-                     prompt_len=128)
+                     prompt_len=128, scenario_recorder=scenario_recorder)
 
 
 # ---------------------------------------------------------------------------
@@ -318,8 +362,13 @@ def test_policy_full(swapatt_model_path: Path):
 
 
 @pytest.mark.swapatt_e2e
-@pytest.mark.parametrize("policy", ["l1_only", "l1_l2", "l1_l2_sink", "full"])
-def test_short_context_fills(swapatt_model_path: Path, policy: str):
+@pytest.mark.parametrize("policy", [
+    pytest.param("l1_only", marks=pytest.mark.swapatt_scenario("policy_l1_only")),
+    pytest.param("l1_l2", marks=pytest.mark.swapatt_scenario("policy_l1_l2")),
+    pytest.param("l1_l2_sink", marks=pytest.mark.swapatt_scenario("policy_l1_l2_sink")),
+    pytest.param("full", marks=pytest.mark.swapatt_scenario("policy_full")),
+])
+def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_recorder):
     _check_hardware_prerequisites()
 
     prompt_len = 8
@@ -335,6 +384,8 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str):
     try:
         before_prom = get_metrics_snapshot()
         before_worker = worker_snapshot(llm)
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_worker, before_prom)
 
         result = llm.generate(
             {"prompt_token_ids": prompt_ids}, sampling_params
@@ -343,6 +394,25 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str):
 
         after_worker = worker_snapshot(llm)
         after_prom = get_metrics_snapshot()
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(output_tokens)
+            scenario_recorder.record_after(after_worker, after_prom)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_prom
+            )
+            scenario_recorder.record_final_resources(
+                after_worker.get("active_slots", 0) if after_worker else 0,
+                after_worker.get("compressed_slots", 0) if after_worker else 0,
+                free_blocks,
+            )
+            scenario_key = f"policy_{policy}"
+            g = _load_golden()
+            short_key = f"{scenario_key}_short"
+            expected = g.get("outputs", {}).get(short_key) if g is not None else None
+            scenario_recorder.record_golden_comparison(
+                short_key, expected, output_tokens
+            )
 
         assert len(output_tokens) > 0, "short-context should produce tokens"
 

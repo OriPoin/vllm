@@ -274,6 +274,132 @@ def metric_snapshot(
 
 
 # ---------------------------------------------------------------------------
+#  ScenarioRecorder — machine-readable E2E evidence
+# ---------------------------------------------------------------------------
+
+
+class ScenarioRecorder:
+    """Collects per-test stats for formal P5.5 launcher audit.
+
+    The fixture writes an atomic ``stats.json`` on teardown regardless of
+    pass/fail.  Call record methods from the test body.
+    """
+
+    def __init__(self, scenario_key: str, scenario_id: str, nodeid: str):
+        self.record: dict = {
+            "scenario_id": scenario_id,
+            "scenario_key": scenario_key,
+            "status": "running",
+            "before_worker": None,
+            "after_worker": None,
+            "before_metrics": None,
+            "after_metrics": None,
+            "deltas": {},
+            "output_token_ids": None,
+            "golden_key": None,
+            "golden_match": None,
+            "final_resources": None,
+            "failure": None,
+        }
+
+    # ------------------------------------------------------------------
+    #  Public helpers
+    # ------------------------------------------------------------------
+
+    def record_before(
+        self, worker_snap: dict | None, metrics_snap: list
+    ) -> None:
+        self.record["before_worker"] = worker_snap
+        self.record["before_metrics"] = [
+            self._metric_to_dict(m) for m in metrics_snap
+        ]
+
+    def record_after(
+        self, worker_snap: dict | None, metrics_snap: list
+    ) -> None:
+        self.record["after_worker"] = worker_snap
+        self.record["after_metrics"] = [
+            self._metric_to_dict(m) for m in metrics_snap
+        ]
+        self._compute_deltas()
+
+    def record_output(self, token_ids: list[int]) -> None:
+        self.record["output_token_ids"] = list(token_ids)
+
+    def record_final_resources(
+        self, active_slots: int, compressed_slots: int, free_blocks: int
+    ) -> None:
+        self.record["final_resources"] = {
+            "active_slots": int(active_slots),
+            "compressed_slots": int(compressed_slots),
+            "current_free_blocks": int(free_blocks),
+        }
+
+    def record_golden_comparison(
+        self,
+        golden_key: str,
+        expected_ids: list[int] | None,
+        got_ids: list[int] | None,
+    ) -> None:
+        self.record["golden_key"] = golden_key
+        if expected_ids is not None and got_ids is not None:
+            self.record["golden_match"] = expected_ids == got_ids
+        else:
+            self.record["golden_match"] = None
+
+    def record_failure(self, message: str) -> None:
+        self.record["failure"] = message
+
+    # ------------------------------------------------------------------
+    #  Internal
+    # ------------------------------------------------------------------
+
+    def _compute_deltas(self) -> None:
+        before_w = self.record.get("before_worker") or {}
+        after_w = self.record.get("after_worker") or {}
+        before_counters = before_w.get("counters", {})
+        after_counters = after_w.get("counters", {})
+        all_counter_keys = set(before_counters) | set(after_counters)
+        for ck in sorted(all_counter_keys):
+            bv = before_counters.get(ck, 0)
+            av = after_counters.get(ck, 0)
+            delta = av - bv
+            if delta != 0:
+                self.record["deltas"][ck] = delta
+
+        before_metrics = self.record.get("before_metrics") or []
+        after_metrics = self.record.get("after_metrics") or []
+        bm_by_name: dict[str, dict] = {
+            m["name"]: m for m in before_metrics
+        }
+        for am in after_metrics:
+            name = am["name"]
+            bm = bm_by_name.get(name)
+            bv = bm["value"] if bm else 0
+            av = am["value"]
+            try:
+                delta = av - bv
+            except (TypeError, ValueError):
+                continue
+            if delta != 0:
+                self.record["deltas"][f"metric:{name}"] = delta
+
+    @staticmethod
+    def _metric_to_dict(m) -> dict:
+        d: dict = {
+            "name": m.name,
+            "labels": dict(m.labels) if getattr(m, "labels", None) else {},
+        }
+        if isinstance(m, Counter) or isinstance(m, Gauge):
+            d["value"] = int(m.value) if isinstance(m.value, float) else m.value
+        elif isinstance(m, Histogram):
+            d["value"] = getattr(m, "_sum", getattr(m, "sum", {}))
+        else:
+            d["value"] = getattr(m, "value", None)
+        return d
+
+
+# ---------------------------------------------------------------------------
 #  CLI: --write-seed
 # ---------------------------------------------------------------------------
 

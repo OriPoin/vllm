@@ -148,7 +148,7 @@ def _get_gpu_memory_mib():
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_stress
 @pytest.mark.swapatt_scenario("resource_reuse")
-def test_resource_reuse(swapatt_model_path: Path):
+def test_resource_reuse(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     mpatch = pytest.MonkeyPatch()
@@ -170,6 +170,11 @@ def test_resource_reuse(swapatt_model_path: Path):
             "vllm:swap_attention_current_free_blocks", get_metrics_snapshot()
         )
         baseline_memory_mib = _get_gpu_memory_mib()
+
+        before_prom = get_metrics_snapshot()
+        before_worker = worker_snapshot(llm)
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_worker, before_prom)
 
         for wave in range(5):
             for i in range(2):
@@ -205,6 +210,19 @@ def test_resource_reuse(swapatt_model_path: Path):
         assert final_free == baseline_free, (
             f"final free blocks={final_free} expected baseline={baseline_free}"
         )
+
+        if scenario_recorder is not None:
+            final_snap = worker_snapshot(llm)
+            after_prom = get_metrics_snapshot()
+            scenario_recorder.record_after(final_snap, after_prom)
+            scenario_recorder.record_final_resources(
+                final_snap.get("active_slots", 0) if final_snap else 0,
+                final_snap.get("compressed_slots", 0) if final_snap else 0,
+                final_free,
+            )
+            scenario_recorder.record_golden_comparison(
+                "resource_reuse", None, None
+            )
 
     finally:
         del llm
@@ -242,7 +260,7 @@ def _per_group_block_count() -> int:
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("cache_group_isolation")
 @pytest.mark.asyncio
-async def test_cache_group_isolation(swapatt_model_path: Path):
+async def test_cache_group_isolation(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     mpatch = pytest.MonkeyPatch()
@@ -257,6 +275,8 @@ async def test_cache_group_isolation(swapatt_model_path: Path):
         prompt_ids = exact_prompt_token_ids(RESOURCE_L1_BUDGET + RESOURCE_L2_BUDGET + 64)
 
         before_metrics = get_metrics_snapshot()
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(None, before_metrics)
 
         gen = engine.generate(
             request_id="iso-req",
@@ -342,6 +362,21 @@ async def test_cache_group_isolation(swapatt_model_path: Path):
         assert compact_after > 0, (
             "compact_decode_layer_calls should continue after reclaim"
         )
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(tokens)
+            scenario_recorder.record_after(after_snap, get_metrics_snapshot())
+            free_blocks = _gauge_value(
+                "vllm:swap_attention_current_free_blocks", get_metrics_snapshot()
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            scenario_recorder.record_golden_comparison(
+                "cache_group_isolation", None, tokens
+            )
 
     finally:
         engine.shutdown()

@@ -313,12 +313,19 @@ _REQUIRED_MODEL_FILES = (
 )
 
 _REQUIRED_SCENARIO_KEYS = frozenset({
-    "passthrough_parity", "l1_only_produce", "l1_l2_produce",
-    "l1_l2_sink_produce", "full_produce",
-    "single_request_16k_prompt", "chunked_prefill_4x4096",
-    "mixed_batch_prefill_decode", "16_concurrent",
-    "abort_and_reuse", "preemption_rebuild",
-    "no_leak_after_batch", "inactive_layer_kv_preserved",
+    "startup_passthrough",
+    "policy_l1_only",
+    "policy_l1_l2",
+    "policy_l1_l2_sink",
+    "policy_full",
+    "exact_16k_chunked",
+    "mixed_batch",
+    "concurrent_16",
+    "abort_reuse",
+    "forced_preemption",
+    "resource_reuse",
+    "cache_group_isolation",
+    "streaming_input",
 })
 
 def pytest_addoption(parser):
@@ -382,8 +389,8 @@ def pytest_collection_modifyitems(config, items):
 
 class TestCollectionContract:
     def test_all_required_keys_count(self):
-        assert REQUIRED_KEY_COUNT == 19, (
-            f"Expected 19 required scenario keys, got {REQUIRED_KEY_COUNT}: "
+        assert REQUIRED_KEY_COUNT == 13, (
+            f"Expected 13 required scenario keys, got {REQUIRED_KEY_COUNT}: "
             f"{sorted(_REQUIRED_SCENARIO_KEYS)}"
         )
 
@@ -393,11 +400,11 @@ class TestCollectionContract:
             """
 import pytest
 
-@pytest.mark.swapatt_scenario("passthrough_parity")
+@pytest.mark.swapatt_scenario("startup_passthrough")
 def test_a():
     pass
 
-@pytest.mark.swapatt_scenario("full_produce")
+@pytest.mark.swapatt_scenario("policy_full")
 def test_b():
     pass
 
@@ -410,7 +417,7 @@ def test_no_marker():
         assert outfile.exists()
         records = json.loads(outfile.read_text())
         keys = {r["scenario_key"] for r in records if r["scenario_key"]}
-        assert keys == {"passthrough_parity", "full_produce"}
+        assert keys == {"startup_passthrough", "policy_full"}
 
     def test_required_target_and_full_scenario_are_independent(
         self, tmp_path
@@ -420,11 +427,11 @@ def test_no_marker():
             """
 import pytest
 
-@pytest.mark.swapatt_scenario("passthrough_parity")
+@pytest.mark.swapatt_scenario("startup_passthrough")
 def test_a():
     pass
 
-@pytest.mark.swapatt_scenario("full_produce")
+@pytest.mark.swapatt_scenario("policy_full")
 def test_b():
     pass
 """,
@@ -440,7 +447,7 @@ def test_b():
             """
 import pytest
 
-@pytest.mark.swapatt_scenario("passthrough_parity")
+@pytest.mark.swapatt_scenario("startup_passthrough")
 def test_a():
     pass
 """,
@@ -457,7 +464,7 @@ def test_a():
             """
 import pytest
 
-@pytest.mark.swapatt_scenario("passthrough_parity")
+@pytest.mark.swapatt_scenario("startup_passthrough")
 def test_a():
     pass
 """,
@@ -467,7 +474,7 @@ def test_a():
         records = json.loads(outfile.read_text())
         assert len(records) == 1
         keys = [r["scenario_key"] for r in records]
-        assert keys == ["passthrough_parity"]
+        assert keys == ["startup_passthrough"]
 
     def test_nodeid_included_in_collection(self, tmp_path):
         outfile = tmp_path / "collection.json"
@@ -475,7 +482,7 @@ def test_a():
             """
 import pytest
 
-@pytest.mark.swapatt_scenario("l1_only_produce")
+@pytest.mark.swapatt_scenario("policy_l1_only")
 def test_hello():
     pass
 """,
@@ -484,7 +491,7 @@ def test_hello():
         records = json.loads(outfile.read_text())
         assert len(records) == 1
         assert "test_hello" in records[0]["nodeid"]
-        assert records[0]["scenario_key"] == "l1_only_produce"
+        assert records[0]["scenario_key"] == "policy_l1_only"
         assert "swapatt_scenario" in records[0]["markers"]
 
     def test_markers_captured_for_each_node(self, tmp_path):
@@ -494,7 +501,7 @@ def test_hello():
 import pytest
 
 @pytest.mark.slow
-@pytest.mark.swapatt_scenario("no_leak_after_batch")
+@pytest.mark.swapatt_scenario("resource_reuse")
 def test_leak():
     pass
 """,
@@ -508,7 +515,143 @@ def test_leak():
 
 
 # ---------------------------------------------------------------------------
-#  Preempt engine args construction tests (source-only, no GPU)
+#  Preemption classification tests (source-only, no GPU)
+# ---------------------------------------------------------------------------
+
+
+class TestScenarioRecorder:
+    """Source-only tests for ScenarioRecorder write semantics and deltas."""
+
+    def test_recorder_writes_valid_json(self, tmp_path, monkeypatch):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        monkeypatch.setenv("SWAPATT_STATS_DIR", str(tmp_path))
+        r = ScenarioRecorder("policy_full", "abc123", "test::nodeid")
+        r.record_before(
+            {"counters": {"compressions_completed": 0, "bootstrap_layer_calls": 0}},
+            [],
+        )
+        r.record_output([1000, 1001, 1002])
+        r.record_after(
+            {"counters": {"compressions_completed": 2, "bootstrap_layer_calls": 24}},
+            [],
+        )
+        r.record_final_resources(0, 1, 500)
+        r.record_golden_comparison("policy_full", [1000, 1001, 1002], [1000, 1001, 1002])
+        r.record["status"] = "passed"
+
+        out_dir = tmp_path / "abc123"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        outfile = out_dir / "stats.json"
+        import json
+        with open(str(outfile) + ".tmp", "w") as f:
+            json.dump(r.record, f, indent=2)
+        import os
+        os.replace(str(outfile) + ".tmp", outfile)
+
+        assert out_dir.is_dir()
+        data = json.loads(outfile.read_text())
+        assert data["scenario_id"] == "abc123"
+        assert data["scenario_key"] == "policy_full"
+        assert data["status"] == "passed"
+        assert data["output_token_ids"] == [1000, 1001, 1002]
+        assert data["final_resources"]["active_slots"] == 0
+        assert data["final_resources"]["compressed_slots"] == 1
+        assert data["final_resources"]["current_free_blocks"] == 500
+        assert data["golden_key"] == "policy_full"
+        assert data["golden_match"] is True
+        assert data["deltas"]["compressions_completed"] == 2
+        assert data["deltas"]["bootstrap_layer_calls"] == 24
+
+    def test_delta_skips_zero_difference(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id1", "node::1")
+        r.record_before(
+            {"counters": {"same_val": 5}},
+            [],
+        )
+        r.record_after(
+            {"counters": {"same_val": 5}},
+            [],
+        )
+        assert "same_val" not in r.record["deltas"]
+
+    def test_delta_negative_values(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id2", "node::2")
+        r.record_before(
+            {"counters": {"active_slots": 5}},
+            [],
+        )
+        r.record_after(
+            {"counters": {"active_slots": 0}},
+            [],
+        )
+        assert r.record["deltas"]["active_slots"] == -5
+
+    def test_golden_match_none_when_no_expected(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id3", "node::3")
+        r.record_golden_comparison("key", None, [1, 2, 3])
+        assert r.record["golden_key"] == "key"
+        assert r.record["golden_match"] is None
+
+    def test_golden_match_true(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id4", "node::4")
+        r.record_golden_comparison("key", [1, 2, 3], [1, 2, 3])
+        assert r.record["golden_match"] is True
+
+    def test_golden_match_false(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id5", "node::5")
+        r.record_golden_comparison("key", [1, 2, 3], [4, 5, 6])
+        assert r.record["golden_match"] is False
+
+    def test_record_failure_sets_message(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id6", "node::6")
+        r.record_failure("something went wrong")
+        assert r.record["failure"] == "something went wrong"
+
+    def test_metric_deltas_computed(self, monkeypatch):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        fake_before = [
+            type("FakeMetric", (), {"name": "vllm:requests", "value": 10, "labels": {}})(),
+            type("FakeMetric", (), {"name": "vllm:errors", "value": 0, "labels": {}})(),
+        ]
+        fake_after = [
+            type("FakeMetric", (), {"name": "vllm:requests", "value": 15, "labels": {}})(),
+            type("FakeMetric", (), {"name": "vllm:errors", "value": 1, "labels": {}})(),
+        ]
+
+        r = ScenarioRecorder("test", "id7", "node::7")
+        r.record_before(None, fake_before)
+        r.record_output([])
+        r.record_after(None, fake_after)
+
+        assert r.record["deltas"]["metric:vllm:requests"] == 5
+        assert r.record["deltas"]["metric:vllm:errors"] == 1
+
+    def test_output_token_ids_preserved(self):
+        from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
+        r = ScenarioRecorder("test", "id8", "node::8")
+        r.record_output([1, 2, 3, 4, 5])
+        assert r.record["output_token_ids"] == [1, 2, 3, 4, 5]
+        r.record_output([10, 20])
+        assert r.record["output_token_ids"] == [10, 20]
+
+
+# ---------------------------------------------------------------------------
+#  Preemption engine args construction tests (source-only, no GPU)
 # ---------------------------------------------------------------------------
 
 

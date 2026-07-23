@@ -131,7 +131,7 @@ async def _await_condition(probe_coro, predicate, description, timeout_s=600):
 @pytest.mark.swapatt_stress
 @pytest.mark.swapatt_scenario("streaming_input")
 @pytest.mark.asyncio
-async def test_streaming_input_lifecycle(swapatt_model_path: Path):
+async def test_streaming_input_lifecycle(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     mpatch = pytest.MonkeyPatch()
@@ -145,6 +145,9 @@ async def test_streaming_input_lifecycle(swapatt_model_path: Path):
 
     try:
         before_snap = await _get_worker_snapshot(engine)
+        before_metrics = get_metrics_snapshot()
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_snap, before_metrics)
         before_added = _snapshot_counter(before_snap, "requests_added")
         before_removed = _snapshot_counter(before_snap, "requests_removed")
 
@@ -206,6 +209,22 @@ async def test_streaming_input_lifecycle(swapatt_model_path: Path):
         )
 
         assert len(tokens) > 0, "streaming request should produce decode tokens"
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(tokens)
+            after_metrics = get_metrics_snapshot()
+            scenario_recorder.record_after(after_snap, after_metrics)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_metrics
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            scenario_recorder.record_golden_comparison(
+                "streaming_input", None, tokens
+            )
 
     finally:
         engine.shutdown()

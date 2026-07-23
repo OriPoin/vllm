@@ -61,7 +61,7 @@ def _prom_counter(name: str, metrics_snapshot: list) -> int:
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("exact_16k_chunked")
-def test_exact_16k_chunked_prefill(swapatt_model_path: Path):
+def test_exact_16k_chunked_prefill(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     prompt_ids = exact_prompt_token_ids(EXACT_16K)
@@ -100,6 +100,8 @@ def test_exact_16k_chunked_prefill(swapatt_model_path: Path):
     try:
         before_prom = get_metrics_snapshot()
         before_worker = worker_snapshot(llm)
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_worker, before_prom)
 
         assert before_worker is not None
         assert before_worker.get("compressed_slots", -1) == 0, (
@@ -113,6 +115,23 @@ def test_exact_16k_chunked_prefill(swapatt_model_path: Path):
 
         after_worker = worker_snapshot(llm)
         after_prom = get_metrics_snapshot()
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(output_tokens)
+            scenario_recorder.record_after(after_worker, after_prom)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_prom
+            )
+            scenario_recorder.record_final_resources(
+                after_worker.get("active_slots", 0) if after_worker else 0,
+                after_worker.get("compressed_slots", 0) if after_worker else 0,
+                free_blocks,
+            )
+            g = _load_golden()
+            expected = g.get("outputs", {}).get("exact_16k_chunked") if g is not None else None
+            scenario_recorder.record_golden_comparison(
+                "exact_16k_chunked", expected, output_tokens
+            )
 
         comp_ack_delta = (
             _snapshot_counter(after_worker, "compressions_completed")

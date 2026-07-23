@@ -174,7 +174,7 @@ def _cleanup():
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("mixed_batch")
 @pytest.mark.asyncio
-async def test_mixed_batch(swapatt_model_path: Path):
+async def test_mixed_batch(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     mpatch = pytest.MonkeyPatch()
@@ -187,6 +187,8 @@ async def test_mixed_batch(swapatt_model_path: Path):
         raise
     try:
         before_metrics = await _get_metrics()
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(None, before_metrics)
 
         # ---- Phase 1: start A, wait until compressed ----
         gen_a = engine.generate(
@@ -312,6 +314,23 @@ async def test_mixed_batch(swapatt_model_path: Path):
                     f"  got:      {a_tokens + b_tokens}"
                 )
 
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(a_tokens + b_tokens)
+            scenario_recorder.record_after(after_snap, after_metrics)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_metrics
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            g = _load_golden()
+            expected = g.get("outputs", {}).get("mixed_batch") if g is not None else None
+            scenario_recorder.record_golden_comparison(
+                "mixed_batch", expected, a_tokens + b_tokens
+            )
+
     finally:
         engine.shutdown()
         mpatch.undo()
@@ -334,7 +353,7 @@ async def _mixed_probe(engine):
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("concurrent_16")
 @pytest.mark.asyncio
-async def test_concurrent_16(swapatt_model_path: Path):
+async def test_concurrent_16(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     num_reqs = 16
@@ -348,6 +367,8 @@ async def test_concurrent_16(swapatt_model_path: Path):
         raise
     try:
         before_metrics = await _get_metrics()
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(None, before_metrics)
 
         prompt_lengths = [192 + i * 16 for i in range(num_reqs)]
 
@@ -405,6 +426,26 @@ async def test_concurrent_16(swapatt_model_path: Path):
                         f"  expected: {expected_tokens}\n"
                         f"  got:      {check_tokens}"
                     )
+
+        if scenario_recorder is not None:
+            all_outputs: list[int] = []
+            for _, tokens in results:
+                all_outputs.extend(tokens)
+            scenario_recorder.record_output(all_outputs)
+            scenario_recorder.record_after(after_snap, after_metrics)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_metrics
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            g = _load_golden()
+            expected = g.get("outputs", {}).get("concurrent_16") if g is not None else None
+            scenario_recorder.record_golden_comparison(
+                "concurrent_16", expected, all_outputs
+            )
 
     finally:
         engine.shutdown()
@@ -566,7 +607,7 @@ async def _abort_and_reuse(
 @pytest.mark.swapatt_scenario("abort_reuse")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("abort_phase", ["PREFILLING", "COMPRESSED"])
-async def test_abort_and_reuse(swapatt_model_path: Path, abort_phase: str):
+async def test_abort_and_reuse(swapatt_model_path: Path, abort_phase: str, scenario_recorder):
     _check_hardware_prerequisites()
 
     mpatch = pytest.MonkeyPatch()
@@ -579,7 +620,24 @@ async def test_abort_and_reuse(swapatt_model_path: Path, abort_phase: str):
         raise
     try:
         before_metrics = await _get_metrics()
-        await _abort_and_reuse(engine, abort_phase, before_metrics)
+        new_tokens = await _abort_and_reuse(engine, abort_phase, before_metrics)
+
+        if scenario_recorder is not None:
+            after_metrics = await _get_metrics()
+            scenario_recorder.record_output(new_tokens)
+            after_snap = await _get_worker_snapshot(engine)
+            scenario_recorder.record_after(after_snap, after_metrics)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_metrics
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            scenario_recorder.record_golden_comparison(
+                "abort_reuse", None, new_tokens
+            )
     finally:
         engine.shutdown()
         mpatch.undo()

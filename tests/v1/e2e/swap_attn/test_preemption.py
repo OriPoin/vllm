@@ -162,7 +162,7 @@ def _write_calibration_result(outcome, counters_delta, block_count, restart_delt
 @pytest.mark.swapatt_stress
 @pytest.mark.swapatt_scenario("forced_preemption")
 @pytest.mark.asyncio
-async def test_forced_preemption(swapatt_model_path: Path):
+async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
     _check_hardware_prerequisites()
 
     calibration_mode = os.environ.get("SWAPATT_CALIBRATION_MODE") == "1"
@@ -187,6 +187,8 @@ async def test_forced_preemption(swapatt_model_path: Path):
     try:
         before_metrics = await _get_metrics()
         before_snap = await _get_worker_snapshot(engine)
+        if scenario_recorder is not None:
+            scenario_recorder.record_before(before_snap, before_metrics)
 
         prompt_a = exact_prompt_token_ids(PREEMPT_PROMPT_LEN)
         prompt_b = exact_prompt_token_ids(PREEMPT_PROMPT_LEN, identity=1)
@@ -354,6 +356,21 @@ async def test_forced_preemption(swapatt_model_path: Path):
         assert after_slots == 0, (
             f"final active_slots={after_slots} expected 0"
         )
+
+        if scenario_recorder is not None:
+            scenario_recorder.record_output(a_tokens + b_tokens)
+            scenario_recorder.record_after(after_snap, after_metrics)
+            free_blocks = _prom_counter(
+                "vllm:swap_attention_current_free_blocks", after_metrics
+            )
+            scenario_recorder.record_final_resources(
+                after_snap.get("active_slots", 0),
+                after_snap.get("compressed_slots", 0),
+                free_blocks,
+            )
+            scenario_recorder.record_golden_comparison(
+                "forced_preemption", None, a_tokens + b_tokens
+            )
 
         if calibration_mode:
             counter_deltas = {

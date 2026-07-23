@@ -8,6 +8,7 @@ scenario-recording infrastructure for P5.5 golden-data tracking.
 """
 
 import gc
+import hashlib
 import json
 import os
 import re
@@ -29,25 +30,15 @@ _REQUIRED_MODEL_FILES = (
 
 _REQUIRED_SCENARIO_KEYS = frozenset(
     {
-        "passthrough_parity",
-        "l1_only_produce",
-        "l1_l2_produce",
-        "l1_l2_sink_produce",
-        "full_produce",
         "startup_passthrough",
         "policy_l1_only",
         "policy_l1_l2",
         "policy_l1_l2_sink",
         "policy_full",
         "exact_16k_chunked",
-        "single_request_16k_prompt",
-        "chunked_prefill_4x4096",
         "mixed_batch",
         "concurrent_16",
         "abort_reuse",
-        "preemption_rebuild",
-        "no_leak_after_batch",
-        "inactive_layer_kv_preserved",
         "forced_preemption",
         "resource_reuse",
         "cache_group_isolation",
@@ -248,13 +239,25 @@ def swapatt_llm(swapatt_engine_kwargs: dict):
         _cleanup()
 
 
-@pytest.fixture
-def scenario_recorder(request):
-    """Write an atomic JSON record after each scenario test.
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    if rep.when == "call":
+        item.stash["swapatt_test_report"] = rep
 
-    The record includes the scenario key, before/after worker and metric
-    snapshots, deltas, output token IDs, and sanitized failure state.
+
+@pytest.fixture(autouse=True)
+def scenario_recorder(request):
+    """Autouse fixture: write an atomic stats.json after each scenario test.
+
+    Every test in this directory gets the fixture's teardown (stateless).
+    Tests that need recording request ``scenario_recorder`` as a parameter
+    and call its record methods. The record is written atomically to
+    ``{SWAPATT_STATS_DIR}/{scenario_id}/stats.json`` regardless of pass/fail.
     """
+    from tests.v1.e2e.swap_attn.helpers import ScenarioRecorder
+
     key = _extract_scenario_key(request.node)
     if key is None:
         yield None
@@ -265,20 +268,27 @@ def scenario_recorder(request):
         yield None
         return
 
-    stats_path = Path(stats_dir)
-    stats_path.mkdir(parents=True, exist_ok=True)
+    scenario_id = hashlib.sha256(
+        request.node.nodeid.encode()
+    ).hexdigest()[:16]
 
-    record: dict = {
-        "scenario_key": key,
-        "nodeid": request.node.nodeid,
-        "before_worker": None,
-        "after_worker": None,
-        "before_metrics": None,
-        "after_metrics": None,
-        "output_token_ids": None,
-        "failure": None,
-    }
-    yield record
+    recorder = ScenarioRecorder(key, scenario_id, request.node.nodeid)
+    yield recorder
 
-    outfile = stats_path / f"{key}.json"
-    outfile.write_text(json.dumps(record, indent=2))
+    rep = request.node.stash.get("swapatt_test_report")
+    if rep is not None:
+        if rep.passed:
+            recorder.record["status"] = "passed"
+        elif rep.failed:
+            recorder.record["status"] = "failed"
+            recorder.record["failure"] = str(rep.longrepr)
+    else:
+        recorder.record["status"] = "unknown"
+
+    out_dir = Path(stats_dir) / scenario_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    outfile = out_dir / "stats.json"
+    tmp = str(outfile) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(recorder.record, f, indent=2)
+    os.replace(tmp, outfile)
