@@ -491,6 +491,20 @@ class SwapAttentionImpl(TritonAttentionImpl):
             decode_q = query[decode_start]
             decode_k = key[decode_start]
             decode_v = value[decode_start]
+
+            # --- Read RoPE-encoded current K/V from KV cache ---
+            # After super().forward(), the KV cache holds RoPE-encoded K/V.
+            # The raw key/value tensors may be pre-RoPE, but _compact_decode
+            # mixes them with post-RoPE history keys from gather_paged_kv,
+            # causing attention corruption. Use cache version instead.
+            kv_pos = int(num_computed[i])
+            kv_block_size = kv_cache.shape[2]
+            kv_block_idx = kv_pos // kv_block_size
+            kv_block_offset = kv_pos % kv_block_size
+            kv_block_table = attn_metadata.block_table[i].long()
+            kv_cache_bid = int(kv_block_table[kv_block_idx])
+            decode_k = kv_cache[kv_cache_bid, 0, kv_block_offset]
+            decode_v = kv_cache[kv_cache_bid, 1, kv_block_offset]
             num_kv_groups = self.num_heads // self.num_kv_heads
 
             # --- BOOTSTRAP: initialize compact state from KV cache ---
