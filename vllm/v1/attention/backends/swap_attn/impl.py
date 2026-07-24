@@ -562,12 +562,15 @@ class SwapAttentionImpl(TritonAttentionImpl):
                                 l3_cand = min(
                                     layer_config.l3_budget, displaced_l3.numel()
                                 )
+                                displaced_scores = scores[displaced_l3]
+                                _, top_l3 = torch.topk(displaced_scores, k=l3_cand)
+                                top_displaced = displaced_l3[top_l3]
                                 l3_pinned_k[:l3_cand].copy_(
-                                    history_prefix_k[displaced_l3[:l3_cand]],
+                                    history_prefix_k[top_displaced],
                                     non_blocking=False,
                                 )
                                 l3_pinned_v[:l3_cand].copy_(
-                                    history_prefix_v[displaced_l3[:l3_cand]],
+                                    history_prefix_v[top_displaced],
                                     non_blocking=False,
                                 )
                                 runtime.set_l3_fill(req_id, layer_name, l3_cand)
