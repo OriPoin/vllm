@@ -29,6 +29,17 @@ def _unique_scores(n: int) -> torch.Tensor:
 # score_keys
 # ---------------------------------------------------------------------------
 
+def _expand_kv_heads(keys: torch.Tensor, num_kv_groups: int) -> torch.Tensor:
+    """Expand KV heads with correct GQA ordering: [kv0_g0, kv0_g1, kv1_g0, ...].
+
+    Matches HuggingFace ``repeat_kv`` and vLLM Triton kernel semantics:
+    query head h -> kv head floor(h / num_kv_groups).
+    """
+    Hq = keys.shape[1] * num_kv_groups
+    q_to_kv = torch.arange(Hq, device=keys.device) // num_kv_groups
+    return keys.index_select(1, q_to_kv)
+
+
 def _score_keys_torch(query, keys, scale):
     """Reference: mean logit score using full MHA matmul."""
     logits = torch.einsum("qhd,thd->qht", query, keys) * scale
@@ -63,11 +74,7 @@ def test_score_keys_gqa(dtype):
 
     result = score_keys(query, keys, num_kv_groups=num_kv_groups, scale=scale)
 
-    keys_expanded = (
-        keys.unsqueeze(1)
-        .expand(-1, num_kv_groups, -1, -1)
-        .reshape(T, Hq, D)
-    )
+    keys_expanded = _expand_kv_heads(keys, num_kv_groups)
     expected = _score_keys_torch(query.float(), keys_expanded.float(), scale)
 
     assert result.shape == (T,)
@@ -242,16 +249,8 @@ def test_dense_decode_attention_gqa():
 
     result = dense_decode_attention(query, keys, values, num_kv_groups=num_kv_groups, scale=scale)
 
-    keys_expanded = (
-        keys.unsqueeze(1)
-        .expand(-1, num_kv_groups, -1, -1)
-        .reshape(T, Hq, D)
-    )
-    values_expanded = (
-        values.unsqueeze(1)
-        .expand(-1, num_kv_groups, -1, -1)
-        .reshape(T, Hq, D)
-    )
+    keys_expanded = _expand_kv_heads(keys, num_kv_groups)
+    values_expanded = _expand_kv_heads(values, num_kv_groups)
     expected = _reference_decode_attention(query, keys_expanded, values_expanded, scale)
 
     assert result.shape == (1, Hq, D)
@@ -293,11 +292,7 @@ def test_all_dtype_fp16(func_name):
 def _score_keys_fp32_reference(query, keys, num_kv_groups, scale):
     """Deterministic FP32 reference for score_keys."""
     if num_kv_groups > 1:
-        keys = (
-            keys.float().unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
-            .reshape(-1, query.shape[-2], keys.shape[-1])
-        )
+        keys = _expand_kv_heads(keys.float(), num_kv_groups)
     logits = torch.einsum("qhd,thd->qht", query.float(), keys.float()) * scale
     return logits.mean(dim=(0, 1))
 
@@ -305,16 +300,8 @@ def _score_keys_fp32_reference(query, keys, num_kv_groups, scale):
 def _dense_decode_attention_fp32_reference(query, keys, values, num_kv_groups, scale):
     """Deterministic FP32 reference for dense_decode_attention."""
     if num_kv_groups > 1:
-        keys = (
-            keys.float().unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
-            .reshape(-1, query.shape[-2], keys.shape[-1])
-        )
-        values = (
-            values.float().unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
-            .reshape(-1, query.shape[-2], values.shape[-1])
-        )
+        keys = _expand_kv_heads(keys.float(), num_kv_groups)
+        values = _expand_kv_heads(values.float(), num_kv_groups)
     weights = torch.softmax(
         torch.einsum("qhd,thd->qht", query.float(), keys.float()) * scale, dim=-1
     )
