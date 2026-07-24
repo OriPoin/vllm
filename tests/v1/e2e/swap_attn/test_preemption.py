@@ -172,17 +172,25 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
 
     mpatch = __import__("pytest").MonkeyPatch()
     mpatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    preempt_blocks_int = (
+        int(preempt_blocks_str) if preempt_blocks_str is not None else None
+    )
     try:
-        preempt_blocks_int = (
-            int(preempt_blocks_str) if preempt_blocks_str is not None else None
-        )
         engine_args = _make_preempt_engine_args(
             swapatt_model_path, candidate_blocks=preempt_blocks_int
         )
         engine = AsyncLLM.from_engine_args(engine_args)
     except Exception:
+        if calibration_mode:
+            _write_calibration_result(
+                "too_small", {}, preempt_blocks_int or 0, 0
+            )
+            mpatch.undo()
+            return
         mpatch.undo()
         raise
+
+    _calib_phase = "init"
 
     try:
         before_metrics = await _get_metrics()
@@ -216,6 +224,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
 
         task_a = asyncio.create_task(_drain_a())
 
+        _calib_phase = "a_compress"
         await _await_condition(
             lambda: _get_worker_snapshot(engine),
             lambda v: v.get("compressed_slots", 0) >= 1,
@@ -238,6 +247,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             )
             return snap, reclaim
 
+        _calib_phase = "reclaim"
         await _await_condition(
             _reclaim_probe,
             lambda v: v[1] > _prom_counter(
@@ -269,6 +279,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
 
         task_b = asyncio.create_task(_drain_b())
 
+        _calib_phase = "both_compress"
         async def _both_compressed_probe():
             snap = await _get_worker_snapshot(engine)
             return (
@@ -295,6 +306,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
                 len(b_tokens),
             )
 
+        _calib_phase = "preemption"
         await _await_condition(
             _preemption_probe,
             lambda v: v[0] >= 1,
@@ -306,6 +318,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             f"B advanced by {b_advance} tokens before preemption, expected <= 64"
         )
 
+        _calib_phase = "gather"
         await asyncio.gather(task_a, task_b, return_exceptions=True)
 
         for t in (task_a, task_b):
@@ -313,9 +326,9 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             if exc is not None:
                 if calibration_mode:
                     _write_calibration_result(
-                        "probe_error",
+                        "too_small",
                         {},
-                        preempt_blocks_int,
+                        preempt_blocks_int or 0,
                         0,
                     )
                     return
@@ -324,6 +337,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
         after_snap = await _get_worker_snapshot(engine)
         after_metrics = await _get_metrics()
 
+        _calib_phase = "assertions"
         restart_delta = (
             _snapshot_counter(after_snap, "request_restarts")
             - _snapshot_counter(before_snap, "request_restarts")
@@ -395,15 +409,25 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             )
             return
 
-    except Exception:
+    except Exception as e:
         if calibration_mode:
+            if _calib_phase in ("a_compress", "reclaim", "both_compress", "gather"):
+                outcome = "too_small"
+            elif _calib_phase in ("preemption",):
+                outcome = "too_large"
+            elif _calib_phase == "assertions":
+                msg = str(e)
+                if "b_advance" in msg or "restart_delta" in msg:
+                    outcome = "too_large"
+                else:
+                    outcome = "probe_error"
+            else:
+                outcome = "probe_error"
             _write_calibration_result(
-                "probe_error",
-                {},
-                preempt_blocks_int,
-                0,
+                outcome, {}, preempt_blocks_int or 0, 0
             )
-        raise
+        else:
+            raise
     finally:
         engine.shutdown()
         mpatch.undo()
