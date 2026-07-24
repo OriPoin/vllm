@@ -275,7 +275,7 @@ def scenario_recorder(request):
     recorder = ScenarioRecorder(key, scenario_id, request.node.nodeid)
     yield recorder
 
-    rep = request.node.stash.get("swapatt_test_report")
+    rep = request.node.stash.get("swapatt_test_report", None)
     if rep is not None:
         if rep.passed:
             recorder.record["status"] = "passed"
