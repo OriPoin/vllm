@@ -399,7 +399,7 @@ class ScenarioRecorder:
         after_w = self.record.get("after_worker") or {}
         before_counters = before_w.get("counters", {})
         after_counters = after_w.get("counters", {})
-        all_counter_keys = set(before_counters) | set(after_counters)
+        all_counter_keys = set(before_counters or {}) | set(after_counters or {})
         for ck in sorted(all_counter_keys):
             bv = before_counters.get(ck, 0)
             av = after_counters.get(ck, 0)
