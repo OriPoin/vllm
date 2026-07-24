@@ -44,6 +44,9 @@ PREEMPT_PROMPT_LEN = 2048
 PREEMPT_MAX_TOKENS = 256
 PREEMPT_MAX_NUM_SEQS = 8
 
+_CALIB_AWAIT_TIMEOUT = 60
+_AWAIT_TIMEOUT = 600
+
 
 def _snapshot_counter(snapshot: dict | None, counter_name: str) -> int:
     if snapshot is None:
@@ -229,6 +232,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             lambda: _get_worker_snapshot(engine),
             lambda v: v.get("compressed_slots", 0) >= 1,
             "A compressed after prefill",
+            timeout_s=_CALIB_AWAIT_TIMEOUT if calibration_mode else _AWAIT_TIMEOUT,
         )
 
         snap_after_a_comp = await _get_worker_snapshot(engine)
@@ -254,6 +258,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
                 "vllm:swap_attention_reclaim_events", before_metrics
             ),
             "reclaim event after A compression",
+            timeout_s=_CALIB_AWAIT_TIMEOUT if calibration_mode else _AWAIT_TIMEOUT,
         )
 
         b_tokens: list[int] = []
@@ -292,6 +297,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             _both_compressed_probe,
             lambda v: v[0] >= 2 and v[1] >= 2 and v[2] == 0,
             "both A and B compressed with zero prior preemptions",
+            timeout_s=_CALIB_AWAIT_TIMEOUT if calibration_mode else _AWAIT_TIMEOUT,
         )
 
         b_tokens_at_boundary = len(b_tokens)
@@ -311,6 +317,7 @@ async def test_forced_preemption(swapatt_model_path: Path, scenario_recorder):
             _preemption_probe,
             lambda v: v[0] >= 1,
             "A preemption (request_restarts >= 1)",
+            timeout_s=_CALIB_AWAIT_TIMEOUT if calibration_mode else _AWAIT_TIMEOUT,
         )
 
         b_advance = len(b_tokens) - b_tokens_at_boundary
