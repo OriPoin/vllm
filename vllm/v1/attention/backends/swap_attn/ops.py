@@ -24,8 +24,8 @@ def score_keys(
     """
     if num_kv_groups > 1:
         keys_expanded = (
-            keys.unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
+            keys.unsqueeze(2)
+            .expand(-1, -1, num_kv_groups, -1)
             .reshape(-1, query.shape[-2], keys.shape[-1])
         )
     else:
@@ -141,13 +141,13 @@ def dense_decode_attention(
     """
     if num_kv_groups > 1:
         keys = (
-            keys.unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
+            keys.unsqueeze(2)
+            .expand(-1, -1, num_kv_groups, -1)
             .reshape(-1, query.shape[-2], keys.shape[-1])
         )
         values = (
-            values.unsqueeze(1)
-            .expand(-1, num_kv_groups, -1, -1)
+            values.unsqueeze(2)
+            .expand(-1, -1, num_kv_groups, -1)
             .reshape(-1, query.shape[-2], values.shape[-1])
         )
 
