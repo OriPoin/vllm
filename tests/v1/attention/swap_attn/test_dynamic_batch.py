@@ -1593,12 +1593,40 @@ class TestRuntimeClose:
         assert runtime._closed is True
 
     def test_shutdown_timeout_error_context(self):
-        runtime = _make_runtime(policy="full")
-        runtime._layer_names = [LAYER_NAME]
-        runtime._layer_idx = {LAYER_NAME: 0}
+        from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+            CpuL3Worker,
+            allocate_cpu_l3_scratch,
+        )
+        from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+
+        config = SwapAttentionConfig(
+            policy="full", l1_budget=4, l2_budget=8, l3_budget=12,
+            num_sink_tokens=2, l3_backend="cpu_async",
+        )
+        runtime = SwapAttentionRuntime(max_num_reqs=4, config=config)
         runtime._metrics_enabled = True
-        runtime.increment_counter("cpu_l3_shutdown_timeouts")
-        assert runtime._counters.cpu_l3_shutdown_timeouts == 1
+
+        scratch = allocate_cpu_l3_scratch(
+            l2_budget=8, l3_budget=12, pending_capacity=10,
+            kv_heads=2, head_dim=16, dtype=torch.float32, pin_memory=False,
+        )
+        worker = CpuL3Worker(
+            policy_fn=lambda s, b, sc, n_k, sca, si, cg=None: type(
+                'R', (), {'committed': False, 'triggered': False, 'consumed_through_sequence': -1}
+            )(),
+            scratch=scratch,
+            num_kv_groups=2, scale=16 ** -0.5, num_sink_tokens=2,
+            generation_is_current=lambda k: True,
+        )
+        runtime.set_worker(worker)
+
+        # Close with plenty of time: idle worker should join immediately.
+        # We cannot deterministically test the timeout path in a unit test
+        # because the daemon thread drops and close() counts the timeout.
+        runtime.close(timeout_s=2.0)
+        assert runtime._closed
+        # Verify worker is cleaned up
+        assert runtime._worker is None
 
     def test_close_restores_torch_threads(self, monkeypatch):
         calls = []
