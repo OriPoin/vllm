@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for SwapAttention runtime."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -14,6 +14,7 @@ from vllm.forward_context import (
     set_forward_context,
 )
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+from vllm.v1.attention.backends.swap_attn.cpu_l3 import CpuL3Key
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
     SwapAttentionLayerState,
@@ -29,6 +30,7 @@ def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
         "l2_budget": 64,
         "l3_budget": 128,
         "num_sink_tokens": 4,
+        "l3_backend": "gpu_sync",
     }
     kwargs.update(overrides)
     config = SwapAttentionConfig(**kwargs)
@@ -37,10 +39,47 @@ def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
 
 
 def _make_runtime(
-    max_num_reqs: int = 16, policy: str = "full", metrics_enabled: bool = False
+    max_num_reqs: int = 16, policy: str = "full", metrics_enabled: bool = False,
+    l3_backend: str = "gpu_sync",
 ) -> SwapAttentionRuntime:
-    config = _make_config(policy=policy)
+    config = _make_config(policy=policy, l3_backend=l3_backend)
     return SwapAttentionRuntime(max_num_reqs, config, metrics_enabled=metrics_enabled)
+
+
+def _allocated_runtime(
+    l3_backend: str = "gpu_sync",
+    max_num_reqs: int = 4,
+    policy: str = "full",
+    l1_budget: int = 4,
+    l2_budget: int = 8,
+    l3_budget: int = 12,
+    l3_max_lag_steps: int = 4,
+    kv_heads: int = 2,
+    q_heads: int = 4,
+    head_dim: int = 16,
+    dtype: torch.dtype = torch.float16,
+    device: torch.device | None = None,
+) -> SwapAttentionRuntime:
+    if device is None:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    config = _make_config(
+        policy=policy,
+        l1_budget=l1_budget,
+        l2_budget=l2_budget,
+        l3_budget=l3_budget,
+        l3_backend=l3_backend,
+        l3_max_lag_steps=l3_max_lag_steps,
+    )
+    runtime = SwapAttentionRuntime(max_num_reqs, config)
+    runtime.initialize_pool(
+        ["layer_0"],
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        q_heads=q_heads,
+        dtype=dtype,
+        device=device,
+    )
+    return runtime
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +163,7 @@ def test_add_request_allocates_slot():
     assert entry is not None
     slot, gen = entry
     assert 0 <= slot < 8
-    assert gen == 0
+    assert gen > 0
 
 
 def test_slot_exhaustion_raises():
@@ -880,3 +919,152 @@ class TestSnapshot:
         runtime.add_request("r")
         snap2 = runtime.request_snapshot("r")
         assert snap2["last_processed_tokens"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Generation isolation tests
+# ---------------------------------------------------------------------------
+
+
+class TestGenerationIsolation:
+    def test_remove_invalidates_generation_before_slot_reuse(self):
+        runtime = _make_runtime(max_num_reqs=1, l3_backend="gpu_sync")
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        runtime.add_request("old")
+        old = runtime.current_key("old", "L0")
+        runtime.remove_request("old")
+        assert not runtime.is_generation_current(old)
+
+        runtime.add_request("new")
+        new = runtime.current_key("new", "L0")
+        assert new.slot == old.slot
+        assert new.generation > old.generation
+        assert runtime.is_generation_current(new)
+
+    def test_stale_key_cannot_resolve_reused_request(self):
+        runtime = _make_runtime(max_num_reqs=1, l3_backend="gpu_sync")
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        runtime.add_request("old")
+        old = runtime.current_key("old", "L0")
+        runtime.remove_request("old")
+        runtime.add_request("new")
+        with pytest.raises(RuntimeError, match="stale slot generation"):
+            runtime.require_current_key(old)
+
+
+# ---------------------------------------------------------------------------
+# Pool layout tests for all backends
+# ---------------------------------------------------------------------------
+
+
+class TestPoolLayout:
+    def test_gpu_sync_keeps_existing_l3_staging_pool(self):
+        runtime = _allocated_runtime(l3_backend="gpu_sync")
+        assert "l3_staging" in runtime._pools
+        assert "pending_gpu_k" not in runtime._pools
+
+    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
+    def test_cpu_backend_allocates_canonical_and_pending_pools(self, backend):
+        runtime = _allocated_runtime(l3_backend=backend)
+        expected = {
+            "cpu_l2_k", "cpu_l2_v", "cpu_l2_seq", "cpu_l2_sink",
+            "l3_k", "l3_v", "l3_seq", "pending_gpu_k", "pending_gpu_v",
+            "pending_cpu_k", "pending_cpu_v", "pending_seq", "query_staging",
+            "query_cpu", "l1_seq",
+        }
+        assert expected.issubset(runtime._pools)
+        assert "l3_staging" not in runtime._pools
+        assert runtime._pools["pending_gpu_k"].shape[2] == 10
+
+    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
+    def test_cpu_backend_scratches_stored_on_runtime(self, backend):
+        runtime = _allocated_runtime(l3_backend=backend)
+        assert runtime._l3_scratch is not None
+        assert runtime._l3_scratch.pool_k is not None
+
+    @pytest.mark.skipif(not torch.cuda.is_available(),
+                        reason="CUDA pinned memory required")
+    def test_cpu_pools_pinned_on_cuda(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_async",
+            device=torch.device("cuda:0"),
+        )
+        assert runtime._pools["cpu_l2_k"].is_pinned()
+        assert runtime._pools["pending_cpu_k"].is_pinned()
+
+    def test_cpu_pools_on_cpu_device_not_pinned(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_async",
+            device=torch.device("cpu"),
+        )
+        assert runtime._pools["cpu_l2_k"].device.type == "cpu"
+
+    def test_pinned_allocation_failure_aborts_pool_init(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_async")
+        with patch.object(
+            torch, "zeros",
+            side_effect=RuntimeError("simulated pinned alloc failure"),
+        ):
+            with pytest.raises(RuntimeError, match="simulated pinned alloc failure"):
+                runtime.initialize_pool(
+                    ["layer_0"],
+                    kv_heads=2,
+                    head_dim=16,
+                    q_heads=4,
+                    dtype=torch.float16,
+                    device=torch.device("cpu"),
+                )
+            assert not runtime.is_allocated
+
+    def test_closed_rejects_new_request(self):
+        runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
+        runtime.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            runtime.add_request("req_0")
+
+    def test_closed_rejects_pool_init(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_async")
+        runtime.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            runtime.initialize_pool(
+                ["layer_0"],
+                kv_heads=2,
+                head_dim=16,
+                q_heads=4,
+                dtype=torch.float16,
+                device=torch.device("cpu"),
+            )
+
+    def test_close_idempotent(self):
+        runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
+        runtime.close()
+        runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# Snapshot fields tests
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshotFields:
+    def test_gpu_sync_snapshot_includes_backend(self):
+        runtime = _allocated_runtime(l3_backend="gpu_sync")
+        snap = runtime.snapshot()
+        assert snap["l3_backend"] == "gpu_sync"
+        assert "pending_capacity" in snap
+        assert "max_lag_steps" in snap
+        assert "gpu_pool_bytes" in snap
+
+    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
+    def test_cpu_backend_snapshot_includes_backend(self, backend):
+        runtime = _allocated_runtime(l3_backend=backend)
+        snap = runtime.snapshot()
+        assert snap["l3_backend"] == backend
+        assert snap["pending_capacity"] > 0
+        assert snap["gpu_pool_bytes"] >= 0
+        assert snap["cpu_pinned_pool_bytes"] >= 0
+        assert "pending_high_watermark" in snap
+        assert "outstanding_epoch_count" in snap
+        assert "pool_bytes" in snap
