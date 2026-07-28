@@ -771,7 +771,58 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             dtype=self.dtype,
             device=self.device,
         )
+
+        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
+        is_cpu_backend = swap_config.l3_backend in ("cpu_sync", "cpu_async")
+        if is_cpu_backend:
+            saved_threads = torch.get_num_threads()
+            self.swapatt_runtime.save_torch_threads(saved_threads)
+            target = swap_config.l3_cpu_threads
+            try:
+                torch.set_num_threads(target)
+            except Exception:
+                self.swapatt_runtime.close(timeout_s=1.0)
+                raise
+            if swap_config.l3_backend == "cpu_async":
+                try:
+                    self._init_swapatt_cpu_async_worker(
+                        active_layers, kv_heads, head_dim, q_heads
+                    )
+                except Exception:
+                    self.swapatt_runtime.close(timeout_s=1.0)
+                    torch.set_num_threads(saved_threads)
+                    raise
+
         self._swapatt_pool_initialized = True
+
+    def _init_swapatt_cpu_async_worker(
+        self,
+        active_layers: list[str],
+        kv_heads: int,
+        head_dim: int,
+        q_heads: int,
+    ) -> None:
+        from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+            CpuL3Worker,
+            apply_cpu_l3_policy,
+        )
+
+        runtime = self.swapatt_runtime
+        num_kv_groups = q_heads // kv_heads
+        scale = head_dim**-0.5
+
+        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
+
+        worker = CpuL3Worker(
+            policy_fn=apply_cpu_l3_policy,
+            scratch=runtime._l3_scratch,
+            num_kv_groups=num_kv_groups,
+            scale=scale,
+            num_sink_tokens=swap_config.num_sink_tokens,
+            generation_is_current=runtime.is_generation_current,
+        )
+        worker.start()
+        runtime.set_worker(worker)
 
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()
@@ -1769,6 +1820,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if (runtime := getattr(self, "swapatt_runtime", None)) is not None:
+            runtime.close()
         torch.accelerator.synchronize()
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()

@@ -801,3 +801,99 @@ class TestCapacitySnapshot:
         assert snap["compact_gpu_bytes"] == 0
         assert snap["compact_cpu_pinned_bytes"] == 0
         assert snap["swap_attention"] is None
+
+
+# ---------------------------------------------------------------------------
+# Helpers for thread / lifecycle tests
+# ---------------------------------------------------------------------------
+
+
+class _ClearingList(list):
+    def __init__(self, on_clear=None):
+        super().__init__()
+        self._on_clear = on_clear
+
+    def clear(self) -> None:
+        if self._on_clear is not None:
+            self._on_clear()
+        super().clear()
+
+
+def _make_runner_with_swapatt(backend: str = "gpu_sync"):
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    vllm_config = _make_vllm_config()
+    vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+    vllm_config.attention_config.swap_policy = "full"
+    vllm_config.attention_config.swap_l3_backend = backend
+    vllm_config.attention_config.swap_l3_cpu_threads = 1
+
+    swap_config = SwapAttentionConfig.from_vllm_config(vllm_config)
+    swap_config.validate()
+
+    runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner.dtype = torch.float16
+    runner.device = torch.device("cpu")
+    runner.vllm_config = vllm_config
+
+    runner.swapatt_runtime = SwapAttentionRuntime(
+        8, SwapAttentionConfig.from_vllm_config(vllm_config)
+    )
+    runner._swapatt_pool_initialized = False
+
+    sc = runner.compilation_config = vllm_config.compilation_config
+    sc.static_forward_context = {}
+    for idx in range(28):
+        name = f"model.layers.{idx}.self_attn.attn"
+        sc.static_forward_context[name] = _make_fake_attention_layer(
+            name, backend_name="SWAP_ATT", is_swap_att=True
+        )
+
+    runner._init_swapatt_pool()
+    return runner
+
+
+# ---------------------------------------------------------------------------
+# Thread limit lifecycle tests (Step 1)
+# ---------------------------------------------------------------------------
+
+
+class TestThreadLifecycle:
+    def test_cpu_backend_sets_and_restores_torch_thread_limit(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
+        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        runner = _make_runner_with_swapatt("cpu_sync")
+        assert calls == [1]
+        runner.shutdown()
+        assert calls == [1, 8]
+
+    def test_gpu_sync_does_not_change_torch_thread_limit(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        runner = _make_runner_with_swapatt("gpu_sync")
+        runner.shutdown()
+        assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Shutdown and close ordering tests (Step 2)
+# ---------------------------------------------------------------------------
+
+
+class TestShutdownLifecycle:
+    def test_model_runner_closes_runtime_before_clearing_gpu_state(self, monkeypatch):
+        order = []
+        runner = _make_runner_with_swapatt("gpu_sync")
+        monkeypatch.setattr(
+            runner.swapatt_runtime, "close", lambda **_: order.append("runtime")
+        )
+        runner.kv_caches = _ClearingList(lambda: order.append("kv"))
+        runner.shutdown()
+        assert order.index("runtime") < order.index("kv")
+
+    def test_shutdown_idempotent_runtime_close(self):
+        runner = _make_runner_with_swapatt("gpu_sync")
+        runner.swapatt_runtime.close()
+        runner.swapatt_runtime.close()
+        runner.shutdown()

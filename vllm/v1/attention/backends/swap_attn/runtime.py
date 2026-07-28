@@ -55,6 +55,8 @@ class SwapAttentionRuntimeCounters:
     cpu_l3_publication_h2d_bytes: int = 0
     cpu_l3_tasks_submitted: int = 0
     cpu_l3_sync_drains: int = 0
+    cpu_l3_shutdown_timeouts: int = 0
+    cpu_l3_tasks_stale: int = 0
 
 
 @dataclass
@@ -124,6 +126,7 @@ class SwapAttentionRuntime:
         self._slot_generations: list[int] = [0] * max_num_reqs
         self._generation_lock = threading.Lock()
         self._closed: bool = False
+        self._saved_torch_threads: int | None = None
         self._l3_scratch = None
         self._transfer_events: dict = {}
         self._transfer_stream: torch.cuda.Stream | None = None
@@ -358,10 +361,69 @@ class SwapAttentionRuntime:
 
         self.increment_counter("requests_removed")
 
-    def close(self) -> None:
+    def close(self, timeout_s: float = 5.0) -> None:
         if self._closed:
             return
         self._closed = True
+
+        with self._generation_lock:
+            for slot in range(self._max_num_reqs):
+                self._slot_generations[slot] += 1
+
+        if self._worker is not None:
+            try:
+                self._worker.close(timeout_s=timeout_s)
+                if self._worker._thread is not None and self._worker._thread.is_alive():
+                    self.increment_counter("cpu_l3_shutdown_timeouts")
+                    logger.warning(
+                        "SwapAttention: CPU L3 worker did not stop within "
+                        "timeout_s=%.1f", timeout_s
+                    )
+            except Exception:
+                logger.warning(
+                    "SwapAttention: error closing CPU L3 worker", exc_info=True
+                )
+            self._worker = None
+
+        if self._transfer_stream is not None:
+            try:
+                self._transfer_stream.synchronize()
+            except Exception:
+                pass
+
+        for epoch in list(self._cpu_l3_epochs.values()):
+            for attr in (
+                "candidate_ready_event",
+                "ingress_ready_event",
+                "publication_h2d_event",
+                "bootstrap_ready_event",
+            ):
+                event = getattr(epoch, attr, None)
+                if isinstance(event, torch.cuda.Event):
+                    try:
+                        event.synchronize()
+                    except Exception:
+                        pass
+
+        self._cpu_l3_epochs.clear()
+        self._cpu_sync_publications.clear()
+        self._step_ingress_checkpoints.clear()
+        self._staged_cpu_l3_tasks.clear()
+        self._batch_ctx = None
+        self._step_layer_ready.clear()
+        self._step_layer_compressed.clear()
+
+        if self._saved_torch_threads is not None:
+            try:
+                torch.set_num_threads(self._saved_torch_threads)
+            except Exception:
+                logger.warning(
+                    "SwapAttention: failed to restore torch thread count",
+                    exc_info=True,
+                )
+
+    def save_torch_threads(self, count: int) -> None:
+        self._saved_torch_threads = count
 
     def get_layer_state(
         self, req_id: str, layer_name: str
@@ -1283,6 +1345,11 @@ class SwapAttentionRuntime:
                         self._counters.cpu_l3_tasks_submitted
                     ),
                     "cpu_l3_sync_drains": self._counters.cpu_l3_sync_drains,
+                    "cpu_l3_tasks_stale": self._counters.cpu_l3_tasks_stale
+                    + (self._worker.stats.tasks_stale if self._worker is not None else 0),
+                    "cpu_l3_shutdown_timeouts": (
+                        self._counters.cpu_l3_shutdown_timeouts
+                    ),
                 }
                 if self._metrics_enabled
                 else None
