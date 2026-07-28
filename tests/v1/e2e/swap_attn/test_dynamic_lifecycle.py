@@ -28,13 +28,14 @@ from vllm.v1.metrics.reader import (
 
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
+    backend_golden_path,
     resolve_model_path,
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
 )
 
-GOLDEN_PATH = Path(__file__).parent / "golden" / "qwen3_0_6b.json"
+GOLDEN_PATH = backend_golden_path()
 
 TEST_GPU_UTIL = 0.70
 TEST_MAX_MODEL_LEN = 16384

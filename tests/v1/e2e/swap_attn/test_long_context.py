@@ -16,6 +16,7 @@ from vllm import LLM, SamplingParams
 
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
+    backend_golden_path,
     resolve_model_path,
     swap_attention_config,
 )
@@ -28,7 +29,7 @@ from vllm.v1.metrics.reader import (
     get_metrics_snapshot,
 )
 
-GOLDEN_PATH = Path(__file__).parent / "golden" / "qwen3_0_6b.json"
+GOLDEN_PATH = backend_golden_path()
 
 EXACT_16K = 16384
 CHUNK_SIZE = 4096

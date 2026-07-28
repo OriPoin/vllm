@@ -18,6 +18,7 @@ from vllm import LLM, SamplingParams
 
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
+    backend_golden_path,
     resolve_model_path,
     swap_attention_config,
 )
@@ -31,7 +32,7 @@ from vllm.v1.metrics.reader import (
     get_metrics_snapshot,
 )
 
-GOLDEN_PATH = Path(__file__).parent / "golden" / "qwen3_0_6b.json"
+GOLDEN_PATH = backend_golden_path()
 
 TEST_L1_BUDGET = 32
 TEST_L2_BUDGET = 64
