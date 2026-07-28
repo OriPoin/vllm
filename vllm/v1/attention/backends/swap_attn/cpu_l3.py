@@ -817,6 +817,8 @@ class CpuL3Worker:
 
         with self._cond:
             if self._stored_error is not None:
+                if isinstance(self._stored_error, CpuL3WorkerError):
+                    raise self._stored_error
                 raise CpuL3WorkerError(
                     self._stored_error.key,
                     self._stored_error.epoch,
@@ -840,6 +842,13 @@ class CpuL3Worker:
                     raise RuntimeError(
                         f"key still running: {key} ep={epoch}"
                     )
+
+                # Reject any task with the same key -- at most one task per
+                # key may exist in the worker (queued or running) at a time.
+                if any(k[0] == key for k in self._tasks):
+                    results.append(False)
+                    self.stats.mailbox_coalesced += 1
+                    continue
 
                 if pair in self._tasks:
                     results.append(False)
@@ -996,6 +1005,7 @@ class CpuL3Worker:
                 pair = self._fifo.popleft()
                 key = pair[0]
                 if key in self._running:
+                    self._tasks.pop(pair, None)
                     continue
                 task = self._tasks.pop(pair, None)
                 if task is None:

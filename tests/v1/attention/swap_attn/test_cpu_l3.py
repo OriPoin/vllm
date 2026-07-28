@@ -354,6 +354,19 @@ def test_worker_coalesces_only_queued_duplicate_key():
         worker.close(timeout_s=2.0)
 
 
+def test_worker_rejects_different_epoch_for_same_key_when_queued():
+    worker, state, batch = _make_worker_case(start=False)
+    first = _make_task(state, batch, _ReadyEvent(), epoch=1, release_step=4)
+    second = _make_task(state, batch, _ReadyEvent(), epoch=2, release_step=6)
+    try:
+        assert worker.submit(first)
+        assert not worker.submit(second)
+        worker.start()
+        worker.wait(first.key, 1, timeout_s=2.0)
+    finally:
+        worker.close(timeout_s=2.0)
+
+
 def test_worker_drops_stale_generation_without_commit():
     current = {0: 7}
     worker, state, batch = _make_worker_case(
@@ -383,18 +396,30 @@ def test_worker_surfaces_policy_exception_on_poll():
 
 def test_submit_many_enqueues_all_keys_atomically_in_fifo_order():
     worker, state, batch = _make_worker_case(start=False)
-    tasks = [
-        _make_task(state, batch, _ReadyEvent(), epoch=0, generation=7),
-        _make_task(state, batch, _ReadyEvent(), epoch=1, generation=7),
-    ]
+    key0 = CpuL3Key(slot=0, generation=7, layer_idx=0)
+    key1 = CpuL3Key(slot=0, generation=7, layer_idx=1)
+
+    def _make_keyed(key: CpuL3Key, epoch: int) -> CpuL3Task:
+        return CpuL3Task(
+            key=key,
+            epoch=epoch,
+            release_step=2,
+            state=state,
+            batch=batch,
+            ready_event=_ReadyEvent(),
+            commit_guard=lambda: nullcontext(True),
+            submitted_ns=time.perf_counter_ns(),
+        )
+
+    tasks = [_make_keyed(key0, 0), _make_keyed(key1, 0)]
     try:
         results = worker.submit_many(tasks)
         assert results == [True, True]
         worker.start()
-        p0 = worker.wait(tasks[0].key, 0, timeout_s=2.0)
-        p1 = worker.wait(tasks[1].key, 1, timeout_s=2.0)
+        p0 = worker.wait(key0, 0, timeout_s=2.0)
+        p1 = worker.wait(key1, 0, timeout_s=2.0)
         assert p0.epoch == 0
-        assert p1.epoch == 1
+        assert p1.epoch == 0
     finally:
         worker.close(timeout_s=2.0)
 
