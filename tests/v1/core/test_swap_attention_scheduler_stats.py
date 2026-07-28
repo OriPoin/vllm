@@ -62,6 +62,9 @@ def _make_swap_attn_stats():
             "swap_attention": 20,
             "inactive_full_attention": 30,
         },
+        cpu_l3_tasks_submitted=11,
+        cpu_l3_sync_drains=2,
+        cpu_l3_pending_high_watermark=8,
     )
 
 
@@ -83,6 +86,9 @@ class TestSwapAttentionSchedulerStats:
         assert stats.swap_attention.minimum_free_blocks == 42
         assert stats.swap_attention.live_null_blocks_by_group["swap_attention"] == 10
         assert stats.swap_attention.live_non_null_blocks_by_group["swap_attention"] == 20
+        assert stats.swap_attention.cpu_l3_tasks_submitted == 11
+        assert stats.swap_attention.cpu_l3_sync_drains == 2
+        assert stats.swap_attention.cpu_l3_pending_high_watermark == 8
 
 
 class TestSwapAttentionPrometheus:
@@ -112,6 +118,11 @@ class TestSwapAttentionPrometheus:
         assert (
             "inactive_full_attention" in logger.gauge_swap_attn_live_non_null_blocks
         )
+        # CPU L3 pipeline metrics
+        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) > 0
+        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) > 0
+        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) > 0
+        assert len(logger.gauge_swap_attn_cpu_l3_max_observed_lag_steps) > 0
 
     def test_metrics_not_registered_when_disabled(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=False)
@@ -129,6 +140,11 @@ class TestSwapAttentionPrometheus:
         assert len(logger.gauge_swap_attn_minimum_free_blocks) == 0
         assert len(logger.gauge_swap_attn_live_null_blocks) == 0
         assert len(logger.gauge_swap_attn_live_non_null_blocks) == 0
+        # CPU L3 pipeline metrics absent
+        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) == 0
+        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) == 0
+        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) == 0
+        assert len(logger.gauge_swap_attn_cpu_l3_max_observed_lag_steps) == 0
 
     def test_record_swap_attention_updates_metrics(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=True)
@@ -152,6 +168,23 @@ class TestSwapAttentionPrometheus:
             assert logger.gauge_swap_attn_current_free_blocks[0]._value.get() == 50
             assert logger.gauge_swap_attn_minimum_free_blocks[0]._value.get() == 42
 
+    def test_record_cpu_l3_metrics(self):
+        vllm_config = _make_vllm_config(swap_attention_metrics=True)
+        with mock.patch(
+            "vllm.v1.metrics.prometheus.unregister_vllm_metrics"
+        ):
+            logger = PrometheusStatLogger(vllm_config, engine_indexes=[0])
+
+        sa_stats = _make_swap_attn_stats()
+        scheduler_stats = SchedulerStats()
+        scheduler_stats.swap_attention = sa_stats
+
+        with mock.patch.object(logger, "gauge_scheduler_running"):
+            logger.record(scheduler_stats, None, engine_idx=0)
+        assert logger.counter_swap_attn_cpu_l3_tasks_submitted[0]._value.get() == 11
+        assert logger.counter_swap_attn_cpu_l3_sync_drains[0]._value.get() == 2
+        assert logger.gauge_swap_attn_cpu_l3_pending_high_watermark[0]._value.get() == 8
+
     def test_record_does_nothing_when_swap_attention_none(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=True)
         with mock.patch(
@@ -166,3 +199,13 @@ class TestSwapAttentionPrometheus:
     def test_scheduler_stats_swap_attention_is_none_when_disabled(self):
         stats = SchedulerStats()
         assert stats.swap_attention is None
+
+    def test_cpu_l3_metrics_not_registered_when_disabled(self):
+        vllm_config = _make_vllm_config(swap_attention_metrics=False)
+        with mock.patch(
+            "vllm.v1.metrics.prometheus.unregister_vllm_metrics"
+        ):
+            logger = PrometheusStatLogger(vllm_config, engine_indexes=[0])
+        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) == 0
+        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) == 0
+        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) == 0

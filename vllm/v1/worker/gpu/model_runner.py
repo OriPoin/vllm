@@ -1689,6 +1689,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             compressed = self.swapatt_runtime.finish_step()
             if compressed:
                 model_runner_output.compressed_req_ids = compressed
+            model_runner_output.swap_attention_worker_stats = (
+                self.swapatt_runtime.snapshot_and_drain_counter_deltas()
+            )
 
         return async_output
 

@@ -284,6 +284,9 @@ class ModelRunnerOutput:
     # ``None`` when SwapAttention is not active or no requests were compressed.
     compressed_req_ids: list[str] | None = None
 
+    # Per-step SwapAttention worker counter deltas; None when metrics are disabled.
+    swap_attention_worker_stats: dict[str, int] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

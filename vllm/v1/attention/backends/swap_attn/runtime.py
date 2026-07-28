@@ -3,6 +3,7 @@
 """SwapAttention per-request runtime state management."""
 
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -21,6 +22,7 @@ from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
     CpuL3State,
     CpuL3Task,
     CpuL3Worker,
+    CpuL3WorkerStats,
     allocate_cpu_l3_scratch,
     apply_cpu_l3_policy,
 )
@@ -57,6 +59,15 @@ class SwapAttentionRuntimeCounters:
     cpu_l3_sync_drains: int = 0
     cpu_l3_shutdown_timeouts: int = 0
     cpu_l3_tasks_stale: int = 0
+    cpu_l3_tasks_completed: int = 0
+    cpu_l3_publications_applied: int = 0
+    cpu_l3_mailbox_coalesced: int = 0
+    cpu_l3_tasks_cancelled: int = 0
+    cpu_l3_max_observed_lag_steps: int = 0
+    cpu_l3_worker_score_ns: int = 0
+    cpu_l3_worker_queue_ns: int = 0
+    cpu_l3_publication_apply_ns: int = 0
+    cpu_l3_worker_errors: int = 0
 
 
 @dataclass
@@ -137,6 +148,8 @@ class SwapAttentionRuntime:
         self._worker: CpuL3Worker | None = None
         self._pending_high_watermark: int = 0
         self._outstanding_epoch_count: int = 0
+        self._last_drained = SwapAttentionRuntimeCounters()
+        self._max_observed_lag_steps: int = 0
 
     def initialize_pool(
         self,
@@ -365,6 +378,16 @@ class SwapAttentionRuntime:
         if self._closed:
             return
         self._closed = True
+
+        if self._worker is not None:
+            try:
+                ws = self._worker.snapshot_and_drain_stats()
+                self._merge_worker_stats(ws)
+            except Exception:
+                logger.warning(
+                    "SwapAttention: error draining worker stats on close",
+                    exc_info=True,
+                )
 
         with self._generation_lock:
             for slot in range(self._max_num_reqs):
@@ -607,6 +630,75 @@ class SwapAttentionRuntime:
         current = getattr(self._counters, name, None)
         if current is not None:
             setattr(self._counters, name, current + value)
+
+    def _merge_worker_stats(self, worker_stats: "CpuL3WorkerStats") -> None:
+        if not self._metrics_enabled:
+            return
+        self.increment_counter("cpu_l3_tasks_submitted", worker_stats.tasks_submitted)
+        self.increment_counter("cpu_l3_tasks_completed", worker_stats.tasks_completed)
+        self.increment_counter("cpu_l3_mailbox_coalesced", worker_stats.mailbox_coalesced)
+        self.increment_counter("cpu_l3_tasks_stale", worker_stats.tasks_stale)
+        self.increment_counter("cpu_l3_tasks_cancelled", worker_stats.tasks_cancelled)
+        self.increment_counter("cpu_l3_worker_errors", worker_stats.worker_errors)
+        self.increment_counter("cpu_l3_worker_queue_ns", worker_stats.worker_queue_ns)
+        self.increment_counter("cpu_l3_worker_score_ns", worker_stats.worker_score_ns)
+
+    def snapshot_and_drain_counter_deltas(self) -> dict[str, int] | None:
+        if not self._metrics_enabled:
+            return None
+        if self._worker is not None:
+            ws = self._worker.snapshot_and_drain_stats()
+            self._merge_worker_stats(ws)
+        counters = self._counters
+        last = self._last_drained
+        deltas: dict[str, int] = {}
+        for field_name in (
+            "requests_added",
+            "requests_removed",
+            "compressions_completed",
+            "request_restarts",
+            "mixed_prefill_decode_steps",
+            "bootstrap_layer_calls",
+            "compact_decode_layer_calls",
+            "native_full_attn_layer_calls",
+            "l3_score_checks",
+            "l3_triggered_rebalances",
+            "l3_h2d_bytes",
+            "l3_d2h_bytes",
+            "cpu_l3_query_d2h_bytes",
+            "cpu_l3_candidate_d2h_bytes",
+            "cpu_l3_bootstrap_d2h_bytes",
+            "cpu_l3_publication_h2d_bytes",
+            "cpu_l3_tasks_submitted",
+            "cpu_l3_tasks_completed",
+            "cpu_l3_publications_applied",
+            "cpu_l3_mailbox_coalesced",
+            "cpu_l3_tasks_stale",
+            "cpu_l3_tasks_cancelled",
+            "cpu_l3_sync_drains",
+            "cpu_l3_shutdown_timeouts",
+            "cpu_l3_worker_score_ns",
+            "cpu_l3_worker_queue_ns",
+            "cpu_l3_publication_apply_ns",
+            "cpu_l3_worker_errors",
+        ):
+            total = getattr(counters, field_name, 0)
+            prev = getattr(last, field_name, 0)
+            delta = total - prev
+            setattr(last, field_name, total)
+            if delta != 0:
+                deltas[field_name] = delta
+        hwm = self._pending_high_watermark
+        prev_hwm = getattr(last, "cpu_l3_pending_high_watermark", 0)
+        if hwm != prev_hwm:
+            deltas["cpu_l3_pending_high_watermark"] = hwm
+        setattr(last, "cpu_l3_pending_high_watermark", hwm)
+        max_lag = self._max_observed_lag_steps
+        prev_lag = getattr(last, "cpu_l3_max_observed_lag_steps", 0)
+        if max_lag != prev_lag:
+            deltas["cpu_l3_max_observed_lag_steps"] = max_lag
+        setattr(last, "cpu_l3_max_observed_lag_steps", max_lag)
+        return deltas
 
     def begin_step(self, batch: SwapAttentionBatchContext) -> None:
         if self._batch_ctx is not None:
@@ -1073,6 +1165,9 @@ class SwapAttentionRuntime:
             if pub is None:
                 pub = worker.wait(key, epoch.outstanding_epoch)
                 self.increment_counter("cpu_l3_sync_drains")
+            self.increment_counter("l3_score_checks")
+            if pub.result.triggered:
+                self.increment_counter("l3_triggered_rebalances")
         else:
             pub = self._cpu_sync_publications.get(key)
             if pub is None:
@@ -1090,6 +1185,9 @@ class SwapAttentionRuntime:
             )
 
         if pub.result.committed:
+            apply_start_ns = time.perf_counter_ns()
+            self.increment_counter("cpu_l3_publications_applied")
+
             li = self._layer_idx[layer_name]
             slot = key.slot
             task = epoch.staged_task
@@ -1186,6 +1284,8 @@ class SwapAttentionRuntime:
         epoch.release_step = None
         epoch.staged_task = None
         self._outstanding_epoch_count = max(0, self._outstanding_epoch_count - 1)
+        apply_elapsed_ns = int(time.perf_counter_ns() - apply_start_ns)
+        self.increment_counter("cpu_l3_publication_apply_ns", apply_elapsed_ns)
 
     def _dispatch_staged_cpu_l3_tasks(self) -> list[str]:
         if not self._staged_cpu_l3_tasks:
@@ -1212,6 +1312,9 @@ class SwapAttentionRuntime:
                     self._config.num_sink_tokens,
                     commit_guard=task.commit_guard,
                 )
+                self.increment_counter("l3_score_checks")
+                if result.triggered:
+                    self.increment_counter("l3_triggered_rebalances")
                 pub = CpuL3Publication(
                     key=task.key,
                     epoch=task.epoch,
@@ -1237,6 +1340,8 @@ class SwapAttentionRuntime:
                 epoch.outstanding_epoch = task.epoch
                 epoch.release_step = task.release_step
                 self._outstanding_epoch_count += 1
+                if self._outstanding_epoch_count > self._max_observed_lag_steps:
+                    self._max_observed_lag_steps = self._outstanding_epoch_count
 
             slot_to_req = {
                 slot: req_id
@@ -1344,11 +1449,40 @@ class SwapAttentionRuntime:
                     "cpu_l3_tasks_submitted": (
                         self._counters.cpu_l3_tasks_submitted
                     ),
+                    "cpu_l3_tasks_completed": (
+                        self._counters.cpu_l3_tasks_completed
+                    ),
+                    "cpu_l3_publications_applied": (
+                        self._counters.cpu_l3_publications_applied
+                    ),
+                    "cpu_l3_mailbox_coalesced": (
+                        self._counters.cpu_l3_mailbox_coalesced
+                    ),
                     "cpu_l3_sync_drains": self._counters.cpu_l3_sync_drains,
-                    "cpu_l3_tasks_stale": self._counters.cpu_l3_tasks_stale
-                    + (self._worker.stats.tasks_stale if self._worker is not None else 0),
                     "cpu_l3_shutdown_timeouts": (
                         self._counters.cpu_l3_shutdown_timeouts
+                    ),
+                    "cpu_l3_tasks_stale": self._counters.cpu_l3_tasks_stale
+                    + (self._worker.stats.tasks_stale if self._worker is not None else 0),
+                    "cpu_l3_tasks_cancelled": self._counters.cpu_l3_tasks_cancelled
+                    + (self._worker.stats.tasks_cancelled if self._worker is not None else 0),
+                    "cpu_l3_worker_score_ns": (
+                        self._counters.cpu_l3_worker_score_ns
+                    ),
+                    "cpu_l3_worker_queue_ns": (
+                        self._counters.cpu_l3_worker_queue_ns
+                    ),
+                    "cpu_l3_publication_apply_ns": (
+                        self._counters.cpu_l3_publication_apply_ns
+                    ),
+                    "cpu_l3_worker_errors": (
+                        self._counters.cpu_l3_worker_errors
+                    ),
+                    "cpu_l3_pending_high_watermark": (
+                        self._pending_high_watermark
+                    ),
+                    "cpu_l3_max_observed_lag_steps": (
+                        self._max_observed_lag_steps
                     ),
                 }
                 if self._metrics_enabled

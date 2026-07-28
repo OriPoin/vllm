@@ -1051,6 +1051,27 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.gauge_swap_attn_minimum_free_blocks: dict[int, Gauge] = {}
         self.gauge_swap_attn_live_null_blocks: dict[str, dict[int, Gauge]] = {}
         self.gauge_swap_attn_live_non_null_blocks: dict[str, dict[int, Gauge]] = {}
+
+        # CPU L3 pipeline metrics (declared empty; populated only when enabled)
+        self.counter_swap_attn_cpu_l3_tasks_submitted: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_tasks_completed: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_publications_applied: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_mailbox_coalesced: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_tasks_stale: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_tasks_cancelled: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_sync_drains: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_shutdown_timeouts: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_worker_score_ns: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_worker_queue_ns: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_publication_apply_ns: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_worker_errors: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_query_d2h_bytes: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_candidate_d2h_bytes: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_bootstrap_d2h_bytes: dict[int, Counter] = {}
+        self.counter_swap_attn_cpu_l3_publication_h2d_bytes: dict[int, Counter] = {}
+        self.gauge_swap_attn_cpu_l3_pending_high_watermark: dict[int, Gauge] = {}
+        self.gauge_swap_attn_cpu_l3_max_observed_lag_steps: dict[int, Gauge] = {}
+
         if self._swap_attn_metrics_enabled:
             counter_compressed_acks = self._counter_cls(
                 name="vllm:swap_attention_compressed_acknowledgements",
@@ -1143,6 +1164,74 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                         },
                     )
                 )
+
+            # CPU L3 pipeline counters
+            self.counter_swap_attn_cpu_l3_tasks_submitted: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_tasks_completed: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_publications_applied: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_mailbox_coalesced: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_tasks_stale: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_tasks_cancelled: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_sync_drains: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_shutdown_timeouts: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_worker_score_ns: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_worker_queue_ns: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_publication_apply_ns: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_worker_errors: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_query_d2h_bytes: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_candidate_d2h_bytes: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_bootstrap_d2h_bytes: dict[int, Counter] = {}
+            self.counter_swap_attn_cpu_l3_publication_h2d_bytes: dict[int, Counter] = {}
+            # CPU L3 pipeline gauges
+            self.gauge_swap_attn_cpu_l3_pending_high_watermark: dict[int, Gauge] = {}
+            self.gauge_swap_attn_cpu_l3_max_observed_lag_steps: dict[int, Gauge] = {}
+
+            _cpu_counter_names = [
+                ("cpu_l3_tasks_submitted", "CPU L3 tasks submitted"),
+                ("cpu_l3_tasks_completed", "CPU L3 tasks completed"),
+                ("cpu_l3_publications_applied", "CPU L3 publications applied"),
+                ("cpu_l3_mailbox_coalesced", "CPU L3 mailbox coalesced"),
+                ("cpu_l3_tasks_stale", "CPU L3 tasks stale"),
+                ("cpu_l3_tasks_cancelled", "CPU L3 tasks cancelled"),
+                ("cpu_l3_sync_drains", "CPU L3 sync drains"),
+                ("cpu_l3_shutdown_timeouts", "CPU L3 shutdown timeouts"),
+                ("cpu_l3_worker_score_ns", "CPU L3 worker score nanoseconds"),
+                ("cpu_l3_worker_queue_ns", "CPU L3 worker queue nanoseconds"),
+                ("cpu_l3_publication_apply_ns", "CPU L3 publication apply nanoseconds"),
+                ("cpu_l3_worker_errors", "CPU L3 worker errors"),
+                ("cpu_l3_query_d2h_bytes", "CPU L3 query D2H bytes"),
+                ("cpu_l3_candidate_d2h_bytes", "CPU L3 candidate D2H bytes"),
+                ("cpu_l3_bootstrap_d2h_bytes", "CPU L3 bootstrap D2H bytes"),
+                ("cpu_l3_publication_h2d_bytes", "CPU L3 publication H2D bytes"),
+            ]
+            for short_name, doc in _cpu_counter_names:
+                counter = self._counter_cls(
+                    name=f"vllm:swap_attention_{short_name}",
+                    documentation=f"SwapAttention {doc}.",
+                    labelnames=labelnames,
+                )
+                attr_name = f"counter_swap_attn_{short_name}"
+                existing = getattr(self, attr_name)
+                existing.update(create_metric_per_engine(
+                    counter, per_engine_labelvalues
+                ))
+
+            _cpu_gauge_names = [
+                ("cpu_l3_pending_high_watermark", "CPU L3 pending high watermark"),
+                ("cpu_l3_max_observed_lag_steps", "CPU L3 max observed lag steps"),
+            ]
+            for short_name, doc in _cpu_gauge_names:
+                gauge = self._gauge_cls(
+                    name=f"vllm:swap_attention_{short_name}",
+                    documentation=f"SwapAttention {doc}.",
+                    multiprocess_mode="mostrecent",
+                    labelnames=labelnames,
+                )
+                attr_name = f"gauge_swap_attn_{short_name}"
+                existing = getattr(self, attr_name)
+                existing.update(create_metric_per_engine(
+                    gauge, per_engine_labelvalues
+                ))
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
@@ -1258,6 +1347,41 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                         ].set(
                             sa.live_non_null_blocks_by_group.get(group_kind, 0)
                         )
+
+                # CPU L3 pipeline counters
+                _cpu_counter_fields = [
+                    ("cpu_l3_tasks_submitted", "counter_swap_attn_cpu_l3_tasks_submitted"),
+                    ("cpu_l3_tasks_completed", "counter_swap_attn_cpu_l3_tasks_completed"),
+                    ("cpu_l3_publications_applied", "counter_swap_attn_cpu_l3_publications_applied"),
+                    ("cpu_l3_mailbox_coalesced", "counter_swap_attn_cpu_l3_mailbox_coalesced"),
+                    ("cpu_l3_tasks_stale", "counter_swap_attn_cpu_l3_tasks_stale"),
+                    ("cpu_l3_tasks_cancelled", "counter_swap_attn_cpu_l3_tasks_cancelled"),
+                    ("cpu_l3_sync_drains", "counter_swap_attn_cpu_l3_sync_drains"),
+                    ("cpu_l3_shutdown_timeouts", "counter_swap_attn_cpu_l3_shutdown_timeouts"),
+                    ("cpu_l3_worker_score_ns", "counter_swap_attn_cpu_l3_worker_score_ns"),
+                    ("cpu_l3_worker_queue_ns", "counter_swap_attn_cpu_l3_worker_queue_ns"),
+                    ("cpu_l3_publication_apply_ns", "counter_swap_attn_cpu_l3_publication_apply_ns"),
+                    ("cpu_l3_worker_errors", "counter_swap_attn_cpu_l3_worker_errors"),
+                    ("cpu_l3_query_d2h_bytes", "counter_swap_attn_cpu_l3_query_d2h_bytes"),
+                    ("cpu_l3_candidate_d2h_bytes", "counter_swap_attn_cpu_l3_candidate_d2h_bytes"),
+                    ("cpu_l3_bootstrap_d2h_bytes", "counter_swap_attn_cpu_l3_bootstrap_d2h_bytes"),
+                    ("cpu_l3_publication_h2d_bytes", "counter_swap_attn_cpu_l3_publication_h2d_bytes"),
+                ]
+                for field_name, counter_attr in _cpu_counter_fields:
+                    counters = getattr(self, counter_attr, {})
+                    if engine_idx in counters:
+                        value = getattr(sa, field_name, 0)
+                        if value:
+                            counters[engine_idx].inc(value)
+
+                if engine_idx in getattr(self, "gauge_swap_attn_cpu_l3_pending_high_watermark", {}):
+                    self.gauge_swap_attn_cpu_l3_pending_high_watermark[engine_idx].set(
+                        sa.cpu_l3_pending_high_watermark
+                    )
+                if engine_idx in getattr(self, "gauge_swap_attn_cpu_l3_max_observed_lag_steps", {}):
+                    self.gauge_swap_attn_cpu_l3_max_observed_lag_steps[engine_idx].set(
+                        sa.cpu_l3_max_observed_lag_steps
+                    )
 
             if (
                 self.kv_cache_metrics_enabled

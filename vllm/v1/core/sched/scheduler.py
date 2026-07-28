@@ -1855,7 +1855,8 @@ class Scheduler(SchedulerInterface):
 
         if (
             stats := self.make_stats(
-                spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_stats
+                spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_stats,
+                worker_swap_attention_stats=model_runner_output.swap_attention_worker_stats,
             )
         ) is not None:
             # Return stats to only one of the front-ends.
@@ -2300,6 +2301,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_stats: KVConnectorStats | None = None,
         cudagraph_stats: CUDAGraphStat | None = None,
         perf_stats: PerfStats | None = None,
+        worker_swap_attention_stats: dict[str, int] | None = None,
     ) -> SchedulerStats | None:
         if not self.log_stats and not self._swap_attn_metrics_enabled:
             return None
@@ -2345,6 +2347,13 @@ class Scheduler(SchedulerInterface):
                         "inactive_full_attention": inactive_full_attn.live_non_null_blocks,
                     },
                 )
+            if worker_swap_attention_stats:
+                if swap_attn_stats is None:
+                    swap_attn_stats = SwapAttentionSchedulerStats()
+                for field_name, value in worker_swap_attention_stats.items():
+                    if hasattr(swap_attn_stats, field_name):
+                        current = getattr(swap_attn_stats, field_name, 0)
+                        setattr(swap_attn_stats, field_name, current + value)
 
         return SchedulerStats(
             num_running_reqs=len(self.running),

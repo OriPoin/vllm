@@ -1488,3 +1488,24 @@ class TestCpuL3RingAndAbort:
         assert _run_cpu_step(runtime, "r2", sequence=11) == 2
         assert runtime.request_snapshot("r1")["last_applied_epoch"] == 0
         assert runtime.request_snapshot("r2")["last_applied_epoch"] == 0
+
+
+# ---------------------------------------------------------------------------
+# CPU metrics drain tests
+# ---------------------------------------------------------------------------
+
+
+class TestCpuMetricsDrain:
+    def test_cpu_metrics_are_none_when_disabled(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, metrics=False)
+        runtime.increment_counter("cpu_l3_tasks_submitted")
+        assert runtime.snapshot()["counters"] is None
+        assert runtime.snapshot_and_drain_counter_deltas() is None
+
+    def test_counter_deltas_drain_once_when_enabled(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, metrics=True)
+        runtime.increment_counter("cpu_l3_tasks_submitted", 3)
+        deltas = runtime.snapshot_and_drain_counter_deltas()
+        assert deltas["cpu_l3_tasks_submitted"] == 3
+        deltas2 = runtime.snapshot_and_drain_counter_deltas()
+        assert deltas2.get("cpu_l3_tasks_submitted", 0) == 0
