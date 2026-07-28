@@ -1223,6 +1223,7 @@ def test_gpu_sync_default_uses_existing_rebalance_path(monkeypatch):
     impl.num_kv_heads = KV_HEADS
 
     runtime = _make_runtime(policy="full", l3_backend="gpu_sync")
+    runtime._metrics_enabled = True
     assert runtime.config.l3_backend == "gpu_sync"
     _build_full_runtime_with_state(runtime, "req_0", phase=SwapAttentionPhase.READY)
 
@@ -1230,6 +1231,13 @@ def test_gpu_sync_default_uses_existing_rebalance_path(monkeypatch):
     tail_q_tensor = runtime._pools["tail_q"][0, slot]
     tail_q_tensor[:L1_BUDGET] = torch.randn(L1_BUDGET, Q_HEADS, HEAD_DIM) * 0.1
     runtime.set_tail_q_fill("req_0", "model.layers.5.self_attn.attn", L1_BUDGET)
+    # Ensure L3 data exists so the rebalance path is exercised
+    layer_name = "model.layers.5.self_attn.attn"
+    l3_pinned_k = runtime.get_l3_k("req_0", layer_name)
+    l3_pinned_v = runtime.get_l3_v("req_0", layer_name)
+    l3_pinned_k[:4] = torch.randn(4, KV_HEADS, HEAD_DIM) * 0.1
+    l3_pinned_v[:4] = torch.randn(4, KV_HEADS, HEAD_DIM) * 0.1
+    runtime.set_l3_fill("req_0", layer_name, 4)
 
     num_prompt_tokens = 60
     kv_cache, block_ids = _make_kv_cache_and_blocks(100, num_prompt_tokens)
@@ -1278,4 +1286,6 @@ def test_gpu_sync_default_uses_existing_rebalance_path(monkeypatch):
     except RuntimeError:
         pass
 
-    assert runtime.config.l3_backend == "gpu_sync"
+    counters = runtime.snapshot()["counters"]
+    assert counters.get("l3_score_checks", 0) > 0
+    assert counters.get("cpu_l3_tasks_submitted", 0) == 0

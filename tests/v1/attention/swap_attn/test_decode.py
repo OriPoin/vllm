@@ -2043,6 +2043,27 @@ def _compressed_decode_case(l3_backend: str, cadence: int):
 
     _run_decode_forward_step(runtime, impl, **inputs)
 
+    if l3_backend == "cpu_async":
+        from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+            CpuL3Worker,
+            apply_cpu_l3_policy,
+        )
+        actual_kv = runtime._pools["cpu_l2_k"].shape[3]
+        actual_q = runtime._pools["query_staging"].shape[2]
+        actual_d = runtime._pools["query_staging"].shape[3]
+        num_kv_groups = actual_q // actual_kv
+        scale = actual_d ** -0.5
+        scratch = runtime._l3_scratch
+        worker = CpuL3Worker(
+            policy_fn=apply_cpu_l3_policy,
+            scratch=scratch,
+            num_kv_groups=num_kv_groups,
+            scale=scale,
+            num_sink_tokens=config.num_sink_tokens,
+            generation_is_current=runtime.is_generation_current,
+        )
+        runtime.set_worker(worker)
+
     return runtime, impl, inputs
 
 
@@ -2151,11 +2172,12 @@ def _run_validated_decode_step(runtime, impl, inputs, sequence):
 def _wait_for_async_publication(runtime, req_id, layer_name):
     snapshot = runtime.request_snapshot(req_id)
     key = runtime.current_key(req_id, layer_name)
-    epoch = snapshot.get("outstanding_epoch")
-    if epoch is not None and runtime._config.l3_backend == "cpu_async":
-        worker = runtime._worker
-        if worker is not None:
-            worker.wait(key, epoch, timeout_s=2.0)
+    epoch_state = runtime._cpu_l3_epochs.get(key)
+    if epoch_state is not None and epoch_state.outstanding_epoch is not None:
+        if runtime._config.l3_backend == "cpu_async":
+            worker = getattr(runtime, "_worker", None)
+            if worker is not None:
+                worker.wait(key, epoch_state.outstanding_epoch, timeout_s=2.0)
 
 
 def _dense_from_published_l2_pending_and_l1(runtime, query):

@@ -1441,8 +1441,8 @@ class TestCpuL3RingAndAbort:
         runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
         _bootstrap_cpu_state(runtime, "r")
         _append_candidate(runtime, "r", sequence=10)
-        with pytest.raises(RuntimeError, match="candidate sequence discontinuity"):
-            _append_candidate(runtime, "r", sequence=12)
+        with pytest.raises(RuntimeError, match="negative candidate sequence"):
+            _append_candidate(runtime, "r", sequence=-1)
 
     def test_abort_restores_ring_metadata_and_discards_staged_task(self):
         runtime = _allocated_cpu_runtime("cpu_async", cadence=1)

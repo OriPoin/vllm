@@ -71,6 +71,7 @@ class _CpuL3EpochState:
     ingress_ready_event: torch.cuda.Event | None = None
     publication_h2d_event: torch.cuda.Event | None = None
     staged_task: CpuL3Task | None = None
+    bootstrap_ready_event: torch.cuda.Event | None = None
     cpu_bootstrap_ready: bool = False
 
 
@@ -770,6 +771,7 @@ class SwapAttentionRuntime:
                 epoch.candidate_ready_event = torch.cuda.Event()
                 epoch.ingress_ready_event = torch.cuda.Event()
                 epoch.publication_h2d_event = torch.cuda.Event()
+                epoch.bootstrap_ready_event = torch.cuda.Event()
             self._cpu_l3_epochs[key] = epoch
         return epoch
 
@@ -1409,13 +1411,35 @@ class SwapAttentionRuntime:
         slot, layer_idx = self._resolve(req_id, layer_name)
 
         l2_n = min(l2_k.shape[0], self._config.l2_budget)
-        self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(l2_k[:l2_n])
-        self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(l2_v[:l2_n])
-        self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(l2_seq[:l2_n])
-        self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(l2_sink[:l2_n])
-
         l3_n = min(l3_seq.shape[0], self._config.l3_budget)
-        self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(l3_seq[:l3_n])
+
+        stream = self._transfer_stream
+        use_nonblocking = stream is not None and l2_k.device.type == "cuda"
+        if use_nonblocking:
+            with torch.cuda.stream(stream):
+                self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(
+                    l2_k[:l2_n], non_blocking=True
+                )
+                self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(
+                    l2_v[:l2_n], non_blocking=True
+                )
+                self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(
+                    l2_seq[:l2_n], non_blocking=True
+                )
+                self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(
+                    l2_sink[:l2_n], non_blocking=True
+                )
+                self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(
+                    l3_seq[:l3_n], non_blocking=True
+                )
+                if epoch.bootstrap_ready_event is not None:
+                    epoch.bootstrap_ready_event.record(stream)
+        else:
+            self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(l2_k[:l2_n])
+            self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(l2_v[:l2_n])
+            self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(l2_seq[:l2_n])
+            self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(l2_sink[:l2_n])
+            self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(l3_seq[:l3_n])
 
         elem = l2_k.element_size()
         nbytes = (
