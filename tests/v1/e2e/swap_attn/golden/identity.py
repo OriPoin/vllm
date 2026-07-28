@@ -35,6 +35,9 @@ _APPROVED_SOURCE = [
     "tests/v1/e2e/swap_attn/helpers.py",
     "tests/v1/e2e/swap_attn/test_startup_and_policies.py",
     "tests/v1/e2e/swap_attn/test_long_context.py",
+    "vllm/v1/attention/backends/swap_attn/cpu_l3.py",
+    "tests/v1/attention/swap_attn/test_cpu_l3.py",
+    "tests/v1/e2e/swap_attn/test_cpu_l3_parity.py",
 ]
 
 

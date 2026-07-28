@@ -66,6 +66,7 @@ TEST_SINK = 4
 TEST_BLOCK = 16
 MAX_MODEL_LEN = 16384
 DECODE_TOKENS = 8
+_L3_BACKEND = "gpu_sync"
 
 SCENARIO_KEYS = [
     "startup_passthrough",
@@ -103,6 +104,9 @@ def _build_engine_kwargs(model_path: Path, policy: str, max_num_batched_tokens=N
             "swap_l2_budget": TEST_L2,
             "swap_l3_budget": TEST_L3,
             "swap_num_sink_tokens": TEST_SINK,
+            **(
+                {"swap_l3_backend": _L3_BACKEND} if policy == "full" else {}
+            ),
         },
         "swap_attention_metrics": True,
     }
@@ -112,6 +116,9 @@ def _build_engine_kwargs(model_path: Path, policy: str, max_num_batched_tokens=N
 
 
 def generate(args):
+    global _L3_BACKEND
+    _L3_BACKEND = getattr(args, "l3_backend", "gpu_sync")
+
     output_path = Path(args.output).resolve()
     if output_path.exists() and not args.force:
         print(
@@ -239,6 +246,7 @@ def generate(args):
             "block_size": TEST_BLOCK,
             "max_model_len": MAX_MODEL_LEN,
             "decode_tokens": DECODE_TOKENS,
+            "l3_backend": _L3_BACKEND,
         },
         "prompts": prompt_ids,
         "outputs": outputs,
@@ -261,6 +269,11 @@ def main():
     parser.add_argument(
         "--force", action="store_true",
         help="Overwrite output if it already exists."
+    )
+    parser.add_argument(
+        "--l3-backend", type=str, default="gpu_sync",
+        choices=["gpu_sync", "cpu_sync", "cpu_async"],
+        help="SwapAttention L3 backend for full-policy scenarios.",
     )
     parser.add_argument(
         "--change-reason", type=str, default="",

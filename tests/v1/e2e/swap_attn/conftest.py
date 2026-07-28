@@ -131,6 +131,45 @@ def _make_engine_kwargs(
     }
 
 
+def selected_l3_backend(policy: str) -> str:
+    requested = os.environ.get("SWAPATT_L3_BACKEND", "gpu_sync")
+    if requested not in {"gpu_sync", "cpu_sync", "cpu_async"}:
+        raise ValueError(f"unsupported SWAPATT_L3_BACKEND={requested}")
+    return requested if policy == "full" else "gpu_sync"
+
+
+def swap_attention_config(policy: str = "full") -> dict[str, object]:
+    return {
+        "backend": "SWAP_ATT",
+        "swap_policy": policy,
+        "swap_l3_backend": selected_l3_backend(policy),
+        "swap_l3_cpu_threads": int(os.environ.get("SWAPATT_L3_CPU_THREADS", "1")),
+        "swap_l3_pending_capacity": int(
+            os.environ.get("SWAPATT_L3_PENDING_CAPACITY", "0")
+        ),
+        "swap_l3_max_lag_steps": int(
+            os.environ.get("SWAPATT_L3_MAX_LAG_STEPS", "4")
+        ),
+    }
+
+
+def backend_golden_path() -> Path:
+    backend = selected_l3_backend("full")
+    filename = (
+        "qwen3_0_6b.json"
+        if backend == "gpu_sync"
+        else "qwen3_0_6b_cpu.json"
+    )
+    return Path(__file__).parent / "golden" / filename
+
+
+def load_backend_golden() -> dict[str, object]:
+    path = backend_golden_path()
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--swapatt-collection-json",
@@ -148,6 +187,10 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "swapatt_stress: repeated SwapAttention lifecycle or pressure test",
+    )
+    config.addinivalue_line(
+        "markers",
+        "cpu_l3_e2e: CPU L3 backend real-model parity and determinism tests",
     )
     config.addinivalue_line(
         "markers",
