@@ -764,7 +764,6 @@ class SwapAttentionRuntime:
             epoch = _CpuL3EpochState()
             if (
                 self._transfer_stream is not None
-                and torch.cuda.is_available()
             ):
                 epoch.candidate_ready_event = torch.cuda.Event()
                 epoch.ingress_ready_event = torch.cuda.Event()
@@ -848,9 +847,11 @@ class SwapAttentionRuntime:
                 with torch.cuda.stream(stream):
                     self._pools["pending_cpu_k"][li, slot, pos].copy_(
                         self._pools["pending_gpu_k"][li, slot, pos],
+                        non_blocking=True,
                     )
                     self._pools["pending_cpu_v"][li, slot, pos].copy_(
                         self._pools["pending_gpu_v"][li, slot, pos],
+                        non_blocking=True,
                     )
                 if epoch.candidate_ready_event is not None:
                     epoch.candidate_ready_event.record(stream)
@@ -944,6 +945,7 @@ class SwapAttentionRuntime:
             with torch.cuda.stream(stream):
                 self._pools["query_cpu"][li, slot].copy_(
                     self._pools["query_staging"][li, slot],
+                    non_blocking=True,
                 )
             if epoch.ingress_ready_event is not None:
                 epoch.ingress_ready_event.record(stream)
@@ -1055,9 +1057,11 @@ class SwapAttentionRuntime:
                     with torch.cuda.stream(stream):
                         self._pools["l2_k"][li, slot, :l2_fill].copy_(
                             self._pools["cpu_l2_k"][li, slot, :l2_fill],
+                            non_blocking=True,
                         )
                         self._pools["l2_v"][li, slot, :l2_fill].copy_(
                             self._pools["cpu_l2_v"][li, slot, :l2_fill],
+                            non_blocking=True,
                         )
                     if epoch.publication_h2d_event is not None:
                         epoch.publication_h2d_event.record(stream)
@@ -1075,7 +1079,8 @@ class SwapAttentionRuntime:
                         if current_stream is not None
                         else torch.cuda.current_stream()
                     )
-                    wait_stream.wait_event(epoch.publication_h2d_event)
+                    if epoch.publication_h2d_event is not None:
+                        wait_stream.wait_event(epoch.publication_h2d_event)
                 else:
                     self._pools["l2_k"][li, slot, :l2_fill] = (
                         state.l2_k[:l2_fill]
