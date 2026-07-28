@@ -47,6 +47,10 @@ def _make_vllm_config(**overrides):
     attention_config.swap_num_sink_tokens = 4
     attention_config.swap_start_layer = 3
     attention_config.swap_end_layer = -1
+    attention_config.swap_l3_backend = "gpu_sync"
+    attention_config.swap_l3_cpu_threads = 1
+    attention_config.swap_l3_pending_capacity = 0
+    attention_config.swap_l3_max_lag_steps = 4
 
     config = MagicMock()
     config.model_config = model_config

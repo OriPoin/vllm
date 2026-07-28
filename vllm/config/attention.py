@@ -8,7 +8,7 @@ from pydantic import field_validator
 from vllm.config.utils import config
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.backends.swap_attn.config import VALID_POLICIES
+from vllm.v1.attention.backends.swap_attn.config import VALID_L3_BACKENDS, VALID_POLICIES
 
 IndexerKVDType = Literal["bf16", "fp8", "mxfp4", "nvfp4"]
 
@@ -106,6 +106,18 @@ class AttentionConfig:
     """SwapAttention last layer index where compression ends (exclusive).
     -1 means num_hidden_layers."""
 
+    swap_l3_backend: str = "gpu_sync"
+    """SwapAttention L3 backend. One of: gpu_sync, cpu_sync, cpu_async."""
+
+    swap_l3_cpu_threads: int = 1
+    """SwapAttention L3 CPU worker thread count."""
+
+    swap_l3_pending_capacity: int = 0
+    """SwapAttention L3 pending capacity (0 = auto: 2 * max_lag_steps + 2)."""
+
+    swap_l3_max_lag_steps: int = 4
+    """SwapAttention L3 max lag steps for pending capacity calculation."""
+
     def compute_hash(self) -> str:
         """
         Provide a hash that uniquely identifies all the configs
@@ -150,5 +162,16 @@ class AttentionConfig:
             raise ValueError(
                 f"unsupported cache policy: {value}. "
                 f"Valid policies: {sorted(VALID_POLICIES)}"
+            )
+        return value
+
+    @field_validator("swap_l3_backend", mode="before")
+    @classmethod
+    def validate_swap_l3_backend_before(cls, value: Any) -> Any:
+        """Catch invalid swap_l3_backend values early at config parse time."""
+        if isinstance(value, str) and value not in VALID_L3_BACKENDS:
+            raise ValueError(
+                f"unsupported L3 backend: {value}. "
+                f"Valid backends: {sorted(VALID_L3_BACKENDS)}"
             )
         return value

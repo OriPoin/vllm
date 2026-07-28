@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm.v1.attention.backends.swap_attn.config import (
+    VALID_L3_BACKENDS,
     VALID_POLICIES,
     CachePolicy,
     SwapAttentionConfig,
@@ -142,6 +143,34 @@ class TestSwapAttentionConfigValidate:
     def test_rejects_negative_start_layer(self):
         cfg = SwapAttentionConfig(start_layer=-2)
         with pytest.raises(ValueError, match="start_layer must be >= -1"):
+            cfg.validate()
+
+    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
+    def test_cpu_backend_requires_full_policy(self, backend):
+        cfg = SwapAttentionConfig(policy="l1_l2", l3_backend=backend)
+        with pytest.raises(ValueError, match="requires policy=full"):
+            cfg.validate()
+
+    def test_invalid_l3_backend_rejected(self):
+        cfg = SwapAttentionConfig(l3_backend="cpu_magic")
+        with pytest.raises(ValueError, match="unsupported L3 backend"):
+            cfg.validate()
+
+    @pytest.mark.parametrize("threads", [0, 2])
+    def test_cpu_backend_requires_one_cpu_thread(self, threads):
+        cfg = SwapAttentionConfig(l3_backend="cpu_async", l3_cpu_threads=threads)
+        with pytest.raises(ValueError, match="l3_cpu_threads must equal 1"):
+            cfg.validate()
+
+    def test_pending_capacity_covers_two_epochs(self):
+        cfg = SwapAttentionConfig(
+            l3_backend="cpu_async",
+            l3_max_lag_steps=4,
+            l3_pending_capacity=9,
+        )
+        with pytest.raises(
+            ValueError, match="pending capacity must be at least 10"
+        ):
             cfg.validate()
 
 
@@ -353,6 +382,35 @@ class TestSwapAttentionConfigFromVllmConfig:
         assert cfg.swap_num_sink_tokens == 4
         assert cfg.swap_start_layer == 3
         assert cfg.swap_end_layer == -1
+
+    def test_l3_backend_defaults_are_stable(self):
+        from vllm.config.attention import AttentionConfig
+
+        attn = AttentionConfig()
+        assert attn.swap_l3_backend == "gpu_sync"
+        assert attn.swap_l3_cpu_threads == 1
+        assert attn.swap_l3_pending_capacity == 0
+        assert attn.swap_l3_max_lag_steps == 4
+        assert VALID_L3_BACKENDS == {"gpu_sync", "cpu_sync", "cpu_async"}
+
+    def test_cpu_async_fields_propagate_from_vllm_config(self):
+        vllm_config = MagicMock()
+        attn = vllm_config.attention_config
+        attn.swap_policy = "full"
+        attn.swap_l1_budget = 32
+        attn.swap_l2_budget = 64
+        attn.swap_l3_budget = 128
+        attn.swap_num_sink_tokens = 4
+        attn.swap_start_layer = 3
+        attn.swap_end_layer = -1
+        attn.swap_l3_backend = "cpu_async"
+        attn.swap_l3_cpu_threads = 1
+        attn.swap_l3_pending_capacity = 0
+        attn.swap_l3_max_lag_steps = 4
+
+        config = SwapAttentionConfig.from_vllm_config(vllm_config)
+        assert config.l3_backend == "cpu_async"
+        assert config.resolved_pending_capacity == 10
 
     def test_from_vllm_config_roundtrip(self):
         from vllm.config.attention import AttentionConfig

@@ -2341,6 +2341,11 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             f"auto or float16. Got {kv_dtype}"
         )
 
+    if vllm_config.model_config is not None:
+        from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+
+        SwapAttentionConfig.from_vllm_config(vllm_config)
+
 
 _current_vllm_config: VllmConfig | None = None
 _current_prefix: str | None = None
