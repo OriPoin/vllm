@@ -62,7 +62,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
         layer_name: str,
         new_k: torch.Tensor,
         new_v: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        token_sequence: int = -1,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         fill = runtime.get_l1_fill(req_id, layer_name)
         capacity = runtime._config.l1_budget
         merged_k = torch.cat((state.l1_k[:fill], new_k.unsqueeze(0)), dim=0)
@@ -75,7 +76,24 @@ class SwapAttentionImpl(TritonAttentionImpl):
         state.l1_k[: kept_k.shape[0]].copy_(kept_k)
         state.l1_v[: kept_v.shape[0]].copy_(kept_v)
         runtime.set_l1_fill(req_id, layer_name, kept_k.shape[0])
-        return evicted_k, evicted_v
+
+        evicted_seq: torch.Tensor | None = None
+        cpu_l3 = runtime._config.uses_cpu_l3
+        if cpu_l3 and "l1_seq" in runtime._pools:
+            slot, layer_idx = runtime._resolve(req_id, layer_name)
+            l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
+            if token_sequence >= 0:
+                merged_seq = torch.cat((
+                    l1_seq[:fill],
+                    torch.tensor([token_sequence], dtype=torch.int64),
+                ), dim=0)
+                if overflow:
+                    evicted_seq = merged_seq[:overflow].clone()
+                kept_seq = merged_seq[overflow:]
+                l1_seq[: kept_seq.shape[0]].copy_(kept_seq)
+                l1_seq[kept_seq.shape[0]:] = 0
+
+        return evicted_k, evicted_v, evicted_seq
 
     def _update_l2_from_eviction(
         self,
@@ -129,7 +147,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
         state.l2_v[: keep.shape[0]] = pool_v[keep]
         runtime.set_l2_fill(req_id, layer_name, keep.shape[0])
 
-        if runtime._config.uses_l3 and displaced.numel() > 0:
+        if runtime._config.uses_l3 and displaced.numel() > 0 and not runtime._config.uses_cpu_l3:
             self._append_l3(
                 runtime, state, req_id, layer_name,
                 query, pool_k[displaced], pool_v[displaced],
@@ -186,6 +204,120 @@ class SwapAttentionImpl(TritonAttentionImpl):
         l3_pinned_v[:keep_n].copy_(pool_v[top], non_blocking=False)
         runtime.set_l3_fill(req_id, layer_name, keep_n)
 
+    def _rebalance_gpu_sync(
+        self,
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
+        req_id: str,
+        layer_name: str,
+        query: torch.Tensor,
+        l1_fill: int,
+        l2_fill: int,
+        num_kv_groups: int,
+        layer_config,
+    ) -> int:
+        from vllm.v1.attention.backends.swap_attn.ops import (
+            complement_indices,
+            score_keys,
+            select_with_sink,
+        )
+
+        runtime.increment_counter("l3_score_checks")
+        l3_fill = runtime.get_l3_fill(req_id, layer_name)
+
+        l2_k_valid = state.l2_k[:l2_fill] if l2_fill > 0 else state.l2_k[:0]
+        l2_v_valid = state.l2_v[:l2_fill] if l2_fill > 0 else state.l2_v[:0]
+
+        if l3_fill > 0:
+            slot = runtime._req_id_to_slot[req_id][0]
+            l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
+            l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
+            staging = runtime._pools["l3_staging"]
+            l3_elem_bytes = l3_pinned_k.element_size()
+            l3_token_bytes = (
+                l3_pinned_k.shape[-2]
+                * l3_pinned_k.shape[-1]
+                * l3_elem_bytes
+            )
+            staging[slot, 0, :l3_fill].copy_(
+                l3_pinned_k[:l3_fill], non_blocking=False
+            )
+            staging[slot, 1, :l3_fill].copy_(
+                l3_pinned_v[:l3_fill], non_blocking=False
+            )
+            runtime.increment_counter("l3_h2d_bytes", l3_fill * l3_token_bytes * 2)
+            l3_staging_k = staging[slot, 0]
+            l3_staging_v = staging[slot, 1]
+
+            l2_sc = (
+                score_keys(
+                    query.unsqueeze(0), l2_k_valid, num_kv_groups, self.scale
+                )
+                if l2_fill > 0
+                else torch.empty(0, device=query.device)
+            )
+            l3_sc = score_keys(
+                query.unsqueeze(0),
+                l3_staging_k[:l3_fill],
+                num_kv_groups,
+                self.scale,
+            )
+
+            sink_n = layer_config.num_sink_tokens
+            competitive_l2 = (
+                l2_sc[sink_n:] if l2_sc.numel() > sink_n else l2_sc
+            )
+            if (
+                competitive_l2.numel() > 0
+                and l3_sc.numel() > 0
+                and l3_sc.max() > competitive_l2.min()
+            ):
+                runtime.increment_counter("l3_triggered_rebalances")
+                pool_k = torch.cat(
+                    [l2_k_valid, l3_staging_k[:l3_fill]], dim=0
+                )
+                pool_v = torch.cat(
+                    [l2_v_valid, l3_staging_v[:l3_fill]], dim=0
+                )
+                pool_s = torch.cat([l2_sc, l3_sc], dim=0)
+
+                keep = select_with_sink(
+                    pool_s, layer_config.l2_budget, sink_n
+                )
+                displaced = complement_indices(
+                    pool_k.shape[0], keep, pool_k.device
+                )
+
+                new_l2_n = keep.shape[0]
+                state.l2_k[:new_l2_n] = pool_k[keep]
+                state.l2_v[:new_l2_n] = pool_v[keep]
+                runtime.set_l2_fill(req_id, layer_name, new_l2_n)
+                l2_fill = new_l2_n
+
+                l3_rem_k = pool_k[displaced]
+                l3_rem_v = pool_v[displaced]
+                l3_rem_s = pool_s[displaced]
+                if l3_rem_k.shape[0] > layer_config.l3_budget:
+                    _, top = torch.topk(
+                        l3_rem_s, k=layer_config.l3_budget
+                    )
+                    l3_rem_k = l3_rem_k[top]
+                    l3_rem_v = l3_rem_v[top]
+
+                l3_new_n = l3_rem_k.shape[0]
+                l3_pinned_k[:l3_new_n].copy_(
+                    l3_rem_k, non_blocking=False
+                )
+                l3_pinned_v[:l3_new_n].copy_(
+                    l3_rem_v, non_blocking=False
+                )
+                runtime.increment_counter(
+                    "l3_d2h_bytes", l3_new_n * l3_token_bytes * 2
+                )
+                runtime.set_l3_fill(req_id, layer_name, l3_new_n)
+
+        return l2_fill
+
     def _compact_decode(
         self,
         runtime: SwapAttentionRuntime,
@@ -195,12 +327,10 @@ class SwapAttentionImpl(TritonAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        token_sequence: int = -1,
     ) -> torch.Tensor:
         from vllm.v1.attention.backends.swap_attn.ops import (
-            complement_indices,
             dense_decode_attention,
-            score_keys,
-            select_with_sink,
         )
         from vllm.v1.attention.backends.swap_attn.runtime import (
             SwapAttentionPhase,
@@ -209,7 +339,6 @@ class SwapAttentionImpl(TritonAttentionImpl):
         layer_config = runtime._config
         num_kv_groups = self.num_heads // self.num_kv_heads
 
-        # Step 1: Validate phase and tier state
         phase = state.phase
         if phase != SwapAttentionPhase.READY and phase != SwapAttentionPhase.COMPRESSED:
             raise RuntimeError(
@@ -221,123 +350,68 @@ class SwapAttentionImpl(TritonAttentionImpl):
         l1_fill = runtime.get_l1_fill(req_id, layer_name)
         l2_fill = runtime.get_l2_fill(req_id, layer_name) if layer_config.uses_l2 else 0
 
-        # Step 2: For full policy, score L3 and optionally rebalance L2/L3
-        if layer_config.uses_l3:
-            runtime.increment_counter("l3_score_checks")
-            l3_fill = runtime.get_l3_fill(req_id, layer_name)
-
-            l2_k_valid = state.l2_k[:l2_fill] if l2_fill > 0 else state.l2_k[:0]
-            l2_v_valid = state.l2_v[:l2_fill] if l2_fill > 0 else state.l2_v[:0]
-
-            if l3_fill > 0:
-                slot = runtime._req_id_to_slot[req_id][0]
-                l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
-                l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
-                staging = runtime._pools["l3_staging"]
-                l3_elem_bytes = l3_pinned_k.element_size()
-                l3_token_bytes = (
-                    l3_pinned_k.shape[-2]
-                    * l3_pinned_k.shape[-1]
-                    * l3_elem_bytes
+        if layer_config.l3_backend == "gpu_sync":
+            if layer_config.uses_l3:
+                l2_fill = self._rebalance_gpu_sync(
+                    runtime, state, req_id, layer_name, query,
+                    l1_fill, l2_fill, num_kv_groups, layer_config,
                 )
-                staging[slot, 0, :l3_fill].copy_(
-                    l3_pinned_k[:l3_fill], non_blocking=False
-                )
-                staging[slot, 1, :l3_fill].copy_(
-                    l3_pinned_v[:l3_fill], non_blocking=False
-                )
-                runtime.increment_counter("l3_h2d_bytes", l3_fill * l3_token_bytes * 2)
-                l3_staging_k = staging[slot, 0]
-                l3_staging_v = staging[slot, 1]
+        else:
+            current_stream = (
+                torch.cuda.current_stream(query.device)
+                if query.device.type == "cuda"
+                else None
+            )
+            step = runtime.begin_cpu_decode(
+                req_id, layer_name, current_stream
+            )
+            runtime.stage_cpu_epoch(req_id, layer_name, step, query)
 
-                l2_sc = (
-                    score_keys(
-                        query.unsqueeze(0), l2_k_valid, num_kv_groups, self.scale
-                    )
-                    if l2_fill > 0
-                    else torch.empty(0, device=query.device)
-                )
-                l3_sc = score_keys(
-                    query.unsqueeze(0),
-                    l3_staging_k[:l3_fill],
-                    num_kv_groups,
-                    self.scale,
-                )
-
-                sink_n = layer_config.num_sink_tokens
-                competitive_l2 = (
-                    l2_sc[sink_n:] if l2_sc.numel() > sink_n else l2_sc
-                )
-                if (
-                    competitive_l2.numel() > 0
-                    and l3_sc.numel() > 0
-                    and l3_sc.max() > competitive_l2.min()
-                ):
-                    runtime.increment_counter("l3_triggered_rebalances")
-                    pool_k = torch.cat(
-                        [l2_k_valid, l3_staging_k[:l3_fill]], dim=0
-                    )
-                    pool_v = torch.cat(
-                        [l2_v_valid, l3_staging_v[:l3_fill]], dim=0
-                    )
-                    pool_s = torch.cat([l2_sc, l3_sc], dim=0)
-
-                    keep = select_with_sink(
-                        pool_s, layer_config.l2_budget, sink_n
-                    )
-                    displaced = complement_indices(
-                        pool_k.shape[0], keep, pool_k.device
-                    )
-
-                    new_l2_n = keep.shape[0]
-                    state.l2_k[:new_l2_n] = pool_k[keep]
-                    state.l2_v[:new_l2_n] = pool_v[keep]
-                    runtime.set_l2_fill(req_id, layer_name, new_l2_n)
-                    l2_fill = new_l2_n
-
-                    l3_rem_k = pool_k[displaced]
-                    l3_rem_v = pool_v[displaced]
-                    l3_rem_s = pool_s[displaced]
-                    if l3_rem_k.shape[0] > layer_config.l3_budget:
-                        _, top = torch.topk(
-                            l3_rem_s, k=layer_config.l3_budget
-                        )
-                        l3_rem_k = l3_rem_k[top]
-                        l3_rem_v = l3_rem_v[top]
-
-                    l3_new_n = l3_rem_k.shape[0]
-                    l3_pinned_k[:l3_new_n].copy_(
-                        l3_rem_k, non_blocking=False
-                    )
-                    l3_pinned_v[:l3_new_n].copy_(
-                        l3_rem_v, non_blocking=False
-                    )
-                    runtime.increment_counter(
-                        "l3_d2h_bytes", l3_new_n * l3_token_bytes * 2
-                    )
-                    runtime.set_l3_fill(req_id, layer_name, l3_new_n)
-
-        # Step 3: Append current K/V to L1 before attention
-        evicted_k, evicted_v = self._append_l1(
-            runtime, state, req_id, layer_name, key, value
+        evicted_k, evicted_v, evicted_seq = self._append_l1(
+            runtime, state, req_id, layer_name, key, value,
+            token_sequence=token_sequence,
         )
 
-        # Step 4: If L1 overflows and policy uses L2, merge evicted into L2
-        if evicted_k is not None and layer_config.uses_l2:
-            self._update_l2_from_eviction(
-                runtime, state, req_id, layer_name,
-                query, evicted_k, evicted_v,
-            )
+        if layer_config.l3_backend == "gpu_sync":
+            if evicted_k is not None and layer_config.uses_l2:
+                self._update_l2_from_eviction(
+                    runtime, state, req_id, layer_name,
+                    query, evicted_k, evicted_v,
+                )
+        else:
+            if phase == SwapAttentionPhase.READY:
+                if evicted_k is not None and layer_config.uses_l2:
+                    self._update_l2_from_eviction(
+                        runtime, state, req_id, layer_name,
+                        query, evicted_k, evicted_v,
+                    )
+            elif evicted_k is not None and evicted_seq is not None:
+                for idx in range(evicted_seq.shape[0]):
+                    runtime.append_cpu_candidate(
+                        req_id, layer_name, int(evicted_seq[idx].item()),
+                        evicted_k[idx], evicted_v[idx],
+                    )
 
-        # Step 5: Form effective K/V
         l1_fill = runtime.get_l1_fill(req_id, layer_name)
         l2_fill = runtime.get_l2_fill(req_id, layer_name) if layer_config.uses_l2 else 0
 
         parts_k = []
         parts_v = []
-        if l2_fill > 0:
-            parts_k.append(state.l2_k[:l2_fill])
-            parts_v.append(state.l2_v[:l2_fill])
+
+        if layer_config.l3_backend == "gpu_sync":
+            if l2_fill > 0:
+                parts_k.append(state.l2_k[:l2_fill])
+                parts_v.append(state.l2_v[:l2_fill])
+        else:
+            pending_k, pending_v = runtime.pending_gpu_parts(req_id, layer_name)
+            if l2_fill > 0:
+                parts_k.append(state.l2_k[:l2_fill])
+                parts_v.append(state.l2_v[:l2_fill])
+            for pk, pv in zip(pending_k, pending_v):
+                if pk.shape[0] > 0:
+                    parts_k.append(pk)
+                    parts_v.append(pv)
+
         parts_k.append(state.l1_k[:l1_fill])
         parts_v.append(state.l1_v[:l1_fill])
         effective_k = torch.cat(parts_k, dim=0)
@@ -350,14 +424,21 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 "cannot produce compact result: empty effective K/V"
             )
 
-        # Step 6: Dense compact attention
-        return dense_decode_attention(
+        output = dense_decode_attention(
             query.unsqueeze(0),
             effective_k,
             effective_v,
             num_kv_groups,
             self.scale,
         )[0]
+
+        if not torch.isfinite(output).all():
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                "non-finite compact attention output"
+            )
+
+        return output
 
     def forward(
         self,
@@ -520,6 +601,16 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 state.l1_v[:l1_count] = l1_v_prompt
                 runtime.set_l1_fill(req_id, layer_name, l1_count)
 
+                cpu_l3 = runtime._config.uses_cpu_l3
+                if cpu_l3 and "l1_seq" in runtime._pools:
+                    slot, layer_idx = runtime._resolve(req_id, layer_name)
+                    l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
+                    start_seq = num_history - l1_count
+                    for s in range(l1_count):
+                        l1_seq[s] = start_seq + s
+                    for s in range(l1_count, l1_seq.shape[0]):
+                        l1_seq[s] = 0
+
                 if layer_config.uses_l2 and history_prefix_k.shape[0] > 0:
                     tail_q = state.tail_q
                     fill = runtime.get_tail_q_fill(req_id, layer_name)
@@ -575,11 +666,39 @@ class SwapAttentionImpl(TritonAttentionImpl):
                                 )
                                 runtime.set_l3_fill(req_id, layer_name, l3_cand)
 
+                            if cpu_l3:
+                                l2_fill = runtime.get_l2_fill(req_id, layer_name)
+                                l3_fill = runtime.get_l3_fill(req_id, layer_name)
+                                if l2_fill > 0:
+                                    runtime.stage_cpu_bootstrap(
+                                        req_id, layer_name,
+                                        state.l2_k[:l2_fill],
+                                        state.l2_v[:l2_fill],
+                                        torch.tensor(
+                                            l2_indices[:l2_fill].cpu().tolist(),
+                                            dtype=torch.int64,
+                                        ),
+                                        torch.tensor(
+                                            [
+                                                int(idx.item()) < sink_count
+                                                for idx in l2_indices[:l2_fill]
+                                            ],
+                                            dtype=torch.bool,
+                                        ),
+                                        l3_pinned_k[:l3_fill],
+                                        l3_pinned_v[:l3_fill],
+                                        torch.tensor(
+                                            top_displaced[:l3_fill].cpu().tolist(),
+                                            dtype=torch.int64,
+                                        ),
+                                    )
+
             # --- COMPACT DECODE for all non-passthrough policies ---
             runtime.increment_counter("compact_decode_layer_calls")
             compact_out = self._compact_decode(
                 runtime, state, req_id, layer_name,
                 decode_q, decode_k, decode_v,
+                token_sequence=int(num_computed[i]),
             )
             output[decode_start] = compact_out
 

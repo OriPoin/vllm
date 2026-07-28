@@ -1816,3 +1816,518 @@ class TestDecodeFailClosed:
                 output=output,
             )
         assert result is output
+
+
+# =============================================================================
+# CPU L3 backend test helpers
+# =============================================================================
+
+_CPU_LAYER = "model.layers.4.self_attn.attn"
+
+
+def _cpu_config(l3_backend: str, cadence: int = 2, **overrides):
+    kwargs = {
+        "policy": "full",
+        "l1_budget": L1_BUDGET,
+        "l2_budget": L2_BUDGET,
+        "l3_budget": 12,
+        "num_sink_tokens": 2,
+        "l3_backend": l3_backend,
+        "l3_max_lag_steps": cadence,
+    }
+    kwargs.update(overrides)
+    config = SwapAttentionConfig(**kwargs)
+    config.validate()
+    return config
+
+
+def _setup_cpu_runtime_pool(runtime: SwapAttentionRuntime):
+    config = runtime._config
+    l1, l2, l3 = config.l1_budget, config.l2_budget, config.l3_budget
+    pending = config.resolved_pending_capacity
+    nlayers = 1
+    cap = 4
+    runtime._layer_names = [_CPU_LAYER]
+    runtime._layer_idx = {_CPU_LAYER: 0}
+
+    runtime._pools["tail_q"] = torch.zeros(
+        nlayers, cap, l1, Q_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["tail_q_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
+    runtime._pools["l1_fill"] = torch.zeros(
+        nlayers, cap, dtype=torch.int32, device="cpu"
+    )
+    runtime._pools["l1_k"] = torch.zeros(
+        nlayers, cap, l1, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["l1_v"] = torch.zeros(
+        nlayers, cap, l1, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["l2_k"] = torch.zeros(
+        nlayers, cap, l2, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["l2_v"] = torch.zeros(
+        nlayers, cap, l2, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["l2_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32, device="cpu")
+
+    runtime._pools["l3_k"] = torch.zeros(
+        nlayers, cap, l3, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["l3_v"] = torch.zeros(
+        nlayers, cap, l3, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["l3_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32, device="cpu")
+
+    runtime._pools["l1_seq"] = torch.zeros(
+        nlayers, cap, l1, dtype=torch.int64, device="cpu"
+    )
+    runtime._pools["cpu_l2_k"] = torch.zeros(
+        nlayers, cap, l2, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["cpu_l2_v"] = torch.zeros(
+        nlayers, cap, l2, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["cpu_l2_seq"] = torch.zeros(
+        nlayers, cap, l2, dtype=torch.int64, device="cpu"
+    )
+    runtime._pools["cpu_l2_sink"] = torch.zeros(
+        nlayers, cap, l2, dtype=torch.bool, device="cpu"
+    )
+    runtime._pools["l3_seq"] = torch.zeros(
+        nlayers, cap, l3, dtype=torch.int64, device="cpu"
+    )
+    runtime._pools["pending_gpu_k"] = torch.zeros(
+        nlayers, cap, pending, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["pending_gpu_v"] = torch.zeros(
+        nlayers, cap, pending, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["pending_cpu_k"] = torch.zeros(
+        nlayers, cap, pending, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["pending_cpu_v"] = torch.zeros(
+        nlayers, cap, pending, KV_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+    runtime._pools["pending_seq"] = torch.zeros(
+        nlayers, cap, pending, dtype=torch.int64, device="cpu"
+    )
+    runtime._pools["query_staging"] = torch.zeros(
+        nlayers, cap, Q_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    runtime._pools["query_cpu"] = torch.zeros(
+        nlayers, cap, Q_HEADS, HEAD_DIM, dtype=torch.float32, pin_memory=True
+    )
+
+    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+        allocate_cpu_l3_scratch,
+    )
+    scratch = allocate_cpu_l3_scratch(
+        l2_budget=l2,
+        l3_budget=l3,
+        pending_capacity=pending,
+        kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        dtype=torch.float32,
+        pin_memory=True,
+    )
+    runtime._l3_scratch = scratch
+    from unittest.mock import MagicMock as LocalMock
+    mock_worker = LocalMock()
+    mock_worker.submit_many.return_value = [True]
+    mock_worker.poll.return_value = None
+    mock_worker.wait.return_value = None
+    runtime._worker = mock_worker
+
+
+def _ready_decode_case(l3_backend: str, metrics: bool = False):
+    config = _cpu_config(l3_backend)
+    runtime = SwapAttentionRuntime(max_num_reqs=4, config=config, metrics_enabled=metrics)
+    _setup_cpu_runtime_pool(runtime)
+    runtime.add_request("r")
+    runtime.set_phase("r", SwapAttentionPhase.READY)
+    runtime.set_tail_q_fill("r", _CPU_LAYER, L1_BUDGET)
+
+    impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+    impl.scale = SCALE
+    impl.num_heads = Q_HEADS
+    impl.num_kv_heads = KV_HEADS
+    impl._swapatt_config = config
+    impl._num_hidden_layers = 28
+
+    num_prompt_tokens = 40
+    num_blocks = 100
+    kv_cache = torch.zeros(
+        num_blocks, 2, BLOCK_SIZE, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    full_blocks = (num_prompt_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+    block_ids = list(range(full_blocks))
+    for t in range(num_prompt_tokens):
+        bid = t // BLOCK_SIZE
+        off = t % BLOCK_SIZE
+        kv = torch.randn(KV_HEADS, HEAD_DIM) * 0.1 + t * 0.01
+        kv_cache[bid, 0, off] = kv
+        kv_cache[bid, 1, off] = kv + 1.0
+
+    block_table = torch.tensor([block_ids], dtype=torch.int32)
+
+    decode_q = torch.randn(Q_HEADS, HEAD_DIM) * 0.1
+    decode_k = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+    decode_v = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+
+    inputs = {
+        "req_ids": ["r"],
+        "num_scheduled": [1],
+        "num_computed": [num_prompt_tokens],
+        "is_prefilling": [False],
+        "query": decode_q.unsqueeze(0),
+        "key": decode_k.unsqueeze(0),
+        "value": decode_v.unsqueeze(0),
+        "kv_cache": kv_cache,
+        "block_table": block_table,
+        "output": torch.zeros(1, Q_HEADS, HEAD_DIM),
+        "num_prompt_tokens": num_prompt_tokens,
+    }
+
+    return runtime, impl, inputs
+
+
+def _compressed_decode_case(l3_backend: str, cadence: int):
+    config = _cpu_config(l3_backend, cadence=cadence)
+    runtime = SwapAttentionRuntime(max_num_reqs=4, config=config, metrics_enabled=True)
+    _setup_cpu_runtime_pool(runtime)
+    runtime.add_request("r")
+    runtime.set_phase("r", SwapAttentionPhase.READY)
+    runtime.set_tail_q_fill("r", _CPU_LAYER, L1_BUDGET)
+
+    impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+    impl.scale = SCALE
+    impl.num_heads = Q_HEADS
+    impl.num_kv_heads = KV_HEADS
+    impl._swapatt_config = config
+    impl._num_hidden_layers = 28
+
+    num_prompt_tokens = 40
+    num_blocks = 100
+    kv_cache = torch.zeros(
+        num_blocks, 2, BLOCK_SIZE, KV_HEADS, HEAD_DIM, dtype=torch.float32
+    )
+    full_blocks = (num_prompt_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+    block_ids = list(range(full_blocks))
+    for t in range(num_prompt_tokens):
+        bid = t // BLOCK_SIZE
+        off = t % BLOCK_SIZE
+        kv = torch.randn(KV_HEADS, HEAD_DIM) * 0.1 + t * 0.01
+        kv_cache[bid, 0, off] = kv
+        kv_cache[bid, 1, off] = kv + 1.0
+
+    block_table = torch.tensor([block_ids], dtype=torch.int32)
+
+    decode_q = torch.randn(Q_HEADS, HEAD_DIM) * 0.1
+    decode_k = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+    decode_v = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+
+    inputs = {
+        "req_ids": ["r"],
+        "num_scheduled": [1],
+        "num_computed": [num_prompt_tokens],
+        "is_prefilling": [False],
+        "query": decode_q.unsqueeze(0),
+        "key": decode_k.unsqueeze(0),
+        "value": decode_v.unsqueeze(0),
+        "kv_cache": kv_cache,
+        "block_table": block_table,
+        "output": None,
+        "num_prompt_tokens": num_prompt_tokens,
+    }
+
+    _run_decode_forward_step(runtime, impl, **inputs)
+
+    return runtime, impl, inputs
+
+
+def _run_decode_forward_step(
+    runtime,
+    impl,
+    req_ids,
+    num_scheduled,
+    num_computed,
+    is_prefilling,
+    query,
+    key,
+    value,
+    kv_cache,
+    block_table,
+    num_prompt_tokens,
+    output=None,
+    base_num_computed=None,
+):
+    vllm_config = MagicMock()
+    vllm_config.compilation_config.static_forward_context = {}
+    vllm_config.compilation_config.fast_moe_cold_start = False
+    vllm_config.parallel_config.data_parallel_size = 1
+    vllm_config.parallel_config.is_moe_model = False
+
+    q_start_list = [0]
+    for n in num_scheduled:
+        q_start_list.append(q_start_list[-1] + n)
+
+    batch_ctx = SwapAttentionBatchContext(
+        req_ids=tuple(req_ids),
+        query_start_loc=torch.tensor(q_start_list, dtype=torch.int32),
+        num_scheduled_tokens=np.array(num_scheduled, dtype=np.int32),
+        num_computed_tokens=np.array(num_computed, dtype=np.int32),
+        prefill_lens=np.array(num_computed, dtype=np.int32),
+        is_prefilling=np.array(is_prefilling, dtype=bool),
+        runtime=runtime,
+    )
+
+    attn_metadata = MagicMock()
+    attn_metadata.block_table = block_table
+
+    if output is None:
+        output = torch.zeros(query.shape[0], Q_HEADS, HEAD_DIM)
+
+    fwd_ctx = create_forward_context(
+        attn_metadata={"layer_0": MagicMock()},
+        vllm_config=vllm_config,
+        additional_kwargs={"swapatt": batch_ctx},
+    )
+
+    layer = MagicMock()
+    layer.layer_name = _CPU_LAYER
+
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+    def mock_forward(
+        self_,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        return output
+
+    saved = TritonAttentionImpl.forward
+    TritonAttentionImpl.forward = mock_forward
+    try:
+        runtime.begin_step(batch_ctx)
+        with override_forward_context(fwd_ctx):
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                output=output,
+            )
+        runtime.finish_step()
+    finally:
+        TritonAttentionImpl.forward = saved
+
+    return output
+
+
+def _run_validated_decode_step(runtime, impl, inputs, sequence):
+    inputs["num_computed"] = [sequence]
+    inputs["num_prompt_tokens"] = inputs.get("num_prompt_tokens", 40)
+    inputs["output"] = torch.zeros(
+        inputs["query"].shape[0], Q_HEADS, HEAD_DIM
+    )
+    output = _run_decode_forward_step(
+        runtime, impl,
+        base_num_computed=sequence,
+        **inputs,
+    )
+    return output[0]
+
+
+def _wait_for_async_publication(runtime, req_id, layer_name):
+    snapshot = runtime.request_snapshot(req_id)
+    key = runtime.current_key(req_id, layer_name)
+    epoch = snapshot.get("outstanding_epoch")
+    if epoch is not None and runtime._config.l3_backend == "cpu_async":
+        worker = runtime._worker
+        if worker is not None:
+            worker.wait(key, epoch, timeout_s=2.0)
+
+
+def _dense_from_published_l2_pending_and_l1(runtime, query):
+    from vllm.v1.attention.backends.swap_attn.ops import dense_decode_attention
+    slot, layer_idx = runtime._resolve("r", _CPU_LAYER)
+    l2_fill = int(runtime._pools["l2_fill"][layer_idx, slot].item())
+    l1_fill = int(runtime._pools["l1_fill"][layer_idx, slot].item())
+
+    parts_k = []
+    parts_v = []
+    if l2_fill > 0:
+        parts_k.append(runtime._pools["l2_k"][layer_idx, slot, :l2_fill])
+        parts_v.append(runtime._pools["l2_v"][layer_idx, slot, :l2_fill])
+
+    pending_k, pending_v = runtime.pending_gpu_parts("r", _CPU_LAYER)
+    for pk, pv in zip(pending_k, pending_v):
+        if pk.shape[0] > 0:
+            parts_k.append(pk)
+            parts_v.append(pv)
+
+    parts_k.append(runtime._pools["l1_k"][layer_idx, slot, :l1_fill])
+    parts_v.append(runtime._pools["l1_v"][layer_idx, slot, :l1_fill])
+
+    effective_k = torch.cat(parts_k, dim=0)
+    effective_v = torch.cat(parts_v, dim=0)
+
+    num_kv_groups = Q_HEADS // KV_HEADS
+    scale = HEAD_DIM ** -0.5
+    return dense_decode_attention(
+        query, effective_k, effective_v, num_kv_groups, scale
+    )[0]
+
+
+def _tier_sequences(runtime):
+    slot, layer_idx = runtime._resolve("r", _CPU_LAYER)
+    result = {}
+    l1_fill = int(runtime._pools["l1_fill"][layer_idx, slot].item())
+    l2_fill = int(runtime._pools["l2_fill"][layer_idx, slot].item())
+    l3_fill = int(runtime._pools["l3_fill"][layer_idx, slot].item())
+
+    if l1_fill > 0 and "l1_seq" in runtime._pools:
+        result["l1_seq"] = runtime._pools["l1_seq"][
+            layer_idx, slot, :l1_fill
+        ].tolist()
+    if l2_fill > 0 and "cpu_l2_seq" in runtime._pools:
+        result["l2_seq"] = runtime._pools["cpu_l2_seq"][
+            layer_idx, slot, :l2_fill
+        ].tolist()
+    if l3_fill > 0 and "l3_seq" in runtime._pools:
+        result["l3_seq"] = runtime._pools["l3_seq"][
+            layer_idx, slot, :l3_fill
+        ].tolist()
+    return result
+
+
+# =============================================================================
+# CPU L3 backend tests
+# =============================================================================
+
+
+class TestCpuBootstrap:
+    @pytest.fixture(autouse=True)
+    def _clear_forward_context(self):
+        if hasattr(set_forward_context, "_forward_context"):
+            set_forward_context._forward_context = None
+        yield
+        try:
+            set_forward_context._forward_context = None
+        except Exception:
+            pass
+
+    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
+    def test_cpu_bootstrap_initializes_canonical_l2_l3_and_sequences(
+        self, backend
+    ):
+        runtime, impl, inputs = _ready_decode_case(l3_backend=backend)
+        _run_decode_forward_step(runtime, impl, **inputs)
+        snapshot = runtime.request_snapshot("r")
+        assert snapshot["cpu_bootstrap_ready"]
+
+        l2_fill = runtime.get_l2_fill("r", _CPU_LAYER)
+        l3_fill = runtime.get_l3_fill("r", _CPU_LAYER)
+        assert l2_fill <= runtime.config.l2_budget
+        assert l3_fill <= runtime.config.l3_budget
+
+        if l2_fill > 0:
+            l2_seq = runtime.get_cpu_l2_sequences("r", _CPU_LAYER)
+            assert len(set(l2_seq.tolist())) == l2_fill
+        if l3_fill > 0:
+            l3_seq = runtime.get_cpu_l3_sequences("r", _CPU_LAYER)
+            assert len(set(l3_seq.tolist())) == l3_fill
+        if l2_fill > 0 and l3_fill > 0:
+            l2_set = set(
+                runtime.get_cpu_l2_sequences("r", _CPU_LAYER).tolist()
+            )
+            l3_set = set(
+                runtime.get_cpu_l3_sequences("r", _CPU_LAYER).tolist()
+            )
+            assert l2_set.isdisjoint(l3_set)
+
+    def test_bootstrap_bytes_are_separate_from_steady_state(self):
+        runtime, impl, inputs = _ready_decode_case(
+            l3_backend="cpu_sync", metrics=True
+        )
+        _run_decode_forward_step(runtime, impl, **inputs)
+        counters = runtime.snapshot()["counters"]
+        assert counters["cpu_l3_bootstrap_d2h_bytes"] > 0
+        assert counters["cpu_l3_candidate_d2h_bytes"] == 0
+
+
+class TestCpuPendingAttention:
+    @pytest.fixture(autouse=True)
+    def _clear_forward_context(self):
+        if hasattr(set_forward_context, "_forward_context"):
+            set_forward_context._forward_context = None
+        yield
+        try:
+            set_forward_context._forward_context = None
+        except Exception:
+            pass
+
+    def test_pending_candidate_remains_in_effective_attention_until_acknowledged(
+        self,
+    ):
+        runtime, impl, inputs = _compressed_decode_case(
+            l3_backend="cpu_sync", cadence=2
+        )
+        first = _run_validated_decode_step(runtime, impl, inputs, 10)
+        snapshot = runtime.request_snapshot("r")
+        assert len(snapshot["pending_sequences"]) > 0
+        pending_has_current = any(
+            s == 10 for s in snapshot["pending_sequences"]
+        )
+        assert not pending_has_current, "current token should stay in L1"
+
+        expected = _dense_from_published_l2_pending_and_l1(
+            runtime, inputs["query"]
+        )
+        torch.testing.assert_close(first, expected)
+
+    def test_publication_replaces_l2_and_consumes_only_covered_pending_rows(
+        self,
+    ):
+        runtime, impl, inputs = _compressed_decode_case(
+            l3_backend="cpu_sync", cadence=2
+        )
+        for sequence in range(10, 14):
+            _run_validated_decode_step(runtime, impl, inputs, sequence)
+        snapshot = runtime.request_snapshot("r")
+        assert snapshot["last_applied_epoch"] == 0
+        assert len(snapshot["pending_sequences"]) > 0
+
+    def test_cpu_sync_produces_finite_output_across_steps(self):
+        sync_case = _compressed_decode_case(l3_backend="cpu_sync", cadence=2)
+        for sequence in range(10, 15):
+            out = _run_validated_decode_step(*sync_case, sequence)
+            assert not torch.isnan(out).any()
+            assert not torch.isinf(out).any()
+
+    def test_cpu_compact_attention_rejects_nonfinite_output(
+        self, monkeypatch
+    ):
+        runtime, impl, inputs = _compressed_decode_case(
+            l3_backend="cpu_sync", cadence=2
+        )
+        monkeypatch.setattr(
+            "vllm.v1.attention.backends.swap_attn.ops.dense_decode_attention",
+            lambda *args, **kwargs: torch.full_like(
+                inputs["query"].unsqueeze(0), float("nan")
+            ),
+        )
+        with pytest.raises(
+            RuntimeError, match="non-finite compact attention output"
+        ):
+            _run_validated_decode_step(runtime, impl, inputs, 10)

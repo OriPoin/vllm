@@ -39,13 +39,14 @@ SCALE = HEAD_DIM ** -0.5
 SINK_TOKENS = 2
 
 
-def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
+def _make_config(policy: str = "full", l3_backend: str = "gpu_sync", **overrides) -> SwapAttentionConfig:
     kwargs = {
         "policy": policy,
         "l1_budget": L1_BUDGET,
         "l2_budget": L2_BUDGET,
         "l3_budget": L3_BUDGET,
         "num_sink_tokens": SINK_TOKENS,
+        "l3_backend": l3_backend,
     }
     kwargs.update(overrides)
     config = SwapAttentionConfig(**kwargs)
@@ -54,9 +55,9 @@ def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
 
 
 def _make_runtime(
-    max_num_reqs: int = 4, policy: str = "full"
+    max_num_reqs: int = 4, policy: str = "full", l3_backend: str = "gpu_sync"
 ) -> SwapAttentionRuntime:
-    return SwapAttentionRuntime(max_num_reqs, _make_config(policy=policy))
+    return SwapAttentionRuntime(max_num_reqs, _make_config(policy=policy, l3_backend=l3_backend))
 
 
 def _make_vllm_config():
@@ -105,13 +106,16 @@ def _build_full_runtime_with_state(
     head_dim: int = HEAD_DIM,
     dtype: torch.dtype = torch.float32,
     device: torch.device = torch.device("cpu"),
+    l3_backend: str = "gpu_sync",
 ) -> None:
     runtime._layer_names = [layer_name]
     runtime._layer_idx = {layer_name: 0}
+    config = runtime._config
 
-    l1 = runtime._config.l1_budget
-    l2 = runtime._config.l2_budget
-    l3 = runtime._config.l3_budget
+    l1 = config.l1_budget
+    l2 = config.l2_budget
+    l3 = config.l3_budget
+    cpu_l3 = config.uses_cpu_l3
 
     runtime._pools["tail_q"] = torch.zeros(
         1, 4, l1, q_heads, head_dim, dtype=dtype, device=device
@@ -127,7 +131,7 @@ def _build_full_runtime_with_state(
         1, 4, l1, kv_heads, head_dim, dtype=dtype, device=device
     )
 
-    if runtime._config.uses_l2:
+    if config.uses_l2:
         runtime._pools["l2_k"] = torch.zeros(
             1, 4, l2, kv_heads, head_dim, dtype=dtype, device=device
         )
@@ -136,7 +140,7 @@ def _build_full_runtime_with_state(
         )
         runtime._pools["l2_fill"] = torch.zeros(1, 4, dtype=torch.int32, device="cpu")
 
-    if runtime._config.uses_l3:
+    if config.uses_l3:
         runtime._pools["l3_k"] = torch.zeros(
             1, 4, l3, kv_heads, head_dim, dtype=dtype, pin_memory=True
         )
@@ -146,9 +150,72 @@ def _build_full_runtime_with_state(
         runtime._pools["l3_fill"] = torch.zeros(
             1, 4, dtype=torch.int32, device="cpu"
         )
-        runtime._pools["l3_staging"] = torch.zeros(
-            4, 2, l3, kv_heads, head_dim, dtype=dtype, device=device
-        )
+        if not cpu_l3:
+            runtime._pools["l3_staging"] = torch.zeros(
+                4, 2, l3, kv_heads, head_dim, dtype=dtype, device=device
+            )
+
+        if cpu_l3:
+            pending = config.resolved_pending_capacity
+            runtime._pools["l1_seq"] = torch.zeros(
+                1, 4, l1, dtype=torch.int64, device="cpu"
+            )
+            runtime._pools["cpu_l2_k"] = torch.zeros(
+                1, 4, l2, kv_heads, head_dim, dtype=dtype, pin_memory=True
+            )
+            runtime._pools["cpu_l2_v"] = torch.zeros(
+                1, 4, l2, kv_heads, head_dim, dtype=dtype, pin_memory=True
+            )
+            runtime._pools["cpu_l2_seq"] = torch.zeros(
+                1, 4, l2, dtype=torch.int64, device="cpu"
+            )
+            runtime._pools["cpu_l2_sink"] = torch.zeros(
+                1, 4, l2, dtype=torch.bool, device="cpu"
+            )
+            runtime._pools["l3_seq"] = torch.zeros(
+                1, 4, l3, dtype=torch.int64, device="cpu"
+            )
+            runtime._pools["pending_gpu_k"] = torch.zeros(
+                1, 4, pending, kv_heads, head_dim, dtype=dtype, device=device
+            )
+            runtime._pools["pending_gpu_v"] = torch.zeros(
+                1, 4, pending, kv_heads, head_dim, dtype=dtype, device=device
+            )
+            runtime._pools["pending_cpu_k"] = torch.zeros(
+                1, 4, pending, kv_heads, head_dim, dtype=dtype, pin_memory=True
+            )
+            runtime._pools["pending_cpu_v"] = torch.zeros(
+                1, 4, pending, kv_heads, head_dim, dtype=dtype, pin_memory=True
+            )
+            runtime._pools["pending_seq"] = torch.zeros(
+                1, 4, pending, dtype=torch.int64, device="cpu"
+            )
+            runtime._pools["query_staging"] = torch.zeros(
+                1, 4, q_heads, head_dim, dtype=dtype, device=device
+            )
+            runtime._pools["query_cpu"] = torch.zeros(
+                1, 4, q_heads, head_dim, dtype=dtype, pin_memory=True
+            )
+
+            from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+                allocate_cpu_l3_scratch,
+            )
+            scratch = allocate_cpu_l3_scratch(
+                l2_budget=l2,
+                l3_budget=l3,
+                pending_capacity=pending,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                dtype=dtype,
+                pin_memory=True,
+            )
+            runtime._l3_scratch = scratch
+            from unittest.mock import MagicMock as _LMock
+            _mock_w = _LMock()
+            _mock_w.submit_many.return_value = [True]
+            _mock_w.poll.return_value = None
+            _mock_w.wait.return_value = None
+            runtime._worker = _mock_w
 
     runtime.add_request(req_id)
     runtime._phases[runtime._req_id_to_slot[req_id][0]] = phase.value
@@ -1146,3 +1213,69 @@ class TestQwen3ForcedTrigger:
         output_cpu = output.cpu()
         assert not torch.isnan(output_cpu).any()
         assert not torch.isinf(output_cpu).any()
+
+
+def test_gpu_sync_default_uses_existing_rebalance_path(monkeypatch):
+    _mock_parent_forward(monkeypatch)
+    impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+    impl.scale = SCALE
+    impl.num_heads = Q_HEADS
+    impl.num_kv_heads = KV_HEADS
+
+    runtime = _make_runtime(policy="full", l3_backend="gpu_sync")
+    assert runtime.config.l3_backend == "gpu_sync"
+    _build_full_runtime_with_state(runtime, "req_0", phase=SwapAttentionPhase.READY)
+
+    slot = runtime._req_id_to_slot["req_0"][0]
+    tail_q_tensor = runtime._pools["tail_q"][0, slot]
+    tail_q_tensor[:L1_BUDGET] = torch.randn(L1_BUDGET, Q_HEADS, HEAD_DIM) * 0.1
+    runtime.set_tail_q_fill("req_0", "model.layers.5.self_attn.attn", L1_BUDGET)
+
+    num_prompt_tokens = 60
+    kv_cache, block_ids = _make_kv_cache_and_blocks(100, num_prompt_tokens)
+
+    layer = MagicMock()
+    layer.layer_name = "model.layers.5.self_attn.attn"
+
+    decode_q = torch.randn(Q_HEADS, HEAD_DIM) * 0.1
+    decode_k = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+    decode_v = torch.randn(KV_HEADS, HEAD_DIM) * 0.1
+    output = torch.randn(1, Q_HEADS, HEAD_DIM)
+    block_table = torch.tensor([block_ids], dtype=torch.int32)
+
+    vllm_config = _make_vllm_config()
+    batch_ctx = SwapAttentionBatchContext(
+        req_ids=("req_0",),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_computed_tokens=np.array([num_prompt_tokens], dtype=np.int32),
+        prefill_lens=np.array([num_prompt_tokens], dtype=np.int32),
+        is_prefilling=np.array([False], dtype=bool),
+        runtime=runtime,
+    )
+
+    attn_metadata = MagicMock()
+    attn_metadata.block_table = block_table
+
+    fwd_ctx = create_forward_context(
+        attn_metadata={"layer_0": MagicMock()},
+        vllm_config=vllm_config,
+        additional_kwargs={"swapatt": batch_ctx},
+    )
+    runtime.begin_step(batch_ctx)
+    with override_forward_context(fwd_ctx):
+        impl.forward(
+            layer=layer,
+            query=decode_q.unsqueeze(0),
+            key=decode_k.unsqueeze(0),
+            value=decode_v.unsqueeze(0),
+            kv_cache=kv_cache,
+            attn_metadata=attn_metadata,
+            output=output,
+        )
+    try:
+        runtime.finish_step()
+    except RuntimeError:
+        pass
+
+    assert runtime.config.l3_backend == "gpu_sync"

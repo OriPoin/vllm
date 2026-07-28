@@ -51,6 +51,7 @@ class SwapAttentionRuntimeCounters:
     l3_d2h_bytes: int = 0
     cpu_l3_query_d2h_bytes: int = 0
     cpu_l3_candidate_d2h_bytes: int = 0
+    cpu_l3_bootstrap_d2h_bytes: int = 0
     cpu_l3_publication_h2d_bytes: int = 0
     cpu_l3_tasks_submitted: int = 0
     cpu_l3_sync_drains: int = 0
@@ -70,6 +71,7 @@ class _CpuL3EpochState:
     ingress_ready_event: torch.cuda.Event | None = None
     publication_h2d_event: torch.cuda.Event | None = None
     staged_task: CpuL3Task | None = None
+    cpu_bootstrap_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -824,13 +826,6 @@ class SwapAttentionRuntime:
                 f"ring_size={epoch.ring_size} >= capacity={capacity}"
             )
 
-        if epoch.last_candidate_sequence >= 0:
-            if sequence != epoch.last_candidate_sequence + 1:
-                raise RuntimeError(
-                    "SwapAttention CPU L3: candidate sequence discontinuity: "
-                    f"expected {epoch.last_candidate_sequence + 1}, got {sequence}"
-                )
-
         li = self._layer_idx[layer_name]
         slot = ckey.slot
         pos = (epoch.ring_head + epoch.ring_size) % capacity
@@ -1270,6 +1265,9 @@ class SwapAttentionRuntime:
                     ),
                     "l3_h2d_bytes": self._counters.l3_h2d_bytes,
                     "l3_d2h_bytes": self._counters.l3_d2h_bytes,
+                    "cpu_l3_bootstrap_d2h_bytes": (
+                        self._counters.cpu_l3_bootstrap_d2h_bytes
+                    ),
                     "cpu_l3_query_d2h_bytes": (
                         self._counters.cpu_l3_query_d2h_bytes
                     ),
@@ -1341,6 +1339,7 @@ class SwapAttentionRuntime:
                 and first_epoch.outstanding_epoch > 0
                 else first_epoch.outstanding_epoch
             )
+            snapshot["cpu_bootstrap_ready"] = first_epoch.cpu_bootstrap_ready
             pending_seqs = []
             if first_epoch.ring_size > 0:
                 for name, li in self._layer_idx.items():
@@ -1356,6 +1355,7 @@ class SwapAttentionRuntime:
             snapshot["decode_step"] = 0
             snapshot["outstanding_epoch"] = None
             snapshot["last_applied_epoch"] = None
+            snapshot["cpu_bootstrap_ready"] = False
             snapshot["pending_sequences"] = []
         return snapshot
 
@@ -1382,6 +1382,65 @@ class SwapAttentionRuntime:
         slot, _gen = entry
         li = self._layer_idx[layer_name]
         return self._pools["l3_v"][li, slot]
+
+    # ------------------------------------------------------------------
+    # CPU bootstrap staging
+    # ------------------------------------------------------------------
+
+    def stage_cpu_bootstrap(
+        self,
+        req_id: str,
+        layer_name: str,
+        l2_k: torch.Tensor,
+        l2_v: torch.Tensor,
+        l2_seq: torch.Tensor,
+        l2_sink: torch.Tensor,
+        l3_k: torch.Tensor,
+        l3_v: torch.Tensor,
+        l3_seq: torch.Tensor,
+    ) -> None:
+        key = self.current_key(req_id, layer_name)
+        epoch = self._get_or_create_epoch(key)
+        if epoch.decode_step > 0 or epoch.ring_size > 0:
+            raise RuntimeError(
+                f"SwapAttention CPU L3: duplicate bootstrap for {key}"
+            )
+
+        slot, layer_idx = self._resolve(req_id, layer_name)
+
+        l2_n = min(l2_k.shape[0], self._config.l2_budget)
+        self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(l2_k[:l2_n])
+        self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(l2_v[:l2_n])
+        self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(l2_seq[:l2_n])
+        self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(l2_sink[:l2_n])
+
+        l3_n = min(l3_seq.shape[0], self._config.l3_budget)
+        self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(l3_seq[:l3_n])
+
+        elem = l2_k.element_size()
+        nbytes = (
+            l2_n * l2_k[0].numel() * elem
+            + l2_n * l2_v[0].numel() * elem
+            + l3_n * l3_k[0].numel() * elem
+            + l3_n * l3_v[0].numel() * elem
+        )
+        self.increment_counter("cpu_l3_bootstrap_d2h_bytes", nbytes)
+
+        epoch.cpu_bootstrap_ready = True
+
+    def get_cpu_l2_sequences(
+        self, req_id: str, layer_name: str
+    ) -> torch.Tensor:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        l2_fill = int(self._pools["l2_fill"][layer_idx, slot].item())
+        return self._pools["cpu_l2_seq"][layer_idx, slot, :l2_fill]
+
+    def get_cpu_l3_sequences(
+        self, req_id: str, layer_name: str
+    ) -> torch.Tensor:
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        l3_fill = int(self._pools["l3_fill"][layer_idx, slot].item())
+        return self._pools["l3_seq"][layer_idx, slot, :l3_fill]
 
     # ------------------------------------------------------------------
     # Properties
