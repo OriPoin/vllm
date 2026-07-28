@@ -49,6 +49,9 @@ class SwapAttentionRuntimeCounters:
     l3_triggered_rebalances: int = 0
     l3_h2d_bytes: int = 0
     l3_d2h_bytes: int = 0
+    cpu_l3_query_d2h_bytes: int = 0
+    cpu_l3_candidate_d2h_bytes: int = 0
+    cpu_l3_publication_h2d_bytes: int = 0
     cpu_l3_tasks_submitted: int = 0
     cpu_l3_sync_drains: int = 0
 
@@ -120,6 +123,7 @@ class SwapAttentionRuntime:
         self._closed: bool = False
         self._l3_scratch = None
         self._transfer_events: dict = {}
+        self._transfer_stream: torch.cuda.Stream | None = None
         self._cpu_l3_epochs: dict[CpuL3Key, _CpuL3EpochState] = {}
         self._step_ingress_checkpoints: dict[CpuL3Key, tuple[int, int, int, int, int]] = {}
         self._staged_cpu_l3_tasks: list[CpuL3Task] = []
@@ -244,6 +248,11 @@ class SwapAttentionRuntime:
                 pin_memory=pin,
             )
             self._l3_scratch = scratch
+
+            if device.type == "cuda":
+                self._transfer_stream = torch.cuda.Stream(device=device)
+            else:
+                self._transfer_stream = None
 
         self._pools = new_pools
         self._layer_names = active_layers
@@ -753,6 +762,13 @@ class SwapAttentionRuntime:
         epoch = self._cpu_l3_epochs.get(key)
         if epoch is None:
             epoch = _CpuL3EpochState()
+            if (
+                self._transfer_stream is not None
+                and torch.cuda.is_available()
+            ):
+                epoch.candidate_ready_event = torch.cuda.Event()
+                epoch.ingress_ready_event = torch.cuda.Event()
+                epoch.publication_h2d_event = torch.cuda.Event()
             self._cpu_l3_epochs[key] = epoch
         return epoch
 
@@ -822,9 +838,29 @@ class SwapAttentionRuntime:
 
         self._pools["pending_gpu_k"][li, slot, pos] = key
         self._pools["pending_gpu_v"][li, slot, pos] = value
+
         if "pending_cpu_k" in self._pools:
-            self._pools["pending_cpu_k"][li, slot, pos] = key
-            self._pools["pending_cpu_v"][li, slot, pos] = value
+            stream = self._transfer_stream
+            if stream is not None and key.device.type == "cuda":
+                prod_event = torch.cuda.Event()
+                prod_event.record()
+                stream.wait_event(prod_event)
+                with torch.cuda.stream(stream):
+                    self._pools["pending_cpu_k"][li, slot, pos].copy_(
+                        self._pools["pending_gpu_k"][li, slot, pos],
+                    )
+                    self._pools["pending_cpu_v"][li, slot, pos].copy_(
+                        self._pools["pending_gpu_v"][li, slot, pos],
+                    )
+                if epoch.candidate_ready_event is not None:
+                    epoch.candidate_ready_event.record(stream)
+                elem = key.element_size()
+                nbytes = key.numel() * elem + value.numel() * elem
+                self.increment_counter("cpu_l3_candidate_d2h_bytes", nbytes)
+            else:
+                self._pools["pending_cpu_k"][li, slot, pos] = key
+                self._pools["pending_cpu_v"][li, slot, pos] = value
+
         self._pools["pending_seq"][li, slot, pos] = sequence
 
         epoch.last_candidate_sequence = sequence
@@ -898,8 +934,31 @@ class SwapAttentionRuntime:
             l3_fill=int(self._pools["l3_fill"][li, slot].item()),
         )
 
+        stream = self._transfer_stream
+
+        if stream is not None and query.device.type == "cuda":
+            self._pools["query_staging"][li, slot] = query
+            prod_event = torch.cuda.Event()
+            prod_event.record()
+            stream.wait_event(prod_event)
+            with torch.cuda.stream(stream):
+                self._pools["query_cpu"][li, slot].copy_(
+                    self._pools["query_staging"][li, slot],
+                )
+            if epoch.ingress_ready_event is not None:
+                epoch.ingress_ready_event.record(stream)
+            elem = query.element_size()
+            self.increment_counter(
+                "cpu_l3_query_d2h_bytes", query.numel() * elem
+            )
+            batch_query = self._pools["query_cpu"][li, slot]
+        elif "pending_cpu_k" in self._pools:
+            batch_query = query
+        else:
+            batch_query = query
+
         batch = CpuL3Batch(
-            query=query,
+            query=batch_query,
             candidate_k=self._pools["pending_cpu_k"][li, slot]
             if "pending_cpu_k" in self._pools
             else self._pools["pending_gpu_k"][li, slot],
@@ -988,13 +1047,44 @@ class SwapAttentionRuntime:
                 self._pools["cpu_l2_sink"][li, slot, :state.l2_fill] = (
                     state.l2_sink[:state.l2_fill]
                 )
-                self._pools["l2_k"][li, slot, :state.l2_fill] = (
-                    state.l2_k[:state.l2_fill]
-                )
-                self._pools["l2_v"][li, slot, :state.l2_fill] = (
-                    state.l2_v[:state.l2_fill]
-                )
-                self._pools["l2_fill"][li, slot] = state.l2_fill
+
+                stream = self._transfer_stream
+                l2_fill = state.l2_fill
+
+                if stream is not None:
+                    with torch.cuda.stream(stream):
+                        self._pools["l2_k"][li, slot, :l2_fill].copy_(
+                            self._pools["cpu_l2_k"][li, slot, :l2_fill],
+                        )
+                        self._pools["l2_v"][li, slot, :l2_fill].copy_(
+                            self._pools["cpu_l2_v"][li, slot, :l2_fill],
+                        )
+                    if epoch.publication_h2d_event is not None:
+                        epoch.publication_h2d_event.record(stream)
+                    elem = state.l2_k.element_size()
+                    nbytes = (
+                        l2_fill * state.l2_k[0].numel() * elem
+                        + l2_fill * state.l2_v[0].numel() * elem
+                    )
+                    self.increment_counter(
+                        "cpu_l3_publication_h2d_bytes", nbytes
+                    )
+
+                    wait_stream = (
+                        current_stream
+                        if current_stream is not None
+                        else torch.cuda.current_stream()
+                    )
+                    wait_stream.wait_event(epoch.publication_h2d_event)
+                else:
+                    self._pools["l2_k"][li, slot, :l2_fill] = (
+                        state.l2_k[:l2_fill]
+                    )
+                    self._pools["l2_v"][li, slot, :l2_fill] = (
+                        state.l2_v[:l2_fill]
+                    )
+
+                self._pools["l2_fill"][li, slot] = l2_fill
 
                 self._pools["l3_k"][li, slot, :state.l3_fill] = (
                     state.l3_k[:state.l3_fill]
@@ -1175,6 +1265,15 @@ class SwapAttentionRuntime:
                     ),
                     "l3_h2d_bytes": self._counters.l3_h2d_bytes,
                     "l3_d2h_bytes": self._counters.l3_d2h_bytes,
+                    "cpu_l3_query_d2h_bytes": (
+                        self._counters.cpu_l3_query_d2h_bytes
+                    ),
+                    "cpu_l3_candidate_d2h_bytes": (
+                        self._counters.cpu_l3_candidate_d2h_bytes
+                    ),
+                    "cpu_l3_publication_h2d_bytes": (
+                        self._counters.cpu_l3_publication_h2d_bytes
+                    ),
                     "cpu_l3_tasks_submitted": (
                         self._counters.cpu_l3_tasks_submitted
                     ),

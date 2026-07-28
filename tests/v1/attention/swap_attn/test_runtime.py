@@ -1213,6 +1213,165 @@ def _run_cpu_step(
     return step
 
 
+_Q_HEADS = 4
+_KV_HEADS = 2
+_HEAD_DIM = 16
+
+
+def _allocated_cuda_runtime(
+    backend: str,
+    cadence: int,
+    capacity: int | None = None,
+    metrics: bool = False,
+) -> SwapAttentionRuntime:
+    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+        CpuL3Worker,
+        apply_cpu_l3_policy,
+    )
+
+    device = torch.device("cuda:0")
+    cfg = _make_config(
+        policy="full",
+        l1_budget=_L1,
+        l2_budget=_L2,
+        l3_budget=_L3,
+        l3_backend=backend,
+        l3_max_lag_steps=cadence,
+        l3_pending_capacity=capacity or 0,
+    )
+    runtime = SwapAttentionRuntime(
+        max_num_reqs=4, config=cfg, metrics_enabled=metrics
+    )
+    runtime.initialize_pool(
+        [_LAYER],
+        kv_heads=_KV_HEADS,
+        head_dim=_HEAD_DIM,
+        q_heads=_Q_HEADS,
+        dtype=torch.float16,
+        device=device,
+    )
+
+    if backend == "cpu_async":
+        worker = CpuL3Worker(
+            policy_fn=apply_cpu_l3_policy,
+            scratch=runtime._l3_scratch,
+            num_kv_groups=_Q_HEADS // _KV_HEADS,
+            scale=_HEAD_DIM ** -0.5,
+            num_sink_tokens=cfg.num_sink_tokens,
+            generation_is_current=lambda key: runtime.is_generation_current(key),
+        )
+        runtime._worker = worker
+        worker.start()
+
+    return runtime
+
+
+def _stage_cuda_epoch(
+    runtime: SwapAttentionRuntime,
+    req_id: str,
+    sequence: int,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> None:
+    batch = _batch_context(runtime, req_id)
+    runtime.begin_step(batch)
+    runtime.begin_cpu_decode(req_id, _LAYER, None)
+    runtime.append_cpu_candidate(req_id, _LAYER, sequence, key, value)
+    runtime.stage_cpu_epoch(req_id, _LAYER, 1, query)
+
+
+def _prepare_ready_publication(
+    runtime: SwapAttentionRuntime, l2_value: float = 7.0
+) -> None:
+    _bootstrap_cpu_state(runtime, "r")
+    batch = _batch_context(runtime, "r")
+    runtime.begin_step(batch)
+    step = runtime.begin_cpu_decode("r", _LAYER, None)
+    kt = torch.full(
+        (_KV_HEADS, _HEAD_DIM), l2_value,
+        device=runtime._pools["pending_gpu_k"].device,
+        dtype=runtime._pools["pending_gpu_k"].dtype,
+    )
+    vt = torch.full_like(kt, l2_value + 1.0)
+    runtime.append_cpu_candidate("r", _LAYER, 10, kt, vt)
+    q = torch.ones(
+        _Q_HEADS, _HEAD_DIM,
+        device=runtime._pools["query_staging"].device,
+        dtype=runtime._pools["query_staging"].dtype,
+    )
+    runtime.stage_cpu_epoch("r", _LAYER, step, q)
+    runtime.finish_step()
+
+
+def _run_two_cuda_epochs(runtime: SwapAttentionRuntime) -> None:
+    _bootstrap_cpu_state(runtime, "r")
+    for seq in range(10, 14):
+        batch = _batch_context(runtime, "r")
+        runtime.begin_step(batch)
+        step = runtime.begin_cpu_decode("r", _LAYER, None)
+        kt = torch.ones(
+            _KV_HEADS, _HEAD_DIM,
+            device=runtime._pools["pending_gpu_k"].device,
+            dtype=runtime._pools["pending_gpu_k"].dtype,
+        )
+        vt = kt.clone()
+        runtime.append_cpu_candidate("r", _LAYER, seq, kt, vt)
+        q = torch.ones(
+            _Q_HEADS, _HEAD_DIM,
+            device=runtime._pools["query_staging"].device,
+            dtype=runtime._pools["query_staging"].dtype,
+        )
+        runtime.stage_cpu_epoch("r", _LAYER, step, q)
+        runtime.finish_step()
+
+
+# ---------------------------------------------------------------------------
+# CUDA transfer tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestCudaTransfers:
+    def test_cpu_epoch_round_trips_pinned_query_and_candidates(self):
+        runtime = _allocated_cuda_runtime("cpu_async", cadence=1)
+        _bootstrap_cpu_state(runtime, "r")
+        query = torch.arange(
+            _Q_HEADS * _HEAD_DIM, device="cuda", dtype=torch.float16
+        )
+        query = query.reshape(_Q_HEADS, _HEAD_DIM)
+        key = torch.full(
+            (_KV_HEADS, _HEAD_DIM), 3.0, device="cuda", dtype=torch.float16
+        )
+        value = torch.full_like(key, 5.0)
+        _stage_cuda_epoch(runtime, "r", 10, query, key, value)
+        task = runtime._staged_cpu_l3_tasks[0]
+        task.ready_event.synchronize()
+        torch.testing.assert_close(task.batch.query, query.cpu())
+        torch.testing.assert_close(task.batch.candidate_k[0], key.cpu())
+        torch.testing.assert_close(task.batch.candidate_v[0], value.cpu())
+
+    def test_publication_h2d_is_visible_on_current_stream(self):
+        runtime = _allocated_cuda_runtime("cpu_sync", cadence=1)
+        _prepare_ready_publication(runtime, l2_value=7.0)
+        current = torch.cuda.current_stream()
+        runtime.release_cpu_publication("r", _LAYER, 2, current)
+        observed = runtime.get_layer_state("r", _LAYER).l2_k.sum()
+        assert observed.item() > 0
+
+    def test_cpu_steady_state_transfer_counters_exclude_complete_l3(self):
+        runtime = _allocated_cuda_runtime(
+            "cpu_sync", cadence=1, metrics=True
+        )
+        _run_two_cuda_epochs(runtime)
+        counters = runtime.snapshot()["counters"]
+        assert counters["l3_h2d_bytes"] == 0
+        assert counters["l3_d2h_bytes"] == 0
+        assert counters["cpu_l3_query_d2h_bytes"] > 0
+        assert counters["cpu_l3_candidate_d2h_bytes"] > 0
+        assert counters["cpu_l3_publication_h2d_bytes"] > 0
+
+
 # ---------------------------------------------------------------------------
 # CPU L3 epoch coordination tests
 # ---------------------------------------------------------------------------
