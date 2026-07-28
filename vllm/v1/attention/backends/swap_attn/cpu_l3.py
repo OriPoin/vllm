@@ -7,9 +7,12 @@ No CUDA, no threads, no request lifecycle.  All computations on CPU tensors.
 
 from __future__ import annotations
 
+import time
+import threading
+from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import Callable, ContextManager
+from dataclasses import dataclass, field
+from typing import Callable, ContextManager, Protocol, Sequence
 
 import torch
 
@@ -476,8 +479,12 @@ def _validate_and_commit(
     n_l2: int,
     n_l3: int,
     commit_guard: Callable[[], ContextManager[bool]] | None,
-) -> None:
-    """Validate finite values, then copy next-L2/next-L3 into canonical state."""
+) -> bool:
+    """Validate finite values, then copy next-L2/next-L3 into canonical state.
+
+    Returns:
+        True when the commit succeeded, False when the guard denied it.
+    """
     for i in range(n_l2):
         if not torch.isfinite(scratch.next_l2_k[i]).all():
             raise RuntimeError("non-finite CPU L3 tier value in next L2 K")
@@ -502,6 +509,8 @@ def _validate_and_commit(
             state.l3_v[:n_l3] = scratch.next_l3_v[:n_l3]
             state.l3_seq[:n_l3] = scratch.next_l3_seq[:n_l3]
             state.l3_fill = n_l3
+            return True
+        return False
 
 
 def apply_cpu_l3_policy(
@@ -607,11 +616,460 @@ def apply_cpu_l3_policy(
         )
 
     # ---- Step 7: validate and commit ----
-    _validate_and_commit(state, scratch, n_l2, n_l3, commit_guard)
+    committed = _validate_and_commit(state, scratch, n_l2, n_l3, commit_guard)
 
     # ---- Step 8: return result ----
     return CpuL3PolicyResult(
-        committed=True,
+        committed=committed,
         triggered=triggered,
         consumed_through_sequence=consumed_through,
     )
+
+
+# ---------------------------------------------------------------------------
+# Worker protocol records
+# ---------------------------------------------------------------------------
+
+
+class Synchronizable(Protocol):
+    """Ingress synchronisation contract for the CPU worker."""
+
+    def synchronize(self) -> None:
+        pass
+
+
+@dataclass(frozen=True, order=True)
+class CpuL3Key:
+    """Stable worker key: unique per-request-layer identity."""
+
+    slot: int
+    generation: int
+    layer_idx: int
+
+
+@dataclass(frozen=True)
+class CpuL3Task:
+    """Immutable task submitted to the CPU L3 background worker."""
+
+    key: CpuL3Key
+    epoch: int
+    release_step: int
+    state: CpuL3State
+    batch: CpuL3Batch
+    ready_event: Synchronizable | None
+    commit_guard: Callable[[], ContextManager[bool]]
+    submitted_ns: int
+
+
+@dataclass(frozen=True)
+class CpuL3Publication:
+    """Immutable result published by the worker after policy execution."""
+
+    key: CpuL3Key
+    epoch: int
+    release_step: int
+    result: CpuL3PolicyResult
+    queue_ns: int
+    score_ns: int
+
+
+class CpuL3WorkerError(RuntimeError):
+    """A CPU L3 worker run encountered an unrecoverable exception."""
+
+    def __init__(
+        self,
+        key: CpuL3Key,
+        epoch: int,
+        original: BaseException,
+    ) -> None:
+        msg = (
+            f"CPU L3 worker failed: slot={key.slot} "
+            f"generation={key.generation} "
+            f"layer={key.layer_idx} epoch={epoch}"
+        )
+        super().__init__(msg)
+        self.key = key
+        self.epoch = epoch
+        self.__cause__ = original
+
+
+@dataclass
+class CpuL3WorkerStats:
+    """Monotonically-incrementing worker counters."""
+
+    tasks_submitted: int = 0
+    tasks_completed: int = 0
+    mailbox_coalesced: int = 0
+    tasks_stale: int = 0
+    tasks_cancelled: int = 0
+    worker_errors: int = 0
+    worker_queue_ns: int = 0
+    worker_score_ns: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+
+
+class CpuL3Worker:
+    """Single-threaded background worker that runs CPU L3 policy on a daemon.
+
+    Owns one daemon thread, one ``Condition``, a FIFO ``deque[CpuL3Key]``,
+    a queued-task dictionary, a running-key set, a publication dictionary,
+    one stored exception, and the Task-2 scratch set.
+    """
+
+    def __init__(
+        self,
+        policy_fn: Callable[..., CpuL3PolicyResult],
+        scratch: CpuL3Scratch,
+        num_kv_groups: int,
+        scale: float,
+        num_sink_tokens: int,
+        generation_is_current: Callable[[CpuL3Key], bool],
+    ) -> None:
+        self._policy_fn = policy_fn
+        self._scratch = scratch
+        self._num_kv_groups = num_kv_groups
+        self._scale = scale
+        self._num_sink_tokens = num_sink_tokens
+        self._generation_is_current = generation_is_current
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._closed = False
+
+        self._fifo: deque[tuple[CpuL3Key, int]] = deque()
+        self._tasks: dict[tuple[CpuL3Key, int], CpuL3Task] = {}
+        self._running: set[CpuL3Key] = set()
+        self._publications: dict[tuple[CpuL3Key, int], CpuL3Publication] = {}
+        self._stored_error: CpuL3WorkerError | None = None
+
+        self.stats = CpuL3WorkerStats()
+
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Create and start the background daemon thread.
+
+        Idempotent: no-op when the thread is already alive.
+        """
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._run, name="cpu-l3-worker", daemon=True
+            )
+            self._thread.start()
+
+    def close(self, timeout_s: float | None = None, *, raise_worker_error: bool = False) -> None:
+        """Stop the worker, cancel pending tasks, and join the thread.
+
+        After this call the worker cannot receive new submissions.  The
+        thread is always daemonized on join so the interpreter can exit.
+
+        Args:
+            timeout_s: maximum seconds to wait for the run loop to finish.
+                ``None`` means unbounded wait.
+            raise_worker_error: when ``True``, re-raise a stored worker
+                error after the thread is joined.
+        """
+        with self._cond:
+            self._closed = True
+            self._fifo.clear()
+            self._tasks.clear()
+            self._cond.notify_all()
+
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                self._thread = None
+                return
+        self._thread = None
+
+        if raise_worker_error and self._stored_error is not None:
+            raise self._stored_error  # noqa: R503
+
+    # ------------------------------------------------------------------
+    # Submission
+    # ------------------------------------------------------------------
+
+    def submit(self, task: CpuL3Task) -> bool:
+        """Enqueue *task* for FIFO processing. Returns ``False`` on coalesce."""
+        results = self.submit_many([task])
+        return results[0]
+
+    def submit_many(self, tasks: Sequence[CpuL3Task]) -> list[bool]:
+        """Atomically validate every task, then enqueue all or none.
+
+        Returns a per-task ``bool``: ``True`` when the task was newly
+        enqueued, ``False`` when it was coalesced into an existing
+        identical (key, epoch) queued task.
+        """
+        if not tasks:
+            return []
+
+        with self._cond:
+            if self._stored_error is not None:
+                raise CpuL3WorkerError(
+                    self._stored_error.key,
+                    self._stored_error.epoch,
+                    self._stored_error,
+                )
+
+            if self._closed:
+                raise RuntimeError("worker closed")
+
+            results: list[bool] = []
+            for task in tasks:
+                key = task.key
+                epoch = task.epoch
+                pair = (key, epoch)
+
+                if pair in self._publications:
+                    raise RuntimeError(
+                        f"duplicate epoch: {key} ep={epoch} already published"
+                    )
+                if key in self._running:
+                    raise RuntimeError(
+                        f"key still running: {key} ep={epoch}"
+                    )
+
+                if pair in self._tasks:
+                    results.append(False)
+                    self.stats.mailbox_coalesced += 1
+                    continue
+
+                self._tasks[pair] = task
+                self._fifo.append(pair)
+                self.stats.tasks_submitted += 1
+                results.append(True)
+                self._cond.notify_all()
+
+            return results
+
+    # ------------------------------------------------------------------
+    # Poll / Wait / Acknowledge
+    # ------------------------------------------------------------------
+
+    def poll(self, key: CpuL3Key, epoch: int) -> CpuL3Publication | None:
+        """Return a matching publication or ``None``, raising stored errors."""
+        with self._cond:
+            if self._stored_error is not None:
+                raise self._stored_error
+            return self._publications.get((key, epoch))
+
+    def wait(
+        self, key: CpuL3Key, epoch: int, timeout_s: float | None = None
+    ) -> CpuL3Publication:
+        """Block until a matching publication appears, a stored error, or timeout.
+
+        Args:
+            key: task key to wait for.
+            epoch: expected epoch.
+            timeout_s: maximum wait time in seconds. ``None`` waits forever.
+
+        Returns:
+            Matching ``CpuL3Publication``.
+
+        Raises:
+            CpuL3WorkerError: when the worker stored an error.
+            RuntimeError: when the timeout expires.
+        """
+        deadline = None
+        if timeout_s is not None:
+            deadline = time.perf_counter() + timeout_s
+
+        with self._cond:
+            while True:
+                if self._stored_error is not None:
+                    raise self._stored_error
+                pub = self._publications.get((key, epoch))
+                if pub is not None:
+                    return pub
+
+                if timeout_s is not None:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise RuntimeError(
+                            f"wait timeout for {key} epoch={epoch}"
+                        )
+                    self._cond.wait(timeout=remaining)
+                else:
+                    self._cond.wait()
+
+    def acknowledge(self, key: CpuL3Key, epoch: int) -> None:
+        """Remove a publication, proving the caller consumed it.
+
+        Raises:
+            RuntimeError: when no matching publication is found.
+        """
+        with self._cond:
+            pair = (key, epoch)
+            if pair not in self._publications:
+                raise RuntimeError(
+                    f"no publication for {key} epoch={epoch}"
+                )
+            del self._publications[pair]
+
+    # ------------------------------------------------------------------
+    # Cancellation
+    # ------------------------------------------------------------------
+
+    def cancel_slot(
+        self, slot: int, timeout_s: float | None = None
+    ) -> None:
+        """Remove queued tasks for *slot*.
+
+        When *timeout_s* is not ``None``, waits (up to the timeout) for a
+        currently-running stale task on this slot to finish before
+        canonical state can be safely cleared upstream.
+
+        Args:
+            slot: the request slot to cancel.
+            timeout_s: optional max wait for a running task to exit.
+        """
+        with self._cond:
+            keys_to_remove = [
+                k for k in self._tasks if k[0].slot == slot
+            ]
+            for k in keys_to_remove:
+                self.stats.tasks_cancelled += 1
+                del self._tasks[k]
+            self._fifo = deque(
+                k for k in self._fifo if k[0].slot != slot
+            )
+
+        if timeout_s is None:
+            return
+
+        deadline = time.perf_counter() + timeout_s
+        with self._cond:
+            while any(k.slot == slot for k in self._running):
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return
+                self._cond.wait(timeout=remaining)
+
+    # ------------------------------------------------------------------
+    # Stats
+    # ------------------------------------------------------------------
+
+    def snapshot_and_drain_stats(self) -> CpuL3WorkerStats:
+        """Atomically return a copy of worker stats and reset counters.
+
+        Returns:
+            Snapshot of ``CpuL3WorkerStats`` since the previous call.
+        """
+        with self._cond:
+            snap = CpuL3WorkerStats(
+                tasks_submitted=self.stats.tasks_submitted,
+                tasks_completed=self.stats.tasks_completed,
+                mailbox_coalesced=self.stats.mailbox_coalesced,
+                tasks_stale=self.stats.tasks_stale,
+                tasks_cancelled=self.stats.tasks_cancelled,
+                worker_errors=self.stats.worker_errors,
+                worker_queue_ns=self.stats.worker_queue_ns,
+                worker_score_ns=self.stats.worker_score_ns,
+            )
+            self.stats = CpuL3WorkerStats()
+            return snap
+
+    # ------------------------------------------------------------------
+    # Run loop
+    # ------------------------------------------------------------------
+
+    def _run(self) -> None:
+        """Single-worker FIFO run loop (target of the daemon thread)."""
+        while True:
+            with self._cond:
+                while not self._closed and not self._fifo:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                pair = self._fifo.popleft()
+                key = pair[0]
+                if key in self._running:
+                    continue
+                task = self._tasks.pop(pair, None)
+                if task is None:
+                    continue
+                self._running.add(key)
+
+            self._process_one(task)
+
+    def _process_one(self, task: CpuL3Task) -> None:
+        """Execute one task: ingress, generation check, policy, publish."""
+        key = task.key
+        start_ns = time.perf_counter_ns()
+
+        try:
+            if task.ready_event is not None:
+                task.ready_event.synchronize()
+
+            if not self._generation_is_current(key):
+                with self._cond:
+                    self.stats.tasks_stale += 1
+                    publication = CpuL3Publication(
+                        key=key,
+                        epoch=task.epoch,
+                        release_step=task.release_step,
+                        result=CpuL3PolicyResult(
+                            committed=False,
+                            triggered=False,
+                            consumed_through_sequence=-1,
+                        ),
+                        queue_ns=task.submitted_ns,
+                        score_ns=start_ns,
+                    )
+                    self._publications[(key, task.epoch)] = publication
+                    self._cond.notify_all()
+                return
+
+            score_ns = time.perf_counter_ns()
+            queue_ns = task.submitted_ns
+
+            result = self._policy_fn(
+                task.state,
+                task.batch,
+                self._scratch,
+                self._num_kv_groups,
+                self._scale,
+                self._num_sink_tokens,
+                commit_guard=task.commit_guard,
+            )
+
+            done_ns = time.perf_counter_ns()
+
+            with self._cond:
+                self.stats.tasks_completed += 1
+                self.stats.worker_queue_ns += queue_ns - start_ns
+                self.stats.worker_score_ns += done_ns - score_ns
+                publication = CpuL3Publication(
+                    key=key,
+                    epoch=task.epoch,
+                    release_step=task.release_step,
+                    result=result,
+                    queue_ns=queue_ns,
+                    score_ns=score_ns,
+                )
+                self._publications[(key, task.epoch)] = publication
+                self._cond.notify_all()
+
+        except BaseException as exc:
+            with self._cond:
+                if self._stored_error is None:
+                    self._stored_error = CpuL3WorkerError(key, task.epoch, exc)
+                    self.stats.worker_errors += 1
+                self._cond.notify_all()
+
+        finally:
+            with self._cond:
+                self._running.discard(key)
+                self._cond.notify_all()
