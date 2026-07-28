@@ -642,14 +642,15 @@ class SwapAttentionImpl(TritonAttentionImpl):
                         runtime.set_l2_fill(req_id, layer_name, n_selected)
 
                         if layer_config.uses_l3:
+                            l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
+                            l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
                             displaced_l3 = complement_indices(
                                 history_prefix_k.shape[0],
                                 l2_indices,
                                 history_prefix_k.device,
                             )
+                            top_displaced = torch.empty(0, dtype=torch.int64, device=history_prefix_k.device)
                             if displaced_l3.numel() > 0:
-                                l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
-                                l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
                                 l3_cand = min(
                                     layer_config.l3_budget, displaced_l3.numel()
                                 )

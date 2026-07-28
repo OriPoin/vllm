@@ -1645,11 +1645,15 @@ class SwapAttentionRuntime:
             self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(l3_seq[:l3_n])
 
         elem = l2_k.element_size()
+        k_elems = l2_k[0].numel() if l2_n > 0 else 0
+        v_elems = l2_v[0].numel() if l2_n > 0 else 0
+        l3_k_elems = l3_k[0].numel() if l3_n > 0 else 0
+        l3_v_elems = l3_v[0].numel() if l3_n > 0 else 0
         nbytes = (
-            l2_n * l2_k[0].numel() * elem
-            + l2_n * l2_v[0].numel() * elem
-            + l3_n * l3_k[0].numel() * elem
-            + l3_n * l3_v[0].numel() * elem
+            l2_n * k_elems * elem
+            + l2_n * v_elems * elem
+            + l3_n * l3_k_elems * elem
+            + l3_n * l3_v_elems * elem
         )
         self.increment_counter("cpu_l3_bootstrap_d2h_bytes", nbytes)
 
