@@ -123,10 +123,7 @@ def _make_engine_kwargs(
         "enable_prefix_caching": False,
         "speculative_config": None,
         "kv_transfer_config": None,
-        "attention_config": {
-            "backend": "SWAP_ATT",
-            "swap_policy": "full",
-        },
+        "attention_config": swap_attention_config(),
         "swap_attention_metrics": True,
     }
 

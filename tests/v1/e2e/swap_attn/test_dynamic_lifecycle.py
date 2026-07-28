@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from tests.v1.e2e.swap_attn.conftest import swap_attention_config
+
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -69,8 +71,7 @@ def _make_async_engine_args(model_path: Path, max_num_seqs: int) -> AsyncEngineA
         async_scheduling=False,
         enable_prefix_caching=False,
         attention_config={
-            "backend": "SWAP_ATT",
-            "swap_policy": "full",
+            **swap_attention_config("full"),
             "swap_l1_budget": TEST_L1_BUDGET,
             "swap_l2_budget": TEST_L2_BUDGET,
             "swap_l3_budget": TEST_L3_BUDGET,

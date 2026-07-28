@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.v1.e2e.swap_attn.conftest import swap_attention_config
+
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -85,8 +87,7 @@ def _make_preempt_engine_args(
         num_gpu_blocks_override=candidate_blocks,
         scheduling_policy="priority" if candidate_blocks is not None else "fcfs",
         attention_config={
-            "backend": "SWAP_ATT",
-            "swap_policy": "full",
+            **swap_attention_config("full"),
             "swap_l1_budget": PREEMPT_L1_BUDGET,
             "swap_l2_budget": PREEMPT_L2_BUDGET,
             "swap_l3_budget": PREEMPT_L3_BUDGET,

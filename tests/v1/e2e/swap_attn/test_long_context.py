@@ -17,6 +17,7 @@ from vllm import LLM, SamplingParams
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
     resolve_model_path,
+    swap_attention_config,
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
@@ -87,8 +88,7 @@ def test_exact_16k_chunked_prefill(swapatt_model_path: Path, scenario_recorder):
         async_scheduling=False,
         enable_prefix_caching=False,
         attention_config={
-            "backend": "SWAP_ATT",
-            "swap_policy": "full",
+            **swap_attention_config("full"),
             "swap_l1_budget": TEST_L1_BUDGET,
             "swap_l2_budget": TEST_L2_BUDGET,
             "swap_l3_budget": TEST_L3_BUDGET,

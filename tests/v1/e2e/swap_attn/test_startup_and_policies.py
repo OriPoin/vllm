@@ -19,6 +19,7 @@ from vllm import LLM, SamplingParams
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
     resolve_model_path,
+    swap_attention_config,
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
@@ -67,8 +68,7 @@ def _make_swap_engine_kwargs(model_path: Path, policy: str) -> dict:
     return _base_engine_kwargs(
         model_path,
         attention_config={
-            "backend": "SWAP_ATT",
-            "swap_policy": policy,
+            **swap_attention_config(policy),
             "swap_l1_budget": TEST_L1_BUDGET,
             "swap_l2_budget": TEST_L2_BUDGET,
             "swap_l3_budget": TEST_L3_BUDGET,
