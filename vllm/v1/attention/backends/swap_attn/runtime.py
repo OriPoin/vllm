@@ -684,7 +684,7 @@ class SwapAttentionRuntime:
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
-            delta = total - prev
+            delta = max(0, total - prev)
             setattr(last, field_name, total)
             if delta != 0:
                 deltas[field_name] = delta

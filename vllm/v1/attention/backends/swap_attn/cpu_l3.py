@@ -1045,15 +1045,16 @@ class CpuL3Worker:
             score_ns = time.perf_counter_ns()
             queue_ns = task.submitted_ns
 
-            result = self._policy_fn(
-                task.state,
-                task.batch,
-                self._scratch,
-                self._num_kv_groups,
-                self._scale,
-                self._num_sink_tokens,
-                commit_guard=task.commit_guard,
-            )
+            with torch.inference_mode():
+                result = self._policy_fn(
+                    task.state,
+                    task.batch,
+                    self._scratch,
+                    self._num_kv_groups,
+                    self._scale,
+                    self._num_sink_tokens,
+                    commit_guard=task.commit_guard,
+                )
 
             done_ns = time.perf_counter_ns()
 

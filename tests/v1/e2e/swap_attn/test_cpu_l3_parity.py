@@ -56,7 +56,6 @@ def _generate(model_path, backend, prompt_len=2048, max_tokens=256):
         assert snapshot is not None
         return token_ids, snapshot
     finally:
-        llm.shutdown()
         del llm
         _cleanup()
 
