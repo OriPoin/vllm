@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for SwapAttention runtime."""
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1068,3 +1070,262 @@ class TestSnapshotFields:
         assert "pending_high_watermark" in snap
         assert "outstanding_epoch_count" in snap
         assert "pool_bytes" in snap
+
+
+# ---------------------------------------------------------------------------
+# CPU L3 epoch coordination test helpers
+# ---------------------------------------------------------------------------
+
+_LAYER = "layer_0"
+_L1 = 2
+_L2 = 4
+_L3 = 6
+
+
+def _allocated_cpu_runtime(
+    backend: str,
+    cadence: int,
+    capacity: int | None = None,
+    policy_gate: threading.Event | None = None,
+    metrics: bool = True,
+) -> SwapAttentionRuntime:
+    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+        CpuL3Worker,
+        apply_cpu_l3_policy,
+    )
+
+    cfg = _make_config(
+        policy="full",
+        l1_budget=_L1,
+        l2_budget=_L2,
+        l3_budget=_L3,
+        l3_backend=backend,
+        l3_max_lag_steps=cadence,
+        l3_pending_capacity=capacity or 0,
+    )
+    runtime = SwapAttentionRuntime(max_num_reqs=4, config=cfg, metrics_enabled=metrics)
+    runtime.initialize_pool(
+        [_LAYER],
+        kv_heads=2,
+        head_dim=16,
+        q_heads=4,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+
+    if backend == "cpu_async":
+        def _wrapped_policy(state, batch, scratch, num_kv_groups, scale, num_sink_tokens, commit_guard=None):
+            if policy_gate is not None:
+                policy_gate.wait()
+            return apply_cpu_l3_policy(
+                state, batch, scratch, num_kv_groups, scale, num_sink_tokens, commit_guard
+            )
+
+        worker = CpuL3Worker(
+            policy_fn=_wrapped_policy,
+            scratch=runtime._l3_scratch,
+            num_kv_groups=2,
+            scale=16 ** -0.5,
+            num_sink_tokens=cfg.num_sink_tokens,
+            generation_is_current=lambda key: runtime.is_generation_current(key),
+        )
+        runtime._worker = worker
+        worker.start()
+
+    return runtime
+
+
+def _bootstrap_cpu_state(runtime: SwapAttentionRuntime, req_id: str) -> None:
+    runtime.add_request(req_id)
+    runtime.set_phase(req_id, SwapAttentionPhase.COMPRESSED)
+    li = runtime._layer_idx[_LAYER]
+    slot, generation = runtime._req_id_to_slot[req_id]
+
+    runtime._pools["l2_fill"][li, slot] = _L2
+    runtime._pools["l3_fill"][li, slot] = 2
+
+    cpu_l2_k = runtime._pools["cpu_l2_k"]
+    cpu_l2_v = runtime._pools["cpu_l2_v"]
+    cpu_l2_seq = runtime._pools["cpu_l2_seq"]
+    cpu_l2_sink = runtime._pools["cpu_l2_sink"]
+    l2_k = runtime._pools["l2_k"]
+    l2_v = runtime._pools["l2_v"]
+    l3_k = runtime._pools["l3_k"]
+    l3_v = runtime._pools["l3_v"]
+    l3_seq = runtime._pools["l3_seq"]
+
+    for i in range(_L2):
+        cpu_l2_k[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
+        cpu_l2_v[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
+        l2_k[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
+        l2_v[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
+    cpu_l2_seq[li, slot, :4] = torch.tensor([0, 1, 5, 6], dtype=torch.int64)
+    cpu_l2_sink[li, slot, :4] = torch.tensor([True, True, False, False])
+
+    for i in range(2):
+        l3_k[li, slot, i] = torch.ones(2, 16) * 0.5
+        l3_v[li, slot, i] = torch.ones(2, 16) * 0.5
+    l3_seq[li, slot, 0] = 100
+    l3_seq[li, slot, 1] = 101
+
+    from vllm.v1.attention.backends.swap_attn.cpu_l3 import CpuL3Key
+    key = CpuL3Key(slot, generation, li)
+    runtime._get_or_create_epoch(key)
+
+
+def _query() -> torch.Tensor:
+    return torch.ones(4, 16)
+
+
+def _batch_context(
+    runtime: SwapAttentionRuntime, req_id: str
+) -> SwapAttentionBatchContext:
+    return SwapAttentionBatchContext(
+        req_ids=(req_id,),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_computed_tokens=np.array([5], dtype=np.int32),
+        prefill_lens=np.array([5], dtype=np.int32),
+        is_prefilling=np.array([False]),
+        runtime=runtime,
+    )
+
+
+def _append_candidate(
+    runtime: SwapAttentionRuntime, req_id: str, sequence: int
+) -> None:
+    key = torch.ones(1, 2, 16) * 5.0
+    value = torch.ones(1, 2, 16) * 5.0
+    key = key.squeeze(0)
+    value = value.squeeze(0)
+    runtime.append_cpu_candidate(req_id, _LAYER, sequence, key, value)
+
+
+def _run_cpu_step(
+    runtime: SwapAttentionRuntime, req_id: str, sequence: int
+) -> int:
+    batch = _batch_context(runtime, req_id)
+    runtime.begin_step(batch)
+    step = runtime.begin_cpu_decode(req_id, _LAYER, None)
+    _append_candidate(runtime, req_id, sequence)
+    runtime.stage_cpu_epoch(req_id, _LAYER, step, _query())
+    runtime.finish_step()
+    return step
+
+
+# ---------------------------------------------------------------------------
+# CPU L3 epoch coordination tests
+# ---------------------------------------------------------------------------
+
+
+class TestCpuL3FixedBoundary:
+    def test_cpu_sync_completes_early_but_releases_only_at_fixed_boundary(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
+        _bootstrap_cpu_state(runtime, "r")
+
+        assert _run_cpu_step(runtime, "r", sequence=10) == 1
+        assert _run_cpu_step(runtime, "r", sequence=11) == 2
+        assert runtime.request_snapshot("r")["outstanding_epoch"] == 0
+        before_release = runtime.get_layer_state("r", _LAYER).l2_k.clone()
+
+        assert _run_cpu_step(runtime, "r", sequence=12) == 3
+        torch.testing.assert_close(
+            runtime.get_layer_state("r", _LAYER).l2_k, before_release
+        )
+        assert _run_cpu_step(runtime, "r", sequence=13) == 4
+        snapshot = runtime.request_snapshot("r")
+        assert snapshot["last_applied_epoch"] == 0
+        assert not torch.equal(
+            runtime.get_layer_state("r", _LAYER).l2_k, before_release
+        )
+
+    def test_late_async_publication_drains_at_boundary(self):
+        policy_gate = threading.Event()
+        runtime = _allocated_cpu_runtime(
+            "cpu_async", cadence=2, policy_gate=policy_gate
+        )
+        _bootstrap_cpu_state(runtime, "r")
+        assert _run_cpu_step(runtime, "r", sequence=10) == 1
+        assert _run_cpu_step(runtime, "r", sequence=11) == 2
+        assert _run_cpu_step(runtime, "r", sequence=12) == 3
+
+        def release_policy_gate():
+            time.sleep(0.05)
+            policy_gate.set()
+
+        release = threading.Thread(target=release_policy_gate, daemon=True)
+        release.start()
+        assert _run_cpu_step(runtime, "r", sequence=13) == 4
+        release.join(timeout=1.0)
+        assert runtime.snapshot()["counters"]["cpu_l3_sync_drains"] == 1
+        assert runtime.request_snapshot("r")["last_applied_epoch"] == 0
+
+
+class TestCpuL3RingAndAbort:
+    def test_publication_consumes_only_acknowledged_sequences(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
+        _bootstrap_cpu_state(runtime, "r")
+        for sequence in range(10, 14):
+            _run_cpu_step(runtime, "r", sequence=sequence)
+        snapshot = runtime.request_snapshot("r")
+        assert snapshot["pending_sequences"] == [12, 13]
+
+    def test_injected_mid_epoch_overflow_fails_closed(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, capacity=6)
+        _bootstrap_cpu_state(runtime, "r")
+        epoch = runtime._cpu_l3_epochs[runtime.current_key("r", _LAYER)]
+        epoch.ring_size = 6
+        with pytest.raises(RuntimeError, match="pending ring overflow"):
+            _append_candidate(runtime, "r", sequence=10)
+
+    def test_candidate_sequence_discontinuity_fails_closed(self):
+        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
+        _bootstrap_cpu_state(runtime, "r")
+        _append_candidate(runtime, "r", sequence=10)
+        with pytest.raises(RuntimeError, match="candidate sequence discontinuity"):
+            _append_candidate(runtime, "r", sequence=12)
+
+    def test_abort_restores_ring_metadata_and_discards_staged_task(self):
+        runtime = _allocated_cpu_runtime("cpu_async", cadence=1)
+        _bootstrap_cpu_state(runtime, "r")
+        runtime.begin_step(_batch_context(runtime, "r"))
+        _append_candidate(runtime, "r", sequence=10)
+        runtime.stage_cpu_epoch("r", _LAYER, 1, _query())
+        runtime.abort_step()
+        snapshot = runtime.request_snapshot("r")
+        assert snapshot["pending_sequences"] == []
+        assert snapshot["outstanding_epoch"] is None
+        assert runtime.snapshot()["counters"]["cpu_l3_tasks_submitted"] == 0
+
+    def test_two_request_staging_preserves_fifo_order(self):
+        runtime = _allocated_cpu_runtime("cpu_async", cadence=1)
+        _bootstrap_cpu_state(runtime, "r1")
+        _bootstrap_cpu_state(runtime, "r2")
+
+        batch_ctx = SwapAttentionBatchContext(
+            req_ids=("r1", "r2"),
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
+            num_computed_tokens=np.array([5, 5], dtype=np.int32),
+            prefill_lens=np.array([5, 5], dtype=np.int32),
+            is_prefilling=np.array([False, False]),
+            runtime=runtime,
+        )
+        runtime.begin_step(batch_ctx)
+        assert runtime.begin_cpu_decode("r1", _LAYER, None) == 1
+        _append_candidate(runtime, "r1", sequence=10)
+        assert runtime.begin_cpu_decode("r2", _LAYER, None) == 1
+        _append_candidate(runtime, "r2", sequence=10)
+        runtime.stage_cpu_epoch("r1", _LAYER, 1, _query())
+        runtime.stage_cpu_epoch("r2", _LAYER, 1, _query())
+        runtime.finish_step()
+
+        snap1 = runtime.request_snapshot("r1")
+        snap2 = runtime.request_snapshot("r2")
+        assert snap1["outstanding_epoch"] == 0
+        assert snap2["outstanding_epoch"] == 0
+
+        assert _run_cpu_step(runtime, "r1", sequence=11) == 2
+        assert _run_cpu_step(runtime, "r2", sequence=11) == 2
+        assert runtime.request_snapshot("r1")["last_applied_epoch"] == 0
+        assert runtime.request_snapshot("r2")["last_applied_epoch"] == 0

@@ -14,8 +14,15 @@ import torch
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
+    CpuL3Batch,
     CpuL3Key,
+    CpuL3PolicyResult,
+    CpuL3Publication,
+    CpuL3State,
+    CpuL3Task,
+    CpuL3Worker,
     allocate_cpu_l3_scratch,
+    apply_cpu_l3_policy,
 )
 
 logger = init_logger(__name__)
@@ -42,6 +49,24 @@ class SwapAttentionRuntimeCounters:
     l3_triggered_rebalances: int = 0
     l3_h2d_bytes: int = 0
     l3_d2h_bytes: int = 0
+    cpu_l3_tasks_submitted: int = 0
+    cpu_l3_sync_drains: int = 0
+
+
+@dataclass
+class _CpuL3EpochState:
+    decode_step: int = 0
+    next_epoch: int = 0
+    ring_head: int = 0
+    ring_size: int = 0
+    last_candidate_sequence: int = -1
+    submitted_through_sequence: int = -1
+    outstanding_epoch: int | None = None
+    release_step: int | None = None
+    candidate_ready_event: torch.cuda.Event | None = None
+    ingress_ready_event: torch.cuda.Event | None = None
+    publication_h2d_event: torch.cuda.Event | None = None
+    staged_task: CpuL3Task | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +120,13 @@ class SwapAttentionRuntime:
         self._closed: bool = False
         self._l3_scratch = None
         self._transfer_events: dict = {}
+        self._cpu_l3_epochs: dict[CpuL3Key, _CpuL3EpochState] = {}
+        self._step_ingress_checkpoints: dict[CpuL3Key, tuple[int, int, int, int, int]] = {}
+        self._staged_cpu_l3_tasks: list[CpuL3Task] = []
+        self._cpu_sync_publications: dict[CpuL3Key, CpuL3Publication] = {}
+        self._worker: CpuL3Worker | None = None
+        self._pending_high_watermark: int = 0
+        self._outstanding_epoch_count: int = 0
 
     def initialize_pool(
         self,
@@ -261,6 +293,18 @@ class SwapAttentionRuntime:
         slot, _gen = entry
         with self._generation_lock:
             self._slot_generations[slot] += 1
+
+        if self._worker is not None:
+            self._worker.cancel_slot(slot, timeout_s=2.0)
+
+        keys_to_remove = [
+            k for k in self._cpu_l3_epochs if k.slot == slot
+        ]
+        for k in keys_to_remove:
+            self._cpu_sync_publications.pop(k, None)
+            self._cpu_l3_epochs.pop(k, None)
+            self._step_ingress_checkpoints.pop(k, None)
+
         self._free_slots.append(slot)
         self._last_processed_tokens[slot] = 0
 
@@ -666,6 +710,9 @@ class SwapAttentionRuntime:
         self.increment_counter("compressions_completed", len(compressed_req_ids))
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
+
+        dispatched_ids = self._dispatch_staged_cpu_l3_tasks()
+
         self._batch_ctx = None
         return compressed_req_ids
 
@@ -675,6 +722,19 @@ class SwapAttentionRuntime:
         self._batch_ctx = None
 
     def abort_step(self) -> None:
+        for key, (decode_step, ring_head, ring_size, last_candidate, next_epoch) in (
+            self._step_ingress_checkpoints.items()
+        ):
+            epoch = self._cpu_l3_epochs.get(key)
+            if epoch is not None:
+                epoch.decode_step = decode_step
+                epoch.ring_head = ring_head
+                epoch.ring_size = ring_size
+                epoch.last_candidate_sequence = last_candidate
+                epoch.next_epoch = next_epoch
+        self._staged_cpu_l3_tasks.clear()
+        self._step_ingress_checkpoints.clear()
+
         if self._batch_ctx is not None:
             for req_id in self._batch_ctx.req_ids:
                 entry = self._req_id_to_slot.get(req_id)
@@ -684,6 +744,360 @@ class SwapAttentionRuntime:
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
         self._batch_ctx = None
+
+    # ------------------------------------------------------------------
+    # CPU L3 epoch coordination
+    # ------------------------------------------------------------------
+
+    def _get_or_create_epoch(self, key: CpuL3Key) -> _CpuL3EpochState:
+        epoch = self._cpu_l3_epochs.get(key)
+        if epoch is None:
+            epoch = _CpuL3EpochState()
+            self._cpu_l3_epochs[key] = epoch
+        return epoch
+
+    def _resolve_capacity(self, key: CpuL3Key) -> int:
+        return self._config.resolved_pending_capacity
+
+    def begin_cpu_decode(
+        self, req_id: str, layer_name: str, current_stream
+    ) -> int:
+        key = self.current_key(req_id, layer_name)
+        epoch = self._get_or_create_epoch(key)
+        epoch.decode_step += 1
+        step = epoch.decode_step
+
+        self.release_cpu_publication(req_id, layer_name, step, current_stream)
+
+        self._step_ingress_checkpoints[key] = (
+            epoch.decode_step,
+            epoch.ring_head,
+            epoch.ring_size,
+            epoch.last_candidate_sequence,
+            epoch.next_epoch,
+        )
+        return step
+
+    def append_cpu_candidate(
+        self, req_id: str, layer_name: str, sequence: int,
+        key: torch.Tensor, value: torch.Tensor,
+    ) -> None:
+        if sequence < 0:
+            raise RuntimeError(
+                "SwapAttention CPU L3: negative candidate sequence {sequence}"
+            )
+        ckey = self.current_key(req_id, layer_name)
+        epoch = self._cpu_l3_epochs.get(ckey)
+        if epoch is None:
+            raise RuntimeError(
+                "SwapAttention CPU L3: no epoch state for {ckey}"
+            )
+
+        if ckey not in self._step_ingress_checkpoints:
+            self._step_ingress_checkpoints[ckey] = (
+                epoch.decode_step,
+                epoch.ring_head,
+                epoch.ring_size,
+                epoch.last_candidate_sequence,
+                epoch.next_epoch,
+            )
+
+        capacity = self._resolve_capacity(ckey)
+        if epoch.ring_size >= capacity:
+            raise RuntimeError(
+                "SwapAttention CPU L3: pending ring overflow, "
+                f"ring_size={epoch.ring_size} >= capacity={capacity}"
+            )
+
+        if epoch.last_candidate_sequence >= 0:
+            if sequence != epoch.last_candidate_sequence + 1:
+                raise RuntimeError(
+                    "SwapAttention CPU L3: candidate sequence discontinuity: "
+                    f"expected {epoch.last_candidate_sequence + 1}, got {sequence}"
+                )
+
+        li = self._layer_idx[layer_name]
+        slot = ckey.slot
+        pos = (epoch.ring_head + epoch.ring_size) % capacity
+
+        self._pools["pending_gpu_k"][li, slot, pos] = key
+        self._pools["pending_gpu_v"][li, slot, pos] = value
+        if "pending_cpu_k" in self._pools:
+            self._pools["pending_cpu_k"][li, slot, pos] = key
+            self._pools["pending_cpu_v"][li, slot, pos] = value
+        self._pools["pending_seq"][li, slot, pos] = sequence
+
+        epoch.last_candidate_sequence = sequence
+        epoch.ring_size += 1
+        if epoch.ring_size > self._pending_high_watermark:
+            self._pending_high_watermark = epoch.ring_size
+
+    def pending_gpu_parts(
+        self, req_id: str, layer_name: str
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        ckey = self.current_key(req_id, layer_name)
+        epoch = self._cpu_l3_epochs.get(ckey)
+        if epoch is None or epoch.ring_size == 0:
+            return [], []
+
+        li = self._layer_idx[layer_name]
+        slot = ckey.slot
+        capacity = self._resolve_capacity(ckey)
+
+        k_tensor = self._pools["pending_gpu_k"][li, slot]
+        v_tensor = self._pools["pending_gpu_v"][li, slot]
+
+        head = epoch.ring_head
+        tail = (head + epoch.ring_size) % capacity
+        if tail > head or epoch.ring_size == 0:
+            return (
+                [k_tensor[head : head + epoch.ring_size]],
+                [v_tensor[head : head + epoch.ring_size]],
+            )
+        elif tail == 0:
+            return (
+                [k_tensor[head:capacity]],
+                [v_tensor[head:capacity]],
+            )
+        else:
+            return (
+                [k_tensor[head:capacity], k_tensor[0:tail]],
+                [v_tensor[head:capacity], v_tensor[0:tail]],
+            )
+
+    def stage_cpu_epoch(
+        self, req_id: str, layer_name: str, step: int, query: torch.Tensor,
+    ) -> None:
+        if step % self._config.l3_max_lag_steps != 0:
+            return
+
+        key = self.current_key(req_id, layer_name)
+        epoch = self._cpu_l3_epochs.get(key)
+        if epoch is None:
+            return
+
+        if epoch.outstanding_epoch is not None:
+            raise RuntimeError(
+                "SwapAttention CPU L3: second outstanding epoch, "
+                f"current outstanding={epoch.outstanding_epoch}"
+            )
+
+        li = self._layer_idx[layer_name]
+        slot = key.slot
+        capacity = self._resolve_capacity(key)
+
+        state = CpuL3State(
+            l2_k=self._pools["cpu_l2_k"][li, slot].clone(),
+            l2_v=self._pools["cpu_l2_v"][li, slot].clone(),
+            l2_seq=self._pools["cpu_l2_seq"][li, slot].clone(),
+            l2_sink=self._pools["cpu_l2_sink"][li, slot].clone(),
+            l3_k=self._pools["l3_k"][li, slot].clone(),
+            l3_v=self._pools["l3_v"][li, slot].clone(),
+            l3_seq=self._pools["l3_seq"][li, slot].clone(),
+            l2_fill=int(self._pools["l2_fill"][li, slot].item()),
+            l3_fill=int(self._pools["l3_fill"][li, slot].item()),
+        )
+
+        batch = CpuL3Batch(
+            query=query,
+            candidate_k=self._pools["pending_cpu_k"][li, slot]
+            if "pending_cpu_k" in self._pools
+            else self._pools["pending_gpu_k"][li, slot],
+            candidate_v=self._pools["pending_cpu_v"][li, slot]
+            if "pending_cpu_v" in self._pools
+            else self._pools["pending_gpu_v"][li, slot],
+            candidate_seq=self._pools["pending_seq"][li, slot],
+            candidate_head=epoch.ring_head,
+            candidate_fill=epoch.ring_size,
+        )
+
+        epoch_num = epoch.next_epoch
+        release_step = step + self._config.l3_max_lag_steps
+
+        def _make_commit_guard(key: CpuL3Key):
+            def _guard():
+                return self.generation_commit_guard(key)
+            return _guard
+
+        task = CpuL3Task(
+            key=key,
+            epoch=epoch_num,
+            release_step=release_step,
+            state=state,
+            batch=batch,
+            ready_event=epoch.ingress_ready_event,
+            commit_guard=_make_commit_guard(key),
+            submitted_ns=0,
+        )
+
+        epoch.staged_task = task
+        self._staged_cpu_l3_tasks.append(task)
+        epoch.next_epoch += 1
+        epoch.submitted_through_sequence = epoch.last_candidate_sequence
+
+    def release_cpu_publication(
+        self, req_id: str, layer_name: str, step: int, current_stream
+    ) -> None:
+        key = self.current_key(req_id, layer_name)
+        epoch = self._cpu_l3_epochs.get(key)
+        if epoch is None:
+            return
+        if epoch.release_step is None or step != epoch.release_step:
+            return
+
+        if self._config.l3_backend == "cpu_async":
+            worker = self._worker
+            if worker is None:
+                raise RuntimeError("SwapAttention CPU L3: no worker for cpu_async")
+            pub = worker.poll(key, epoch.outstanding_epoch)
+            if pub is None:
+                pub = worker.wait(key, epoch.outstanding_epoch)
+                self.increment_counter("cpu_l3_sync_drains")
+        else:
+            pub = self._cpu_sync_publications.get(key)
+            if pub is None:
+                raise RuntimeError(
+                    f"SwapAttention CPU L3: no publication for {key}"
+                )
+            self.require_current_key(key)
+
+        if not self.is_generation_current(key):
+            return
+        if pub.epoch != epoch.outstanding_epoch:
+            raise RuntimeError(
+                f"SwapAttention CPU L3: publication epoch mismatch "
+                f"expected={epoch.outstanding_epoch} got={pub.epoch}"
+            )
+
+        if pub.result.committed:
+            li = self._layer_idx[layer_name]
+            slot = key.slot
+            task = epoch.staged_task
+            if task is not None:
+                state = task.state
+
+                self._pools["cpu_l2_k"][li, slot, :state.l2_fill] = (
+                    state.l2_k[:state.l2_fill]
+                )
+                self._pools["cpu_l2_v"][li, slot, :state.l2_fill] = (
+                    state.l2_v[:state.l2_fill]
+                )
+                self._pools["cpu_l2_seq"][li, slot, :state.l2_fill] = (
+                    state.l2_seq[:state.l2_fill]
+                )
+                self._pools["cpu_l2_sink"][li, slot, :state.l2_fill] = (
+                    state.l2_sink[:state.l2_fill]
+                )
+                self._pools["l2_k"][li, slot, :state.l2_fill] = (
+                    state.l2_k[:state.l2_fill]
+                )
+                self._pools["l2_v"][li, slot, :state.l2_fill] = (
+                    state.l2_v[:state.l2_fill]
+                )
+                self._pools["l2_fill"][li, slot] = state.l2_fill
+
+                self._pools["l3_k"][li, slot, :state.l3_fill] = (
+                    state.l3_k[:state.l3_fill]
+                )
+                self._pools["l3_v"][li, slot, :state.l3_fill] = (
+                    state.l3_v[:state.l3_fill]
+                )
+                self._pools["l3_seq"][li, slot, :state.l3_fill] = (
+                    state.l3_seq[:state.l3_fill]
+                )
+                self._pools["l3_fill"][li, slot] = state.l3_fill
+
+            consumed = pub.result.consumed_through_sequence
+            if consumed >= 0 and epoch.ring_size > 0:
+                capacity = self._resolve_capacity(key)
+                advance = 0
+                for i in range(epoch.ring_size):
+                    pos = (epoch.ring_head + i) % capacity
+                    seq = int(self._pools["pending_seq"][li, slot, pos].item())
+                    if seq <= consumed:
+                        advance += 1
+                    else:
+                        break
+                epoch.ring_head = (epoch.ring_head + advance) % capacity
+                epoch.ring_size -= advance
+
+        if self._config.l3_backend == "cpu_sync":
+            self._cpu_sync_publications.pop(key, None)
+        else:
+            worker = self._worker
+            if worker is not None:
+                worker.acknowledge(key, epoch.outstanding_epoch)
+
+        epoch.outstanding_epoch = None
+        epoch.release_step = None
+        epoch.staged_task = None
+        self._outstanding_epoch_count = max(0, self._outstanding_epoch_count - 1)
+
+    def _dispatch_staged_cpu_l3_tasks(self) -> list[str]:
+        if not self._staged_cpu_l3_tasks:
+            return []
+
+        dispatched_req_ids: list[str] = []
+        backend = self._config.l3_backend
+
+        if backend == "cpu_sync":
+            scratch = self._l3_scratch
+            actual_kv = self._pools["cpu_l2_k"].shape[3]
+            actual_q = self._pools["query_staging"].shape[2]
+            actual_d = self._pools["query_staging"].shape[3]
+            num_kv_groups = actual_q // actual_kv
+            scale = actual_d ** -0.5
+
+            for task in self._staged_cpu_l3_tasks:
+                result = apply_cpu_l3_policy(
+                    task.state,
+                    task.batch,
+                    scratch,
+                    num_kv_groups,
+                    scale,
+                    self._config.num_sink_tokens,
+                    commit_guard=task.commit_guard,
+                )
+                pub = CpuL3Publication(
+                    key=task.key,
+                    epoch=task.epoch,
+                    release_step=task.release_step,
+                    result=result,
+                    queue_ns=0,
+                    score_ns=0,
+                )
+                self._cpu_sync_publications[task.key] = pub
+        elif backend == "cpu_async":
+            worker = self._worker
+            if worker is None:
+                raise RuntimeError("SwapAttention CPU L3: no worker for cpu_async")
+            submitted = worker.submit_many(list(self._staged_cpu_l3_tasks))
+            self.increment_counter(
+                "cpu_l3_tasks_submitted", sum(1 for v in submitted if v)
+            )
+
+        for task in self._staged_cpu_l3_tasks:
+            key = task.key
+            epoch = self._cpu_l3_epochs.get(key)
+            if epoch is not None:
+                epoch.outstanding_epoch = task.epoch
+                epoch.release_step = task.release_step
+                self._outstanding_epoch_count += 1
+
+            slot_to_req = {
+                slot: req_id
+                for req_id, (slot, _gen) in self._req_id_to_slot.items()
+            }
+            req_id = slot_to_req.get(key.slot)
+            if req_id is not None:
+                dispatched_req_ids.append(req_id)
+
+        self._staged_cpu_l3_tasks.clear()
+        self._step_ingress_checkpoints.clear()
+        return dispatched_req_ids
+
+    def set_worker(self, worker: CpuL3Worker) -> None:
+        self._worker = worker
 
     def snapshot(self) -> dict[str, object]:
         active_layer_indices = sorted(self._layer_idx.values())
@@ -734,8 +1148,8 @@ class SwapAttentionRuntime:
                 if self._pools[name].device.type == "cpu"
                 and self._pools[name].is_pinned()
             ),
-            "pending_high_watermark": 0,
-            "outstanding_epoch_count": 0,
+            "pending_high_watermark": self._pending_high_watermark,
+            "outstanding_epoch_count": self._outstanding_epoch_count,
             "pool_bytes": pool_bytes,
             "counters": (
                 {
@@ -761,6 +1175,10 @@ class SwapAttentionRuntime:
                     ),
                     "l3_h2d_bytes": self._counters.l3_h2d_bytes,
                     "l3_d2h_bytes": self._counters.l3_d2h_bytes,
+                    "cpu_l3_tasks_submitted": (
+                        self._counters.cpu_l3_tasks_submitted
+                    ),
+                    "cpu_l3_sync_drains": self._counters.cpu_l3_sync_drains,
                 }
                 if self._metrics_enabled
                 else None
@@ -781,6 +1199,8 @@ class SwapAttentionRuntime:
             "phase": phase,
             "last_processed_tokens": self._last_processed_tokens[slot],
         }
+
+        first_epoch = None
         for name, li in self._layer_idx.items():
             l1_fill = (
                 int(self._pools["l1_fill"][li, slot].item())
@@ -802,6 +1222,37 @@ class SwapAttentionRuntime:
                 "l2": l2_fill,
                 "l3": l3_fill,
             }
+
+            ckey = CpuL3Key(slot, _gen, li)
+            epoch = self._cpu_l3_epochs.get(ckey)
+            if epoch is not None and first_epoch is None:
+                first_epoch = epoch
+
+        if first_epoch is not None:
+            snapshot["decode_step"] = first_epoch.decode_step
+            snapshot["outstanding_epoch"] = first_epoch.outstanding_epoch
+            snapshot["last_applied_epoch"] = (
+                first_epoch.outstanding_epoch - 1
+                if first_epoch.outstanding_epoch is not None
+                and first_epoch.outstanding_epoch > 0
+                else first_epoch.outstanding_epoch
+            )
+            pending_seqs = []
+            if first_epoch.ring_size > 0:
+                for name, li in self._layer_idx.items():
+                    capacity = self._config.resolved_pending_capacity
+                    for i in range(first_epoch.ring_size):
+                        pos = (first_epoch.ring_head + i) % capacity
+                        pending_seqs.append(
+                            int(self._pools["pending_seq"][li, slot, pos].item())
+                        )
+                    break
+            snapshot["pending_sequences"] = pending_seqs
+        else:
+            snapshot["decode_step"] = 0
+            snapshot["outstanding_epoch"] = None
+            snapshot["last_applied_epoch"] = None
+            snapshot["pending_sequences"] = []
         return snapshot
 
     # ------------------------------------------------------------------
