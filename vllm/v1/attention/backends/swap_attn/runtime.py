@@ -1165,7 +1165,6 @@ class SwapAttentionRuntime:
             if pub is None:
                 pub = worker.wait(key, epoch.outstanding_epoch)
                 self.increment_counter("cpu_l3_sync_drains")
-            self.increment_counter("l3_score_checks")
             if pub.result.triggered:
                 self.increment_counter("l3_triggered_rebalances")
         else:
@@ -1332,6 +1331,9 @@ class SwapAttentionRuntime:
             self.increment_counter(
                 "cpu_l3_tasks_submitted", sum(1 for v in submitted if v)
             )
+            for i, ok in enumerate(submitted):
+                if ok:
+                    self.increment_counter("l3_score_checks")
 
         for task in self._staged_cpu_l3_tasks:
             key = task.key
