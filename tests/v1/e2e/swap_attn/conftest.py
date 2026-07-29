@@ -93,10 +93,7 @@ def _check_hardware_prerequisites() -> None:
             f"expected compute capability 7.5, got {major}.{minor}"
         )
 
-    fp16_supported = (
-        torch.cuda.get_device_properties(0).major >= 6
-        and torch.cuda.is_bf16_supported()
-    )
+    fp16_supported = major >= 6
     if not fp16_supported:
         if required:
             pytest.fail("FP16 not supported on this device")

@@ -512,6 +512,30 @@ class TestModelResolution:
 
 
 # ---------------------------------------------------------------------------
+#  Hardware-prerequisite tests (source-only, no GPU)
+# ---------------------------------------------------------------------------
+
+
+class TestHardwarePrerequisites:
+    def test_sm75_fp16_does_not_require_bf16(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from tests.v1.e2e.swap_attn.conftest import _check_hardware_prerequisites
+
+        monkeypatch.setenv("SWAPATT_REQUIRED_TARGET", "1")
+        monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+        monkeypatch.setattr("torch.cuda.get_device_name", lambda _index: "TITAN RTX")
+        monkeypatch.setattr("torch.cuda.get_device_capability", lambda _index: (7, 5))
+        monkeypatch.setattr(
+            "torch.cuda.get_device_properties",
+            lambda _index: SimpleNamespace(major=7),
+        )
+        monkeypatch.setattr("torch.cuda.is_bf16_supported", lambda: False)
+
+        _check_hardware_prerequisites()
+
+
+# ---------------------------------------------------------------------------
 #  Collection-contract tests (subprocess-based)
 # ---------------------------------------------------------------------------
 
