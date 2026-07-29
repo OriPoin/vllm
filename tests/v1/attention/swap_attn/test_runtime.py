@@ -124,6 +124,16 @@ def _decode_batch(
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_worker_leak():
+    alive = [t for t in threading.enumerate() if t.name == "cpu-l3-worker"]
+    assert len(alive) == 0, f"cpu-l3-worker thread leaked: {alive}"
+
+
+# ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
@@ -1353,6 +1363,7 @@ class TestCudaTransfers:
             torch.testing.assert_close(task.batch.candidate_v[0], value.cpu())
         finally:
             runtime.close()
+        _assert_no_worker_leak()
 
     def test_publication_h2d_is_visible_on_current_stream(self):
         runtime = _allocated_cuda_runtime("cpu_sync", cadence=1)
@@ -1425,6 +1436,7 @@ class TestCpuL3FixedBoundary:
         finally:
             policy_gate.set()
             runtime.close()
+        _assert_no_worker_leak()
 
 
 class TestCpuL3RingAndAbort:
@@ -1465,6 +1477,7 @@ class TestCpuL3RingAndAbort:
             assert runtime.snapshot()["counters"]["cpu_l3_tasks_submitted"] == 0
         finally:
             runtime.close()
+        _assert_no_worker_leak()
 
     def test_two_request_staging_preserves_fifo_order(self):
         runtime = _allocated_cpu_runtime("cpu_async", cadence=1)
@@ -1501,6 +1514,7 @@ class TestCpuL3RingAndAbort:
             assert runtime.request_snapshot("r2")["last_applied_epoch"] == 0
         finally:
             runtime.close()
+        _assert_no_worker_leak()
 
 
 # ---------------------------------------------------------------------------
