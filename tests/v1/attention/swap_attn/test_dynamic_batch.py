@@ -1563,16 +1563,29 @@ def _release_blocked_worker(runtime: SwapAttentionRuntime) -> None:
         time.sleep(0.001)
 
 
+def _assert_no_worker_leak():
+    alive = [t for t in threading.enumerate() if t.name == "cpu-l3-worker"]
+    assert len(alive) == 0, f"cpu-l3-worker thread leaked: {alive}"
+
+
 class TestWorkerPreemptionLifecycle:
     def test_preemption_invalidates_running_worker_task_before_reuse(self):
         runtime = _runtime_with_blocked_worker(max_num_reqs=1)
-        runtime.add_request("req_a")
-        _stage_running_epoch(runtime, "req_a")
-        runtime.remove_request("req_a", preempted=True)
-        runtime.add_request("req_a")
-        _release_blocked_worker(runtime)
-        assert runtime.request_snapshot("req_a")["outstanding_epoch"] is None
-        assert runtime.snapshot()["counters"]["request_restarts"] == 1
+        try:
+            runtime.add_request("req_a")
+            _stage_running_epoch(runtime, "req_a")
+            runtime.remove_request("req_a", preempted=True)
+            runtime.add_request("req_a")
+            _release_blocked_worker(runtime)
+            assert runtime.request_snapshot("req_a")["outstanding_epoch"] is None
+            assert runtime.snapshot()["counters"]["request_restarts"] == 1
+        finally:
+            try:
+                runtime._release_event.set()
+            except Exception:
+                pass
+            runtime.close()
+        _assert_no_worker_leak()
 
 
 class TestRuntimeClose:
