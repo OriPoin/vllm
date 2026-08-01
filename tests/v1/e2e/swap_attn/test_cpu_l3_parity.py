@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU L3 parity and repeatability tests (not part of swapatt_e2e).
+"""Exact-coverage sync token parity tests (not part of swapatt_e2e).
 
-These tests use real-model generation and require GPU.
+These tests use real-model generation and require GPU. Each engine runs a
+512-token history followed by 128 direct target inputs, which stays below the
+L1+L2+L3 capacity ``128+256+512=896``; the gates therefore exercise exact
+split-target attention coverage rather than the retention policy. ``gpu_sync``
+and ``cpu_sync`` must emit exactly the same 128 greedy token IDs, and the CPU
+snapshot must show nonzero query/partial transfers, zero complete-L3
+transfers, and a resolved CPU worker topology.
 """
 
 import pytest
@@ -20,6 +26,9 @@ from tests.v1.e2e.swap_attn.helpers import (
     worker_snapshot,
 )
 
+PROMPT_LEN = 512
+MAX_TOKENS = 128
+
 
 def _cleanup():
     import gc
@@ -29,14 +38,17 @@ def _cleanup():
         torch.cuda.synchronize()
 
 
-def _generate(model_path, backend, prompt_len=2048, max_tokens=256):
+def _generate(model_path, backend):
     _check_hardware_prerequisites()
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     llm = LLM(
         model=str(model_path),
         dtype="float16",
         enforce_eager=True,
         gpu_memory_utilization=0.70,
         max_model_len=16384,
+        max_num_seqs=8,
         enable_prefix_caching=False,
         attention_config={
             **swap_attention_config("full"),
@@ -45,10 +57,12 @@ def _generate(model_path, backend, prompt_len=2048, max_tokens=256):
         swap_attention_metrics=True,
     )
     try:
-        prompt_ids = exact_prompt_token_ids(prompt_len)
+        prompt_ids = exact_prompt_token_ids(PROMPT_LEN)
         output = llm.generate(
             [{"prompt_token_ids": prompt_ids}],
-            SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True),
+            SamplingParams(
+                temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True
+            ),
             use_tqdm=False,
         )[0]
         token_ids = list(output.outputs[0].token_ids)
@@ -57,17 +71,29 @@ def _generate(model_path, backend, prompt_len=2048, max_tokens=256):
         return token_ids, snapshot
     finally:
         del llm
+        monkeypatch.undo()
         _cleanup()
 
 
 @pytest.mark.cpu_l3_e2e
-def test_cpu_sync_async_token_parity_and_repeatability():
-    """cpu_sync and cpu_async must produce identical token IDs."""
+def test_cpu_sync_gpu_sync_exact_token_parity():
+    """gpu_sync and cpu_sync must produce exactly identical token IDs."""
     model_path = resolve_model_path()
 
-    sync_ids, _ = _generate(model_path, "cpu_sync")
-    async_runs = [_generate(model_path, "cpu_async")[0] for _ in range(3)]
+    gpu_ids, _ = _generate(model_path, "gpu_sync")
+    cpu_ids, cpu_snapshot = _generate(model_path, "cpu_sync")
 
-    assert len(sync_ids) == 256, f"expected 256 tokens, got {len(sync_ids)}"
-    for i, ids in enumerate(async_runs):
-        assert ids == sync_ids, f"cpu_async run {i} diverged from cpu_sync"
+    assert len(gpu_ids) == MAX_TOKENS, (
+        f"expected {MAX_TOKENS} gpu_sync tokens, got {len(gpu_ids)}"
+    )
+    assert cpu_ids == gpu_ids, "cpu_sync diverged from gpu_sync"
+    assert cpu_snapshot["l3_backend"] == "cpu_sync"
+    assert cpu_snapshot["complete_l3_transfer_bytes"] == 0, (
+        "cpu_sync must never transfer complete L3 K/V, got "
+        f"{cpu_snapshot['complete_l3_transfer_bytes']}"
+    )
+    assert cpu_snapshot["target_query_d2h_bytes"] > 0
+    assert cpu_snapshot["partial_result_h2d_bytes"] > 0
+    assert cpu_snapshot["resolved_cpu_threads"] >= 1
+    assert cpu_snapshot["resolved_cpu_ids"]
+    assert cpu_snapshot["active_slots"] == 0

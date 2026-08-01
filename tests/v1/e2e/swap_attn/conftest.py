@@ -127,7 +127,7 @@ def _make_engine_kwargs(
 
 def selected_l3_backend(policy: str) -> str:
     requested = os.environ.get("SWAPATT_L3_BACKEND", "gpu_sync")
-    if requested not in {"gpu_sync", "cpu_sync", "cpu_async"}:
+    if requested not in {"gpu_sync", "cpu_sync", "gpu_async", "cpu_async"}:
         raise ValueError(f"unsupported SWAPATT_L3_BACKEND={requested}")
     return requested if policy == "full" else "gpu_sync"
 
@@ -137,12 +137,8 @@ def swap_attention_config(policy: str = "full") -> dict[str, object]:
         "backend": "SWAP_ATT",
         "swap_policy": policy,
         "swap_l3_backend": selected_l3_backend(policy),
-        "swap_l3_cpu_threads": int(os.environ.get("SWAPATT_L3_CPU_THREADS", "1")),
-        "swap_l3_pending_capacity": int(
-            os.environ.get("SWAPATT_L3_PENDING_CAPACITY", "0")
-        ),
-        "swap_l3_max_lag_steps": int(
-            os.environ.get("SWAPATT_L3_MAX_LAG_STEPS", "4")
+        "swap_l3_cpu_threads": int(
+            os.environ.get("SWAPATT_L3_CPU_THREADS", "0")
         ),
     }
 
