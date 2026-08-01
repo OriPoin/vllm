@@ -10,15 +10,26 @@ work ranges over the same buffers produce bit-identical partial states.
 
 import ast
 import inspect
+import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 import torch
 
+import vllm.v1.attention.backends.swap_attn.cpu_partial_attention as cpa_module
+from vllm.platforms import current_platform
+from vllm.utils.cpu_resource_utils import LogicalCPUInfo
 from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+    MAX_TARGET_ROWS,
+    CpuPartialAttentionLease,
+    CpuPartialAttentionPool,
+    CpuTopology,
     cpu_partial_attention,
+    resolve_cpu_topology,
 )
 
 _NATIVE_OP = torch.ops._C.swapatt_cpu_partial_attention
@@ -220,3 +231,354 @@ def test_cpu_partial_native_kernel_avoids_forbidden_constructs():
             raise AssertionError(
                 f"{kernel.name} must not use forbidden construct {term!r}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Topology resolution
+# ---------------------------------------------------------------------------
+
+
+def _cpus():
+    return [
+        LogicalCPUInfo(id=0, physical_core=0, numa_node=0),
+        LogicalCPUInfo(id=8, physical_core=0, numa_node=0),
+        LogicalCPUInfo(id=1, physical_core=1, numa_node=0),
+        LogicalCPUInfo(id=9, physical_core=1, numa_node=0),
+        LogicalCPUInfo(id=2, physical_core=0, numa_node=1),
+        LogicalCPUInfo(id=10, physical_core=0, numa_node=1),
+        LogicalCPUInfo(id=3, physical_core=1, numa_node=1),
+        LogicalCPUInfo(id=11, physical_core=1, numa_node=1),
+    ]
+
+
+def test_auto_selects_one_sibling_per_gpu_local_core(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    topology = resolve_cpu_topology(
+        torch.device("cuda:0"),
+        requested_threads=0,
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=1,
+    )
+    assert topology.resolved_cpu_ids == (2, 3)
+    assert topology.resolved_threads == 2
+    assert topology.gpu_numa_node == 1
+    assert topology.fallback_kind == "none"
+
+
+def test_explicit_count_rejects_remote_or_smt_overflow(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    with pytest.raises(ValueError, match="eligible physical-core count 2"):
+        resolve_cpu_topology(
+            torch.device("cuda:0"),
+            requested_threads=3,
+            gpu_pci_bus_id="0000:41:00.0",
+            gpu_numa_node=1,
+        )
+
+
+def test_missing_gpu_numa_uses_physical_core_fallback(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    topology = resolve_cpu_topology(
+        torch.device("cuda:0"),
+        requested_threads=0,
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=None,
+    )
+    assert topology.resolved_cpu_ids == (0, 1, 2, 3)
+    assert topology.fallback_kind == "physical_core"
+    assert topology.warnings
+
+
+def test_explicit_count_selects_lowest_local_siblings(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    topology = resolve_cpu_topology(
+        torch.device("cuda:0"),
+        requested_threads=2,
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=1,
+    )
+    assert topology.resolved_cpu_ids == (2, 3)
+    assert topology.resolved_threads == 2
+    assert topology.requested_threads == 2
+
+
+def test_platform_resolution_used_when_not_injected(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    monkeypatch.setattr(
+        current_platform, "get_all_gpu_pci_bus_ids",
+        lambda: {0: "0000:41:00.0"},
+    )
+    monkeypatch.setattr(
+        current_platform, "get_device_numa_node", lambda device_id=0: 1
+    )
+    topology = resolve_cpu_topology(torch.device("cuda:0"), requested_threads=0)
+    assert topology.gpu_pci_bus_id == "0000:41:00.0"
+    assert topology.gpu_numa_node == 1
+    assert topology.resolved_cpu_ids == (2, 3)
+    assert topology.fallback_kind == "none"
+
+
+def test_unusable_physical_core_info_uses_logical_cpu_fallback(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list",
+        lambda: [
+            LogicalCPUInfo(id=0, physical_core=-1, numa_node=0),
+            LogicalCPUInfo(id=1, physical_core=-1, numa_node=1),
+        ],
+    )
+    topology = resolve_cpu_topology(
+        torch.device("cuda:0"),
+        requested_threads=0,
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=None,
+    )
+    assert topology.resolved_cpu_ids == (0, 1)
+    assert topology.resolved_threads == 2
+    assert topology.fallback_kind == "logical_cpu"
+    assert topology.warnings
+
+
+def test_negative_requested_threads_rejected(monkeypatch):
+    monkeypatch.setattr(
+        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
+    )
+    with pytest.raises(ValueError, match="requested_threads"):
+        resolve_cpu_topology(
+            torch.device("cuda:0"),
+            requested_threads=-1,
+            gpu_pci_bus_id="0000:41:00.0",
+            gpu_numa_node=1,
+        )
+
+
+def test_cpu_topology_is_frozen():
+    topology = CpuTopology(0, 0, (), None, None, False, (), "none")
+    with pytest.raises(FrozenInstanceError):
+        topology.resolved_threads = 1  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Fixed CPU partial-attention pool
+# ---------------------------------------------------------------------------
+
+_PAGE_SIZE = 4096
+
+
+def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS,
+          affinity_calls=None):
+    if affinity_calls is None:
+        affinity_calls = []
+    monkeypatch.setattr(
+        os, "sched_setaffinity",
+        lambda pid, cpus: affinity_calls.append(
+            (threading.current_thread().name, tuple(cpus))
+        ),
+    )
+    topology = CpuTopology(
+        requested_threads=n_workers,
+        resolved_threads=n_workers,
+        resolved_cpu_ids=tuple(range(2, 2 + n_workers)),
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=0,
+        affinity_pinned=False,
+        warnings=(),
+        fallback_kind="none",
+    )
+    return CpuPartialAttentionPool(
+        topology, max_target_rows=max_rows, q_heads=16, kv_heads=8,
+        head_dim=128,
+    )
+
+
+def test_pool_assigns_one_static_shard_per_worker(monkeypatch):
+    affinity_calls = []
+    monkeypatch.setattr(
+        os, "sched_setaffinity",
+        lambda pid, cpus: affinity_calls.append((pid, tuple(cpus))),
+    )
+    topology = CpuTopology(
+        requested_threads=4,
+        resolved_threads=4,
+        resolved_cpu_ids=(2, 3, 4, 5),
+        gpu_pci_bus_id="0000:41:00.0",
+        gpu_numa_node=0,
+        affinity_pinned=False,
+        warnings=(),
+        fallback_kind="none",
+    )
+    pool = CpuPartialAttentionPool(
+        topology, max_target_rows=MAX_TARGET_ROWS, q_heads=16,
+        kv_heads=8, head_dim=128,
+    )
+    try:
+        ranges = pool.partition_work(80)
+        assert ranges == (range(0, 20), range(20, 40),
+                          range(40, 60), range(60, 80))
+        assert {call[1] for call in affinity_calls} == {(2,), (3,), (4,), (5,)}
+    finally:
+        pool.close()
+        pool.close()
+    assert not any(t.name.startswith("swapatt-cpu-l3-")
+                   for t in threading.enumerate())
+
+
+def test_pool_allocate_pinned_runs_on_worker_zero_after_affinity(monkeypatch):
+    affinity_events = []
+    alloc_events = []
+    pool = _pool(4, monkeypatch, affinity_calls=affinity_events)
+    try:
+        real_empty = torch.empty
+
+        def recording_empty(*args, **kwargs):
+            alloc_events.append(threading.current_thread().name)
+            return real_empty(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", recording_empty)
+        tensor = pool.allocate_pinned((16, 1024), torch.float32)
+        assert tensor.shape == (16, 1024)
+        assert tensor.dtype == torch.float32
+        assert tensor.is_pinned()
+        assert alloc_events == ["swapatt-cpu-l3-0"]
+        assert ("swapatt-cpu-l3-0", (2,)) in affinity_events
+        worker_zero_affinity = next(
+            i for i, (name, _cpus) in enumerate(affinity_events)
+            if name == "swapatt-cpu-l3-0"
+        )
+        assert worker_zero_affinity < len(affinity_events)
+    finally:
+        pool.close()
+
+
+def test_pool_first_touch_zeroes_on_worker_threads_page_aligned(monkeypatch):
+    pool = _pool(4, monkeypatch)
+    try:
+        tensor = pool.allocate_pinned((16, 1024), torch.float32)
+        zero_calls = []
+        real_zero = torch.Tensor.zero_
+
+        def recording_zero(self, *args, **kwargs):
+            zero_calls.append(threading.current_thread().name)
+            return real_zero(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "zero_", recording_zero)
+        pool.first_touch([tensor])
+        assert zero_calls
+        assert all(name.startswith("swapatt-cpu-l3-")
+                   for name in zero_calls)
+        assert torch.count_nonzero(tensor) == 0
+        total = tensor.untyped_storage().nbytes()
+        ranges = [(pool._jobs[i].touch_start, pool._jobs[i].touch_stop)
+                  for i in range(4)]
+        assert ranges[0][0] == 0
+        assert all(start % _PAGE_SIZE == 0 for start, _ in ranges)
+        for i in range(1, 4):
+            assert ranges[i][0] == ranges[i - 1][1]
+        assert ranges[-1][1] == total
+    finally:
+        pool.close()
+
+
+def test_pool_compute_matches_independent_oracle(monkeypatch):
+    pool = _pool(4, monkeypatch)
+    try:
+        lease = pool.lease(5)
+        generator = torch.Generator().manual_seed(503)
+        query = torch.randn(5, 16, 128, generator=generator).half()
+        keys = torch.randn(32, 8, 128, generator=generator).half()
+        values = torch.randn(32, 8, 128, generator=generator).half()
+        lease.query.copy_(query)
+        pool.compute_into(lease, keys, values, 32, 2, 128**-0.5)
+        expected_output, expected_lse = _head_oracle(
+            query, keys, values, 2, 128**-0.5
+        )
+        torch.testing.assert_close(
+            lease.state.output, expected_output, atol=1e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            lease.state.lse, expected_lse, atol=1e-5, rtol=1e-5
+        )
+        assert lease.state.is_empty is False
+        assert lease.state.status.item() == 0
+        assert isinstance(lease, CpuPartialAttentionLease)
+        for i, shard in enumerate(pool.partition_work(80)):
+            assert pool._jobs[i].work_range == shard
+    finally:
+        pool.release(lease)
+        pool.close()
+
+
+def test_pool_lease_is_exclusive_until_released(monkeypatch):
+    pool = _pool(4, monkeypatch)
+    try:
+        lease = pool.lease(1)
+        with pytest.raises(RuntimeError, match="already leased"):
+            pool.lease(1)
+        with pytest.raises(RuntimeError, match="already leased"):
+            pool.lease(5)
+        pool.release(lease)
+        again = pool.lease(1)
+        assert again is lease
+        pool.release(again)
+    finally:
+        pool.close()
+
+
+def test_pool_rejects_release_of_unheld_lease(monkeypatch):
+    pool = _pool(2, monkeypatch)
+    try:
+        lease = pool.lease(1)
+        pool.release(lease)
+        with pytest.raises(RuntimeError, match="not currently held"):
+            pool.release(lease)
+    finally:
+        pool.close()
+
+
+def test_pool_poisons_generation_on_worker_failure(monkeypatch):
+    pool = _pool(4, monkeypatch)
+    try:
+        lease = pool.lease(1)
+        lease.query.copy_(torch.zeros(1, 16, 128, dtype=torch.float16))
+        keys = torch.zeros(4, 8, 128, dtype=torch.float16)
+        keys[3, 0, 5] = torch.inf
+        values = torch.zeros_like(keys)
+        with pytest.raises(RuntimeError, match="non-finite"):
+            pool.compute_into(lease, keys, values, 4, 2, 128**-0.5)
+        with pytest.raises(RuntimeError, match="non-finite"):
+            pool.compute_into(lease, keys, values, 4, 2, 128**-0.5)
+        assert lease.state.is_empty is True
+    finally:
+        pool.close()
+        pool.close()
+    assert not any(t.name.startswith("swapatt-cpu-l3-")
+                   for t in threading.enumerate())
+
+
+def test_pool_closed_raises_on_lease_alloc_touch_and_compute(monkeypatch):
+    pool = _pool(2, monkeypatch)
+    lease = pool.lease(1)
+    pool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.lease(1)
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.allocate_pinned((8,), torch.float32)
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.first_touch([torch.zeros(8, dtype=torch.float32)])
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.compute_into(
+            lease,
+            torch.zeros(4, 8, 128, dtype=torch.float16),
+            torch.zeros(4, 8, 128, dtype=torch.float16),
+            4, 2, 128**-0.5,
+        )
+    pool.close()
