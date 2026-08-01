@@ -1010,6 +1010,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> None:
         """Reject SwapAttention-incompatible new requests before any state
         removal, slot allocation, sampler insertion, or staged write."""
+        # Kernel warmup requests (vllm/v1/worker/gpu/warmup.py) exercise all
+        # sampler features and are removed after warmup; they never reach
+        # SwapAttention inference, so the greedy-output contract does not apply.
+        if new_req_data.req_id.startswith("_warmup_"):
+            return
         params = new_req_data.sampling_params
         if params is None or params.temperature != 0.0 or params.n != 1:
             raise ValueError("SwapAttention requires one greedy output")

@@ -2303,10 +2303,31 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
                     f"SwapAttention requires Qwen3-0.6B {field}={value}; "
                     f"got {actual}"
                 )
-        if getattr(hf_config, "rope_scaling", None) is not None:
-            raise ValueError("SwapAttention requires rope_scaling=None")
-        if float(getattr(hf_config, "rope_theta", 0.0)) != 1_000_000.0:
-            raise ValueError("SwapAttention requires rope_theta=1000000")
+        # Transformers >= 5.x carries RoPE in ``rope_parameters`` (``rope_scaling``
+        # is a deprecated property that aliases it); older versions use the
+        # legacy ``rope_scaling``/``rope_theta`` attributes.
+        rope_parameters = getattr(hf_config, "rope_parameters", None)
+        if isinstance(rope_parameters, dict):
+            rope_type = rope_parameters.get("rope_type")
+            rope_theta = rope_parameters.get("rope_theta")
+        else:
+            legacy_scaling = getattr(hf_config, "rope_scaling", None)
+            rope_type = (
+                legacy_scaling.get("rope_type", legacy_scaling.get("type"))
+                if isinstance(legacy_scaling, dict)
+                else None
+            )
+            rope_theta = getattr(hf_config, "rope_theta", None)
+        if rope_type not in (None, "default"):
+            raise ValueError(
+                "SwapAttention requires rope_scaling=None (default RoPE), "
+                f"got rope_type={rope_type!r}"
+            )
+        if float(rope_theta or 0.0) != 1_000_000.0:
+            raise ValueError(
+                "SwapAttention requires rope_theta=1000000; "
+                f"got {rope_theta}"
+            )
         if bool(getattr(hf_config, "attention_bias", False)):
             raise ValueError("SwapAttention requires attention_bias=False")
         if getattr(hf_config, "sliding_window", None) is not None:
