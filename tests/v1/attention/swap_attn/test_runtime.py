@@ -22,6 +22,7 @@ from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
 )
 from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
+    KvSpan,
     MAX_TARGET_ROWS,
     PartialAttentionState,
     empty_partial_state_,
@@ -194,9 +195,7 @@ def _final_prefill_batch(
     n = len(req_ids)
     return SwapAttentionBatchContext(
         req_ids=tuple(req_ids),
-        query_start_loc=torch.tensor(
-            [0] + [2] * n, dtype=torch.int32
-        ),
+        query_start_loc_np=np.array([0] + [2] * n, dtype=np.int32),
         num_scheduled_tokens=np.full(n, 2, dtype=np.int32),
         num_computed_tokens=np.full(n, 8, dtype=np.int32),
         prefill_lens=np.full(n, 10, dtype=np.int32),
@@ -211,9 +210,7 @@ def _decode_batch(
     n = len(req_ids)
     return SwapAttentionBatchContext(
         req_ids=tuple(req_ids),
-        query_start_loc=torch.tensor(
-            [0] + [1] * n, dtype=torch.int32
-        ),
+        query_start_loc_np=np.array([0] + [1] * n, dtype=np.int32),
         num_scheduled_tokens=np.full(n, 1, dtype=np.int32),
         num_computed_tokens=np.full(n, 10, dtype=np.int32),
         prefill_lens=np.full(n, 10, dtype=np.int32),
@@ -240,8 +237,10 @@ def runtime():
     rt._layer_states = [
         [
             SwapAttentionLayerState(
-                l1_k=rt._pools["l1_k"][li, slot],
-                l1_v=rt._pools["l1_v"][li, slot],
+                l1_span=KvSpan(
+                    rt._pools["l1_k"][li, slot],
+                    rt._pools["l1_v"][li, slot],
+                )
             )
             for slot in range(4)
         ]
@@ -321,15 +320,12 @@ def test_layer_state_precreated_descriptors():
     runtime.add_request("req_0")
     state = runtime.get_layer_state("req_0", "layer_0")
     assert isinstance(state, SwapAttentionLayerState)
-    assert state.l1_k.shape == (4, 2, 16)
-    assert state.l2_k.shape == (8, 2, 16)
+    assert state.l1_span.keys.shape == (4, 2, 16)
+    assert state.l2_span.keys.shape == (8, 2, 16)
     assert state.l3_span.keys.shape == (12, 2, 16)
-    assert state.tail_q is None
     assert state.phase == SwapAttentionPhase.PREFILLING
-    assert state.l1_span.keys is state.l1_k
     assert state.l1_span.fill == 0
     assert state.l1_span.capacity == 4
-    assert state.l3_span.keys.shape == (12, 2, 16)
     assert state.l3_span.capacity == 12
     assert runtime.require_layer_state("req_0", "layer_0") is state
 
@@ -343,11 +339,10 @@ def test_disabled_tier_spans_alias_l1_with_fill_zero():
     )
     runtime.add_request("req_0")
     state = runtime.get_layer_state("req_0", "layer_0")
-    assert state.l2_k is state.l1_k
-    assert state.l2_span.keys is state.l1_k
+    assert state.l2_span.keys is state.l1_span.keys
     assert state.l2_span.fill == 0
     assert state.l2_span.start == 0
-    assert state.l3_span.keys is state.l1_k
+    assert state.l3_span.keys is state.l1_span.keys
     assert state.l3_span.fill == 0
     assert state.l3_span.start == 0
 
@@ -386,7 +381,7 @@ def test_begin_step_stores_batch_context():
     runtime = _make_runtime(max_num_reqs=4)
     batch = SwapAttentionBatchContext(
         req_ids=("a", "b"),
-        query_start_loc=torch.tensor([0, 2, 5]),
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
         num_scheduled_tokens=np.array([2, 3]),
         num_computed_tokens=np.array([0, 0]),
         prefill_lens=np.array([10, 10]),
@@ -401,7 +396,7 @@ def test_begin_step_end_step_clears_context():
     runtime = _make_runtime(max_num_reqs=4)
     batch = SwapAttentionBatchContext(
         req_ids=("a",),
-        query_start_loc=torch.tensor([0, 2]),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
         num_scheduled_tokens=np.array([2]),
         num_computed_tokens=np.array([0]),
         prefill_lens=np.array([10]),
@@ -417,7 +412,7 @@ def test_begin_step_replaces_unfinished_step():
     runtime = _make_runtime(max_num_reqs=4)
     batch1 = SwapAttentionBatchContext(
         req_ids=("a",),
-        query_start_loc=torch.tensor([0, 2]),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
         num_scheduled_tokens=np.array([2]),
         num_computed_tokens=np.array([0]),
         prefill_lens=np.array([10]),
@@ -426,7 +421,7 @@ def test_begin_step_replaces_unfinished_step():
     )
     batch2 = SwapAttentionBatchContext(
         req_ids=("b",),
-        query_start_loc=torch.tensor([0, 1]),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
         num_scheduled_tokens=np.array([1]),
         num_computed_tokens=np.array([0]),
         prefill_lens=np.array([5]),
@@ -485,7 +480,6 @@ class TestPoolSizing:
         assert sizing.l1_tier_bytes > 0
         assert sizing.l2_tier_bytes > 0
         assert sizing.l3_tier_bytes > 0
-        assert sizing.l3_staging_bytes > 0
         assert sizing.target_workspace_bytes > 0
         assert sizing.cpu_transfer_lease_bytes == 0
         assert sizing.retention_scratch_bytes == 0
@@ -500,7 +494,6 @@ class TestPoolSizing:
             sizing.l1_tier_bytes
             + sizing.l2_tier_bytes
             + sizing.l3_tier_bytes
-            + sizing.l3_staging_bytes
         )
 
     def test_cpu_sync_moves_l3_to_pinned_and_adds_cpu_l2(self):
@@ -514,7 +507,6 @@ class TestPoolSizing:
             head_dim=16,
             dtype=torch.float16,
         )
-        assert sizing.l3_staging_bytes == 0
         assert sizing.cpu_l2_replica_bytes > 0
         assert sizing.cpu_pinned_pool_bytes > 0
         assert sizing.cpu_pinned_pool_bytes == (
@@ -540,7 +532,6 @@ class TestPoolSizing:
         )
         assert sizing.l2_tier_bytes == 0
         assert sizing.l3_tier_bytes == 0
-        assert sizing.l3_staging_bytes == 0
         assert sizing.gpu_compact_pool_bytes == sizing.l1_tier_bytes
 
     def test_exact_byte_arithmetic(self):
@@ -561,7 +552,6 @@ class TestPoolSizing:
         assert sizing.l1_tier_bytes == 1 * 4 * 4 * token_kv * 2
         assert sizing.l2_tier_bytes == 1 * 4 * 8 * token_kv * 2
         assert sizing.l3_tier_bytes == 1 * 4 * 12 * token_kv * 2
-        assert sizing.l3_staging_bytes == 4 * 2 * 12 * token_kv
         assert sizing.retention_scratch_bytes == 0
         assert sizing.cpu_transfer_lease_bytes == 0
 
@@ -616,13 +606,39 @@ class TestPoolInitialization:
         runtime.close()
         _assert_no_swapatt_threads()
 
-    def test_pool_bytes_include_staging_bridge(self):
+    def test_pool_bytes_have_no_staging_bridge(self):
         runtime = _allocated_runtime(
             l3_backend="gpu_sync", device=torch.device("cuda"),
         )
         pool_bytes = runtime.snapshot()["pool_bytes"]
-        assert "l3_staging" in pool_bytes
-        assert pool_bytes["l3_staging"] == runtime._pools["l3_staging"].numel() * 2
+        assert "l3_staging" not in pool_bytes
+        assert "l3_k" in pool_bytes
+        assert pool_bytes["l3_k"] == runtime._pools["l3_k"].numel() * 2
+
+    def test_memory_categories_sum_without_alias_double_count(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        try:
+            snapshot = runtime.snapshot()
+            tier = snapshot["tier_pool_bytes"]
+            lease = snapshot["cpu_transfer_lease_bytes"]
+            scratch = snapshot["retention_scratch_bytes"]
+            gpu = snapshot["gpu_compact_pool_bytes"]
+            pinned = snapshot["cpu_pinned_pool_bytes"]
+            # Scratch counted once (pinned side); its CUDA alias is a view of
+            # the same storage and must not appear in the GPU aggregate.
+            assert scratch == 2 * 8 * 128 * 2
+            # gpu_compact + cpu_pinned + seq_metadata == tier + lease + scratch
+            seq_metadata = tier - (gpu + pinned - lease - scratch)
+            assert seq_metadata >= 0
+            assert gpu + pinned + seq_metadata == tier + lease + scratch
+            assert pinned > 0 and gpu > 0
+        finally:
+            runtime.close()
+        _assert_no_swapatt_threads()
 
     def test_memory_matches_sizing(self):
         runtime = _allocated_runtime(

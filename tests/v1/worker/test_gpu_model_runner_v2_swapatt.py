@@ -4,6 +4,7 @@
 """Tests for SwapAttention integration in the V2 GPU Model Runner."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -698,8 +699,8 @@ class TestFinishRequests:
         assert not runner.swapatt_runtime.has_request("req_1")
 
 
-class TestAddRequestsStreaming:
-    def test_streaming_update_calls_runtime_remove(self):
+class TestValidateSwapAttNewRequest:
+    def _make_runner(self):
         vllm_config = _make_vllm_config()
         vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
         vllm_config.attention_config.swap_policy = "l1_only"
@@ -716,7 +717,7 @@ class TestAddRequestsStreaming:
         runner.req_states = SimpleNamespace(
             add_request=lambda req_id=None, prompt_len=None, all_token_ids=None,
             num_computed_tokens=None, max_tokens=None: None,
-            req_id_to_index={"req_stream": 0},
+            req_id_to_index={"req_new": 0},
             apply_staged_writes=lambda: None,
             remove_request=lambda req_id: 0,
         )
@@ -737,77 +738,124 @@ class TestAddRequestsStreaming:
         runner.prompt_logprobs_worker = None
         runner.is_last_pp_rank = False
         runner.pp_handler = None
+        return runner
 
-        runner.swapatt_runtime.add_request("req_stream")
+    def _valid_params(self):
+        from vllm import SamplingParams
 
-        new_req = SimpleNamespace(
-            req_id="req_stream",
+        return SamplingParams(temperature=0.0, n=1)
+
+    def _base_req(self, **overrides):
+        kwargs = dict(
+            req_id="req_new",
             prompt_token_ids=[1, 2, 3],
             prefill_token_ids=[1, 2, 3],
             num_computed_tokens=0,
             mm_features=None,
             block_ids=[],
             lora_request=None,
-            sampling_params=None,
+            sampling_params=self._valid_params(),
+            prompt_embeds=None,
+            structured_outputs=None,
         )
-        scheduler_output = SimpleNamespace(scheduled_new_reqs=[new_req])
+        kwargs.update(overrides)
+        return SimpleNamespace(**kwargs)
 
+    def test_valid_greedy_reaches_normal_insertion(self):
+        runner = self._make_runner()
+        new_req = self._base_req()
+        scheduler_output = SimpleNamespace(scheduled_new_reqs=[new_req])
         runner.add_requests(scheduler_output)
+        assert runner.swapatt_runtime.has_request("req_new")
 
-        assert runner.swapatt_runtime.has_request("req_stream")
+    def test_rejects_sampling_params_none(self):
+        runner = self._make_runner()
+        new_req = self._base_req(sampling_params=None)
+        with pytest.raises(ValueError, match="greedy output"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+        assert not runner.swapatt_runtime.has_request("req_new")
 
-    def test_streaming_no_duplicate_on_readd(self):
-        vllm_config = _make_vllm_config()
-        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-        vllm_config.attention_config.swap_policy = "l1_only"
+    def test_rejects_temperature_nonzero(self):
+        from vllm import SamplingParams
 
-        from vllm.v1.worker.gpu import model_runner as mrv2
-
-        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-        runner.dtype = torch.float16
-        runner.device = torch.device("cpu")
-        runner.vllm_config = vllm_config
-        runner.swapatt_runtime = SwapAttentionRuntime(
-            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        runner = self._make_runner()
+        new_req = self._base_req(
+            sampling_params=SamplingParams(temperature=0.7, n=1)
         )
-        runner.req_states = SimpleNamespace(
-            add_request=lambda req_id=None, prompt_len=None, all_token_ids=None,
-            num_computed_tokens=None, max_tokens=None: None,
-            req_id_to_index={"req_stream": 0},
-            apply_staged_writes=lambda: None,
-            remove_request=lambda req_id: 0,
-        )
-        runner.encoder_cache = None
-        runner.model_state = SimpleNamespace(
-            add_request=lambda *args, **kwargs: None,
-            apply_staged_writes=lambda: None,
-            remove_request=lambda req_id: True,
-        )
-        runner.block_tables = SimpleNamespace(
-            append_block_ids=lambda *args, **kwargs: None,
-        )
-        runner.lora_state = SimpleNamespace(
-            add_request=lambda *args, **kwargs: None,
-            remove_request=lambda req_id: True,
-        )
-        runner.sampler = None
-        runner.prompt_logprobs_worker = None
-        runner.is_last_pp_rank = False
-        runner.pp_handler = None
+        with pytest.raises(ValueError, match="greedy output"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
 
-        runner.swapatt_runtime.add_request("req_stream")
+    def test_rejects_n_greater_than_one(self):
+        from vllm import SamplingParams
 
+        runner = self._make_runner()
+        # SamplingParams forbids n>1 with greedy temperature 0.0, so use a
+        # non-greedy temperature that still violates the SwapAttention gate.
+        new_req = self._base_req(
+            sampling_params=SamplingParams(temperature=0.7, n=2)
+        )
+        with pytest.raises(ValueError, match="greedy output"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+
+    def test_rejects_structured_output(self):
+        runner = self._make_runner()
+        params = self._valid_params()
+        params.structured_outputs = MagicMock()
         new_req = SimpleNamespace(
-            req_id="req_stream",
-            prompt_token_ids=[1, 2, 3],
-            prefill_token_ids=[1, 2, 3],
+            req_id="req_new",
+            prompt_token_ids=[1],
+            prefill_token_ids=[1],
             num_computed_tokens=0,
             mm_features=None,
             block_ids=[],
             lora_request=None,
-            sampling_params=None,
+            sampling_params=params,
+            prompt_embeds=None,
         )
-        scheduler_output = SimpleNamespace(scheduled_new_reqs=[new_req])
+        with pytest.raises(ValueError, match="structured output"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+
+    def test_rejects_lora_request(self):
+        runner = self._make_runner()
+        lora = MagicMock()
+        new_req = self._base_req(lora_request=lora)
+        with pytest.raises(ValueError, match="LoRA"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+
+    def test_rejects_mm_features(self):
+        runner = self._make_runner()
+        new_req = self._base_req(mm_features=[MagicMock()])
+        with pytest.raises(ValueError, match="multimodal"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+
+    def test_rejects_prompt_embeds(self):
+        runner = self._make_runner()
+        new_req = self._base_req(prompt_embeds=torch.zeros(1, 4))
+        with pytest.raises(ValueError, match="token-ID"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+
+    def test_streaming_continuation_raises_before_state_removal(self):
+        """A request that already exists must fail closed; SwapAttention
+        never destroys and recreates compressed canonical state under the
+        same request ID."""
+        runner = self._make_runner()
+        runner.swapatt_runtime.add_request("req_stream")
+        runner.swapatt_runtime._layer_names = ["L0"]
+        runner.swapatt_runtime._layer_idx = {"L0": 0}
 
         called_remove = False
         orig_remove = runner._remove_request
@@ -819,11 +867,13 @@ class TestAddRequestsStreaming:
 
         runner._remove_request = tracking_remove
 
-        runner.add_requests(scheduler_output)
-
-        assert called_remove
+        new_req = self._base_req(req_id="req_stream")
+        with pytest.raises(RuntimeError, match="streaming continuation"):
+            runner.add_requests(
+                SimpleNamespace(scheduled_new_reqs=[new_req])
+            )
+        assert not called_remove
         assert runner.swapatt_runtime.has_request("req_stream")
-        assert len(runner.swapatt_runtime._req_id_to_slot) == 1
 
 
 class TestAbortStepWorker:
@@ -845,7 +895,7 @@ class TestAbortStepWorker:
 
         batch_ctx = SwapAttentionBatchContext(
             req_ids=("req_0",),
-            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            query_start_loc_np=np.array([0, 1], dtype=np.int32),
             num_scheduled_tokens=np.array([1], dtype=np.int32),
             num_computed_tokens=np.array([0], dtype=np.int32),
             prefill_lens=np.array([10], dtype=np.int32),
@@ -1037,6 +1087,106 @@ class TestCapacitySnapshot:
         assert "torch_max_allocated_bytes" in snap
         assert len(snap["kv_cache_groups"]) == 1
         assert snap["kv_cache_groups"][0]["layer_count"] == 1
+
+    def test_capacity_snapshot_pool_bytes_exact_arithmetic(self):
+        """pool_bytes entries must match exact per-buffer shapes and the
+        category aggregates must sum without double-counting aliases."""
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+        vllm_config.attention_config.swap_policy = "full"
+
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.model_memory_usage = 1000000
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            4, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
+
+        config = SwapAttentionConfig.from_vllm_config(vllm_config)
+        nlayers, cap = 1, 4
+        l1, l2, l3 = config.l1_budget, config.l2_budget, config.l3_budget
+        kv_heads, head_dim, elem = 2, 16, 2
+        runtime = runner.swapatt_runtime
+        runtime._layer_names = ["L0"]
+        runtime._layer_idx = {"L0": 0}
+        runtime._q_heads, runtime._kv_heads, runtime._head_dim = 4, 2, 16
+        runtime._dtype = torch.float16
+        runtime._pools = {
+            "l1_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
+            "l1_start": torch.zeros(nlayers, cap, dtype=torch.int32),
+            "l1_seq": torch.zeros(nlayers, cap, l1, dtype=torch.int64),
+            "l1_k": torch.zeros(nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l1_v": torch.zeros(nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l2_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
+            "l2_seq": torch.zeros(nlayers, cap, l2, dtype=torch.int64),
+            "l2_k": torch.zeros(nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l2_v": torch.zeros(nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l3_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
+            "l3_seq": torch.zeros(nlayers, cap, l3, dtype=torch.int64),
+            "l3_k": torch.zeros(nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l3_v": torch.zeros(nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+        }
+        from vllm.v1.attention.backends.swap_attn.partial_attention import (
+            KvSpan,
+        )
+        from vllm.v1.attention.backends.swap_attn.runtime import (
+            SwapAttentionLayerState,
+        )
+
+        runtime._layer_states = [
+            [
+                SwapAttentionLayerState(
+                    l1_span=KvSpan(
+                        runtime._pools["l1_k"][0, slot],
+                        runtime._pools["l1_v"][0, slot],
+                    ),
+                    l2_span=KvSpan(
+                        runtime._pools["l2_k"][0, slot],
+                        runtime._pools["l2_v"][0, slot],
+                    ),
+                    l3_span=KvSpan(
+                        runtime._pools["l3_k"][0, slot],
+                        runtime._pools["l3_v"][0, slot],
+                    ),
+                )
+                for slot in range(cap)
+            ]
+        ]
+        runner._contract = None
+        runner._cpu_executor = None
+        runner._target_workspace = None
+        runner._retention_scratch = None
+        runner._retention_scratch_alias = None
+        runner.kv_cache_config = SimpleNamespace(
+            kv_cache_tensors=[],
+            num_blocks=0,
+            kv_cache_groups=[],
+        )
+
+        snap = runner.get_swap_attention_capacity_snapshot()
+        swap = snap["swap_attention"]
+        pool_bytes = swap["pool_bytes"]
+        token_kv = kv_heads * head_dim * elem
+        assert pool_bytes["l1_k"] == nlayers * cap * l1 * token_kv
+        assert pool_bytes["l2_k"] == nlayers * cap * l2 * token_kv
+        assert pool_bytes["l3_k"] == nlayers * cap * l3 * token_kv
+        assert pool_bytes["l1_seq"] == nlayers * cap * l1 * 8
+        assert pool_bytes["l3_fill"] == nlayers * cap * 4
+        assert "l3_staging" not in pool_bytes
+        # GPU aggregate equals the CUDA tier bytes with no alias/staging.
+        assert snap["compact_gpu_bytes"] == swap["gpu_compact_pool_bytes"]
+        assert swap["gpu_compact_pool_bytes"] == (
+            pool_bytes["l1_k"]
+            + pool_bytes["l1_v"]
+            + pool_bytes["l2_k"]
+            + pool_bytes["l2_v"]
+            + pool_bytes["l3_k"]
+            + pool_bytes["l3_v"]
+        )
 
     def test_capacity_snapshot_swap_attention_none(self):
         vllm_config = _make_vllm_config()

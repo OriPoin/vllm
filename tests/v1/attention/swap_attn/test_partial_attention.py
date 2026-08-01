@@ -834,3 +834,346 @@ def test_reference_oracle_not_imported_by_production():
                         production_imports.add(alias.name)
     if reference_fp32_partial_attention.__module__ in production_imports:
         raise AssertionError("reference partial attention imported by production")
+
+
+# ---------------------------------------------------------------------------
+# Task 6 Step 1: exact `_target_partial_attention()` segmented outputs
+# ---------------------------------------------------------------------------
+
+
+def _make_target_impl(monkeypatch):
+    """A SwapAttentionImpl instance with Qwen3-0.6B Q/KV/head dims."""
+    from vllm.v1.attention.backends.swap_attn.impl import SwapAttentionImpl
+
+    impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+    impl.scale = 128**-0.5
+    impl.num_heads = 16
+    impl.num_kv_heads = 8
+    return impl
+
+
+def _make_target_runtime(backend: str, l1: int, l2: int, l3: int):
+    """Build an allocated runtime with known tier budgets on CUDA."""
+    from vllm.v1.attention.backends.swap_attn.config import (
+        SwapAttentionConfig,
+    )
+    from vllm.v1.attention.backends.swap_attn.model_contract import (
+        Qwen3ModelContract,
+    )
+    from vllm.v1.attention.backends.swap_attn.runtime import (
+        SwapAttentionRuntime,
+    )
+
+    config = SwapAttentionConfig(
+        policy="full",
+        l1_budget=l1,
+        l2_budget=l2,
+        l3_budget=l3,
+        num_sink_tokens=2,
+        l3_backend=backend,
+    )
+    config.validate()
+    runtime = SwapAttentionRuntime(2, config, metrics_enabled=True)
+    topology = None
+    if backend == "cpu_sync":
+        from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+            CpuTopology,
+        )
+
+        topology = CpuTopology(
+            requested_threads=1,
+            resolved_threads=1,
+            resolved_cpu_ids=(0,),
+            gpu_pci_bus_id="0000:01:00.0",
+            gpu_numa_node=0,
+            affinity_pinned=True,
+            warnings=(),
+            fallback_kind="none",
+        )
+    contract = Qwen3ModelContract(
+        model_path="/fake/Model/Qwen3-0.6B",
+        config_sha256="0" * 64,
+        resolved_config=(
+            ("num_hidden_layers", 28),
+            ("num_attention_heads", 16),
+            ("num_key_value_heads", 8),
+            ("head_dim", 128),
+        ),
+        projection_shapes=(),
+    )
+    runtime.initialize_pool(
+        contract=contract,
+        active_layers=["layer_0"],
+        q_heads=16,
+        kv_heads=8,
+        head_dim=128,
+        dtype=torch.float16,
+        device=torch.device("cuda"),
+        cpu_topology=topology,
+    )
+    return runtime
+
+
+def _fill_tier_known(
+    runtime, req_id, layer_name, l1_count, l2_count, l3_count, marker
+):
+    """Fill L1/L2/L3 (and the CPU L2 replica) with row-distinct values."""
+    slot, li = runtime._resolve(req_id, layer_name)
+    kv_heads, head_dim = 8, 128
+    for pool_name, count in (
+        ("l1_k", l1_count),
+        ("l2_k", l2_count),
+        ("l3_k", l3_count),
+    ):
+        if pool_name not in runtime._pools:
+            continue
+        pool = runtime._pools[pool_name][li, slot]
+        for row in range(count):
+            value = marker + (row + 1) * 0.01
+            pool[row].fill_(value)
+    if "cpu_l2_k" in runtime._pools:
+        canonical = runtime._pools["cpu_l2_k"][li, slot]
+        for row in range(l2_count):
+            canonical[row].fill_(marker + (row + 1) * 0.01)
+    runtime.set_l1_fill(req_id, layer_name, l1_count)
+    runtime.set_l2_fill(req_id, layer_name, l2_count)
+    runtime.set_l3_fill(req_id, layer_name, l3_count)
+    runtime.set_l1_start(req_id, layer_name, 0)
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["gpu_sync", "cpu_sync"])
+def test_target_partial_attention_matches_union_oracle(backend):
+    l1, l2, l3 = 4, 8, 12
+    runtime = _make_target_runtime(backend, l1, l2, l3)
+    try:
+        runtime.add_request("r")
+        layer_name = "layer_0"
+        _fill_tier_known(runtime, "r", layer_name, 4, 8, 12, marker=1.0)
+        state = runtime.require_layer_state("r", layer_name)
+
+        impl = _make_target_impl(None)
+        generator = torch.Generator(device="cuda").manual_seed(17)
+        query_block = torch.randn(
+            1, 16, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        key_block = torch.randn(
+            1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        value_block = torch.randn_like(key_block)
+        output_block = torch.zeros(
+            1, 16, 128, dtype=torch.float16, device="cuda"
+        )
+
+        impl._target_partial_attention(
+            runtime, state, "r", layer_name,
+            query_block, key_block, value_block, output_block,
+        )
+        torch.cuda.synchronize()
+
+        # Independent full-FP32 union oracle in chronological order:
+        # L2 (oldest) -> L3 -> L1 -> current block.
+        union_k = torch.cat(
+            [
+                state.l2_span.keys[:8].float(),
+                state.l3_span.keys[:12].float().cuda(),
+                state.l1_span.keys[:4].float(),
+                key_block.float(),
+            ],
+            dim=0,
+        )
+        union_v = torch.cat(
+            [
+                state.l2_span.values[:8].float(),
+                state.l3_span.values[:12].float().cuda(),
+                state.l1_span.values[:4].float(),
+                value_block.float(),
+            ],
+            dim=0,
+        )
+        oracle_out, _ = _oracle(
+            query_block, union_k, union_v, 2, 128**-0.5, causal=False
+        )
+        torch.testing.assert_close(
+            output_block, oracle_out.half(), atol=2e-3, rtol=2e-3
+        )
+    finally:
+        runtime.close()
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["gpu_sync", "cpu_sync"])
+def test_target_partial_attention_l3_empty(backend):
+    l1, l2, l3 = 4, 8, 12
+    runtime = _make_target_runtime(backend, l1, l2, l3)
+    try:
+        runtime.add_request("r")
+        layer_name = "layer_0"
+        _fill_tier_known(runtime, "r", layer_name, 3, 5, 0, marker=2.0)
+        state = runtime.require_layer_state("r", layer_name)
+
+        impl = _make_target_impl(None)
+        generator = torch.Generator(device="cuda").manual_seed(23)
+        query_block = torch.randn(
+            1, 16, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        key_block = torch.randn(
+            1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        value_block = torch.randn_like(key_block)
+        output_block = torch.zeros(
+            1, 16, 128, dtype=torch.float16, device="cuda"
+        )
+
+        impl._target_partial_attention(
+            runtime, state, "r", layer_name,
+            query_block, key_block, value_block, output_block,
+        )
+        torch.cuda.synchronize()
+
+        # L3 is empty here, so the chronological union is L2 -> L1 -> block.
+        union_k = torch.cat(
+            [
+                state.l2_span.keys[:5].float(),
+                state.l1_span.keys[:3].float(),
+                key_block.float(),
+            ],
+            dim=0,
+        )
+        union_v = torch.cat(
+            [
+                state.l2_span.values[:5].float(),
+                state.l1_span.values[:3].float(),
+                value_block.float(),
+            ],
+            dim=0,
+        )
+        oracle_out, _ = _oracle(
+            query_block, union_k, union_v, 2, 128**-0.5, causal=False
+        )
+        torch.testing.assert_close(
+            output_block, oracle_out.half(), atol=2e-3, rtol=2e-3
+        )
+    finally:
+        runtime.close()
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["gpu_sync", "cpu_sync"])
+def test_target_partial_attention_l2_partially_filled(backend):
+    l1, l2, l3 = 4, 8, 12
+    runtime = _make_target_runtime(backend, l1, l2, l3)
+    try:
+        runtime.add_request("r")
+        layer_name = "layer_0"
+        # L2 partially filled (3 < 8), L3 non-empty.
+        _fill_tier_known(runtime, "r", layer_name, 4, 3, 6, marker=3.0)
+        state = runtime.require_layer_state("r", layer_name)
+
+        impl = _make_target_impl(None)
+        generator = torch.Generator(device="cuda").manual_seed(29)
+        query_block = torch.randn(
+            1, 16, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        key_block = torch.randn(
+            1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        value_block = torch.randn_like(key_block)
+        output_block = torch.zeros(
+            1, 16, 128, dtype=torch.float16, device="cuda"
+        )
+
+        impl._target_partial_attention(
+            runtime, state, "r", layer_name,
+            query_block, key_block, value_block, output_block,
+        )
+        torch.cuda.synchronize()
+
+        # L2 partially filled (3 rows), L3 has 6 rows: union is
+        # L2 -> L3 -> L1 -> block in chronological order.
+        union_k = torch.cat(
+            [
+                state.l2_span.keys[:3].float(),
+                state.l3_span.keys[:6].float().cuda(),
+                state.l1_span.keys[:4].float(),
+                key_block.float(),
+            ],
+            dim=0,
+        )
+        union_v = torch.cat(
+            [
+                state.l2_span.values[:3].float(),
+                state.l3_span.values[:6].float().cuda(),
+                state.l1_span.values[:4].float(),
+                value_block.float(),
+            ],
+            dim=0,
+        )
+        oracle_out, _ = _oracle(
+            query_block, union_k, union_v, 2, 128**-0.5, causal=False
+        )
+        torch.testing.assert_close(
+            output_block, oracle_out.half(), atol=2e-3, rtol=2e-3
+        )
+    finally:
+        runtime.close()
+
+
+def test_impl_ast_rejects_legacy_attention_helpers():
+    """AST gate: impl.py must not import or call legacy dense helpers."""
+    impl_path = Path(vllm.__file__).parent / (
+        "v1/attention/backends/swap_attn/impl.py"
+    )
+    tree = ast.parse(impl_path.read_text(encoding="utf-8"))
+    forbidden = {
+        "dense_decode_attention",
+        "score_keys",
+        "select_with_sink",
+        "complement_indices",
+        "gather_paged_kv",
+    }
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
+    present = sorted(forbidden & used)
+    assert not present, f"impl.py still references legacy helpers: {present}"
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["gpu_sync", "cpu_sync"])
+def test_target_partial_attention_k4_rows(backend):
+    """K=4 gate: the exact split helper supports four target rows."""
+    l1, l2, l3 = 4, 8, 12
+    runtime = _make_target_runtime(backend, l1, l2, l3)
+    try:
+        runtime.add_request("r")
+        layer_name = "layer_0"
+        _fill_tier_known(runtime, "r", layer_name, 4, 8, 12, marker=4.0)
+        state = runtime.require_layer_state("r", layer_name)
+
+        impl = _make_target_impl(None)
+        generator = torch.Generator(device="cuda").manual_seed(41)
+        query_block = torch.randn(
+            4, 16, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        key_block = torch.randn(
+            4, 8, 128, generator=generator, device="cuda", dtype=torch.float16
+        )
+        value_block = torch.randn_like(key_block)
+        output_block = torch.zeros(
+            4, 16, 128, dtype=torch.float16, device="cuda"
+        )
+
+        impl._target_partial_attention(
+            runtime, state, "r", layer_name,
+            query_block, key_block, value_block, output_block,
+        )
+        torch.cuda.synchronize()
+        assert output_block.shape == (4, 16, 128)
+        assert torch.isfinite(output_block).all()
+        assert not torch.allclose(output_block, torch.zeros_like(output_block))
+    finally:
+        runtime.close()

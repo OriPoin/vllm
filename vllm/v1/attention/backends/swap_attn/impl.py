@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SwapAttention passthrough implementation skeleton."""
+"""SwapAttention exact synchronous target attention implementation.
+
+Task 6 replaces the legacy dense-attention compact decode with an exact
+split-target path: canonical L1/L2/L3 tiers plus the current paged block are
+turned into disjoint partial states, merged through the target workspace, and
+cast once into the FP16 output. Sync backends bootstrap exact coverage from
+paged history with an age partition (Subproject A scaffolding; Subproject B
+owns score-driven bounded retention).
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm.v1.attention.backend import AttentionLayer
@@ -54,269 +63,367 @@ class SwapAttentionImpl(TritonAttentionImpl):
             layer_idx, num_layers
         )
 
-    def _append_l1(
+    # ------------------------------------------------------------------
+    # Exact split target attention
+    # ------------------------------------------------------------------
+
+    def _target_partial_attention(
         self,
         runtime: SwapAttentionRuntime,
         state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
-        new_k: torch.Tensor,
-        new_v: torch.Tensor,
-        token_sequence: int = -1,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        fill = runtime.get_l1_fill(req_id, layer_name)
-        capacity = runtime._config.l1_budget
-        merged_k = torch.cat((state.l1_k[:fill], new_k.unsqueeze(0)), dim=0)
-        merged_v = torch.cat((state.l1_v[:fill], new_v.unsqueeze(0)), dim=0)
-        overflow = max(0, merged_k.shape[0] - capacity)
-        evicted_k = merged_k[:overflow] if overflow else None
-        evicted_v = merged_v[:overflow] if overflow else None
-        kept_k = merged_k[overflow:]
-        kept_v = merged_v[overflow:]
-        state.l1_k[: kept_k.shape[0]].copy_(kept_k)
-        state.l1_v[: kept_v.shape[0]].copy_(kept_v)
-        runtime.set_l1_fill(req_id, layer_name, kept_k.shape[0])
-
-        evicted_seq: torch.Tensor | None = None
-        cpu_l3 = runtime._config.uses_cpu_l3
-        if cpu_l3 and "l1_seq" in runtime._pools:
-            slot, layer_idx = runtime._resolve(req_id, layer_name)
-            l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
-            if token_sequence >= 0:
-                merged_seq = torch.cat((
-                    l1_seq[:fill],
-                    torch.tensor([token_sequence], dtype=torch.int64),
-                ), dim=0)
-                if overflow:
-                    evicted_seq = merged_seq[:overflow].clone()
-                kept_seq = merged_seq[overflow:]
-                l1_seq[: kept_seq.shape[0]].copy_(kept_seq)
-                l1_seq[kept_seq.shape[0]:] = 0
-
-        return evicted_k, evicted_v, evicted_seq
-
-    def _update_l2_from_eviction(
-        self,
-        runtime: SwapAttentionRuntime,
-        state: SwapAttentionLayerState,
-        req_id: str,
-        layer_name: str,
-        query: torch.Tensor,
-        evicted_k: torch.Tensor,
-        evicted_v: torch.Tensor,
+        query_block: torch.Tensor,
+        key_block: torch.Tensor,
+        value_block: torch.Tensor,
+        output_block: torch.Tensor,
     ) -> None:
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            complement_indices,
-            score_keys,
-            select_with_sink,
+        from vllm.v1.attention.backends.swap_attn.partial_attention import (
+            cuda_partial_attention_into,
+            empty_partial_state_,
+            merge_target_states_into,
         )
 
         num_kv_groups = self.num_heads // self.num_kv_heads
-        l2_fill = runtime.get_l2_fill(req_id, layer_name)
-        l2_budget = runtime._config.l2_budget
-
-        if l2_fill == 0:
-            n = min(evicted_k.shape[0], l2_budget)
-            state.l2_k[:n] = evicted_k[:n]
-            state.l2_v[:n] = evicted_v[:n]
-            runtime.set_l2_fill(req_id, layer_name, n)
-            return
-
-        l2_k_valid = state.l2_k[:l2_fill]
-        l2_v_valid = state.l2_v[:l2_fill]
-        pool_k = torch.cat([l2_k_valid, evicted_k], dim=0)
-        pool_v = torch.cat([l2_v_valid, evicted_v], dim=0)
-
-        if pool_k.shape[0] <= l2_budget:
-            state.l2_k[: pool_k.shape[0]] = pool_k
-            state.l2_v[: pool_v.shape[0]] = pool_v
-            runtime.set_l2_fill(req_id, layer_name, pool_k.shape[0])
-            return
-
-        scores = score_keys(
-            query.unsqueeze(0), pool_k, num_kv_groups, self.scale
-        )
-        sink_count = min(
-            runtime._config.num_sink_tokens if runtime._config.uses_sink else 0,
-            l2_k_valid.shape[0],
-        )
-        keep = select_with_sink(scores, l2_budget, sink_count)
-        displaced = complement_indices(pool_k.shape[0], keep, pool_k.device)
-
-        state.l2_k[: keep.shape[0]] = pool_k[keep]
-        state.l2_v[: keep.shape[0]] = pool_v[keep]
-        runtime.set_l2_fill(req_id, layer_name, keep.shape[0])
-
-        if runtime._config.uses_l3 and displaced.numel() > 0 and not runtime._config.uses_cpu_l3:
-            self._append_l3(
-                runtime, state, req_id, layer_name,
-                query, pool_k[displaced], pool_v[displaced],
+        states = runtime.acquire_target_states(query_block.shape[0])
+        try:
+            state.l2_span.fill = (
+                runtime.get_l2_fill(req_id, layer_name)
+                if runtime.config.uses_l2
+                else 0
             )
-
-    def _append_l3(
-        self,
-        runtime: SwapAttentionRuntime,
-        state: SwapAttentionLayerState,
-        req_id: str,
-        layer_name: str,
-        query: torch.Tensor,
-        keys: torch.Tensor,
-        values: torch.Tensor,
-    ) -> None:
-        from vllm.v1.attention.backends.swap_attn.ops import score_keys
-
-        l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
-        l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
-        l3_fill = runtime.get_l3_fill(req_id, layer_name)
-        l3_budget = runtime._config.l3_budget
-        num_kv_groups = self.num_heads // self.num_kv_heads
-
-        if l3_fill == 0:
-            n = min(keys.shape[0], l3_budget)
-            l3_pinned_k[:n].copy_(keys[:n], non_blocking=False)
-            l3_pinned_v[:n].copy_(values[:n], non_blocking=False)
-            runtime.set_l3_fill(req_id, layer_name, n)
-            return
-
-        staging = runtime._pools["l3_staging"]
-        slot = runtime._req_id_to_slot[req_id][0]
-        staging[slot, 0, :l3_fill].copy_(l3_pinned_k[:l3_fill], non_blocking=False)
-        staging[slot, 1, :l3_fill].copy_(l3_pinned_v[:l3_fill], non_blocking=False)
-        existing_k = staging[slot, 0, :l3_fill]
-        existing_v = staging[slot, 1, :l3_fill]
-
-        pool_k = torch.cat([existing_k, keys], dim=0)
-        pool_v = torch.cat([existing_v, values], dim=0)
-
-        if pool_k.shape[0] <= l3_budget:
-            l3_pinned_k[: pool_k.shape[0]].copy_(pool_k, non_blocking=False)
-            l3_pinned_v[: pool_v.shape[0]].copy_(pool_v, non_blocking=False)
-            runtime.set_l3_fill(req_id, layer_name, pool_k.shape[0])
-            return
-
-        keep_n = min(l3_budget, pool_k.shape[0])
-        scores = score_keys(
-            query.unsqueeze(0), pool_k, num_kv_groups, self.scale
-        )
-        _, top = torch.topk(scores, k=keep_n)
-
-        l3_pinned_k[:keep_n].copy_(pool_k[top], non_blocking=False)
-        l3_pinned_v[:keep_n].copy_(pool_v[top], non_blocking=False)
-        runtime.set_l3_fill(req_id, layer_name, keep_n)
-
-    def _rebalance_gpu_sync(
-        self,
-        runtime: SwapAttentionRuntime,
-        state: SwapAttentionLayerState,
-        req_id: str,
-        layer_name: str,
-        query: torch.Tensor,
-        l1_fill: int,
-        l2_fill: int,
-        num_kv_groups: int,
-        layer_config,
-    ) -> int:
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            complement_indices,
-            score_keys,
-            select_with_sink,
-        )
-
-        runtime.increment_counter("l3_score_checks")
-        l3_fill = runtime.get_l3_fill(req_id, layer_name)
-
-        l2_k_valid = state.l2_k[:l2_fill] if l2_fill > 0 else state.l2_k[:0]
-        l2_v_valid = state.l2_v[:l2_fill] if l2_fill > 0 else state.l2_v[:0]
-
-        if l3_fill > 0:
-            slot = runtime._req_id_to_slot[req_id][0]
-            l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
-            l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
-            staging = runtime._pools["l3_staging"]
-            l3_elem_bytes = l3_pinned_k.element_size()
-            l3_token_bytes = (
-                l3_pinned_k.shape[-2]
-                * l3_pinned_k.shape[-1]
-                * l3_elem_bytes
-            )
-            staging[slot, 0, :l3_fill].copy_(
-                l3_pinned_k[:l3_fill], non_blocking=False
-            )
-            staging[slot, 1, :l3_fill].copy_(
-                l3_pinned_v[:l3_fill], non_blocking=False
-            )
-            runtime.increment_counter("l3_h2d_bytes", l3_fill * l3_token_bytes * 2)
-            l3_staging_k = staging[slot, 0]
-            l3_staging_v = staging[slot, 1]
-
-            l2_sc = (
-                score_keys(
-                    query.unsqueeze(0), l2_k_valid, num_kv_groups, self.scale
+            state.l1_span.fill = runtime.get_l1_fill(req_id, layer_name)
+            state.l1_span.start = runtime.get_l1_start(req_id, layer_name)
+            if state.l2_span.fill + state.l1_span.fill == 0:
+                empty_partial_state_(states.hot)
+            else:
+                cuda_partial_attention_into(
+                    query_block,
+                    state.l2_span,
+                    state.l1_span,
+                    states.hot,
+                    num_kv_groups,
+                    self.scale,
+                    runtime.target_workspace.max_kv_rows,
+                    causal=False,
                 )
-                if l2_fill > 0
-                else torch.empty(0, device=query.device)
-            )
-            l3_sc = score_keys(
-                query.unsqueeze(0),
-                l3_staging_k[:l3_fill],
+
+            state.block_span.keys = key_block
+            state.block_span.values = value_block
+            state.block_span.fill = key_block.shape[0]
+            state.block_span.start = 0
+            cuda_partial_attention_into(
+                query_block,
+                state.block_span,
+                None,
+                states.block,
                 num_kv_groups,
                 self.scale,
+                runtime.target_workspace.max_kv_rows,
+                causal=True,
             )
 
-            sink_n = layer_config.num_sink_tokens
-            competitive_l2 = (
-                l2_sc[sink_n:] if l2_sc.numel() > sink_n else l2_sc
+            l3_fill = (
+                runtime.get_l3_fill(req_id, layer_name)
+                if runtime.config.uses_l3
+                else 0
             )
-            if (
-                competitive_l2.numel() > 0
-                and l3_sc.numel() > 0
-                and l3_sc.max() > competitive_l2.min()
-            ):
-                runtime.increment_counter("l3_triggered_rebalances")
-                pool_k = torch.cat(
-                    [l2_k_valid, l3_staging_k[:l3_fill]], dim=0
+            if l3_fill == 0:
+                empty_partial_state_(states.cold)
+            elif runtime.config.l3_backend == "gpu_sync":
+                state.l3_span.fill = l3_fill
+                cuda_partial_attention_into(
+                    query_block,
+                    state.l3_span,
+                    None,
+                    states.cold,
+                    num_kv_groups,
+                    self.scale,
+                    runtime.target_workspace.max_kv_rows,
+                    causal=False,
                 )
-                pool_v = torch.cat(
-                    [l2_v_valid, l3_staging_v[:l3_fill]], dim=0
-                )
-                pool_s = torch.cat([l2_sc, l3_sc], dim=0)
-
-                keep = select_with_sink(
-                    pool_s, layer_config.l2_budget, sink_n
-                )
-                displaced = complement_indices(
-                    pool_k.shape[0], keep, pool_k.device
+            else:
+                runtime.compute_cpu_l3_partial_into(
+                    req_id, layer_name, query_block, states.cold
                 )
 
-                new_l2_n = keep.shape[0]
-                state.l2_k[:new_l2_n] = pool_k[keep]
-                state.l2_v[:new_l2_n] = pool_v[keep]
-                runtime.set_l2_fill(req_id, layer_name, new_l2_n)
-                l2_fill = new_l2_n
+            merge_target_states_into(output_block, states)
+        finally:
+            runtime.release_target_states()
 
-                l3_rem_k = pool_k[displaced]
-                l3_rem_v = pool_v[displaced]
-                l3_rem_s = pool_s[displaced]
-                if l3_rem_k.shape[0] > layer_config.l3_budget:
-                    _, top = torch.topk(
-                        l3_rem_s, k=layer_config.l3_budget
-                    )
-                    l3_rem_k = l3_rem_k[top]
-                    l3_rem_v = l3_rem_v[top]
+    def _bootstrap_sync_exact_coverage(
+        self,
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
+        req_id: str,
+        layer_name: str,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        num_history: int,
+        block_size: int,
+    ) -> None:
+        """Bootstrap exact tier coverage from paged prompt history.
 
-                l3_new_n = l3_rem_k.shape[0]
-                l3_pinned_k[:l3_new_n].copy_(
-                    l3_rem_k, non_blocking=False
+        Age partition (Subproject A scaffolding): the earliest
+        ``l2_count`` rows go to L2, the following ``l3_count`` rows to L3,
+        and the final ``l1_count`` rows to L1. Every retained row appears
+        exactly once; sequence metadata is assigned in ascending absolute
+        order with ``l1_start = 0``.
+        """
+        from vllm.v1.attention.backends.swap_attn.ops import (
+            copy_paged_range_to_gpu,
+        )
+
+        config = runtime._config
+        total_capacity = (
+            config.l1_budget
+            + (config.l2_budget if config.uses_l2 else 0)
+            + (config.l3_budget if config.uses_l3 else 0)
+        )
+        if num_history > total_capacity:
+            raise RuntimeError(
+                "bounded retention is not implemented until Subproject B"
+            )
+        l1_count = min(config.l1_budget, num_history)
+        prefix_count = num_history - l1_count
+        l2_count = min(config.l2_budget, prefix_count) if config.uses_l2 else 0
+        l3_count = prefix_count - l2_count
+
+        slot, layer_idx = runtime._resolve(req_id, layer_name)
+        cpu_l3 = config.uses_cpu_l3
+        kv_heads = runtime._kv_heads
+        head_dim = runtime._head_dim
+        row_bytes = kv_heads * head_dim * 2 * 2
+
+        def _gpu_range(start: int, count: int, k_dest, v_dest) -> None:
+            if count <= 0:
+                return
+            copy_paged_range_to_gpu(
+                kv_cache, block_table, start, count, k_dest, v_dest
+            )
+
+        if cpu_l3:
+            scratch = runtime._retention_scratch
+            alias = runtime._retention_scratch_alias
+            canonical_l2_k = runtime._pools["cpu_l2_k"][layer_idx, slot]
+            canonical_l2_v = runtime._pools["cpu_l2_v"][layer_idx, slot]
+            l3_k = runtime._pools["l3_k"][layer_idx, slot]
+            l3_v = runtime._pools["l3_v"][layer_idx, slot]
+            for i in range(l2_count):
+                copy_paged_range_to_gpu(
+                    kv_cache, block_table, i, 1,
+                    alias[0:1], alias[1:2],
                 )
-                l3_pinned_v[:l3_new_n].copy_(
-                    l3_rem_v, non_blocking=False
+                torch.cuda.synchronize()
+                canonical_l2_k[i].copy_(scratch[0, :kv_heads, :head_dim])
+                canonical_l2_v[i].copy_(scratch[1, :kv_heads, :head_dim])
+            if l2_count > 0:
+                state.l2_span.keys[:l2_count].copy_(
+                    canonical_l2_k[:l2_count]
+                )
+                state.l2_span.values[:l2_count].copy_(
+                    canonical_l2_v[:l2_count]
                 )
                 runtime.increment_counter(
-                    "l3_d2h_bytes", l3_new_n * l3_token_bytes * 2
+                    "l2_replica_h2d_bytes", l2_count * row_bytes
                 )
-                runtime.set_l3_fill(req_id, layer_name, l3_new_n)
+            for i in range(l3_count):
+                copy_paged_range_to_gpu(
+                    kv_cache, block_table, l2_count + i, 1,
+                    alias[0:1], alias[1:2],
+                )
+                torch.cuda.synchronize()
+                l3_k[i].copy_(scratch[0, :kv_heads, :head_dim])
+                l3_v[i].copy_(scratch[1, :kv_heads, :head_dim])
+                runtime.increment_counter("l3_ingest_d2h_bytes", row_bytes)
+        else:
+            _gpu_range(0, l2_count, state.l2_span.keys, state.l2_span.values)
+            if l3_count > 0:
+                _gpu_range(
+                    l2_count, l3_count,
+                    runtime._pools["l3_k"][layer_idx, slot],
+                    runtime._pools["l3_v"][layer_idx, slot],
+                )
+        _gpu_range(
+            num_history - l1_count, l1_count,
+            state.l1_span.keys, state.l1_span.values,
+        )
 
-        return l2_fill
+        l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
+        if l1_count > 0:
+            l1_seq[:l1_count].copy_(
+                torch.arange(
+                    num_history - l1_count, num_history, dtype=torch.int64
+                )
+            )
+        if l1_count < l1_seq.shape[0]:
+            l1_seq[l1_count:] = 0
+        if config.uses_l2:
+            l2_seq = runtime._pools["l2_seq"][layer_idx, slot]
+            if l2_count > 0:
+                l2_seq[:l2_count].copy_(
+                    torch.arange(l2_count, dtype=torch.int64)
+                )
+            if l2_count < l2_seq.shape[0]:
+                l2_seq[l2_count:] = 0
+        if config.uses_l3:
+            l3_seq = runtime._pools["l3_seq"][layer_idx, slot]
+            if l3_count > 0:
+                l3_seq[:l3_count].copy_(
+                    torch.arange(
+                        l2_count, l2_count + l3_count, dtype=torch.int64
+                    )
+                )
+            if l3_count < l3_seq.shape[0]:
+                l3_seq[l3_count:] = 0
+        if cpu_l3:
+            cpu_l2_seq = runtime._pools["cpu_l2_seq"][layer_idx, slot]
+            if l2_count > 0:
+                cpu_l2_seq[:l2_count].copy_(
+                    torch.arange(l2_count, dtype=torch.int64)
+                )
+            if l2_count < cpu_l2_seq.shape[0]:
+                cpu_l2_seq[l2_count:] = 0
+
+        runtime.set_l1_fill(req_id, layer_name, l1_count)
+        runtime.set_l1_start(req_id, layer_name, 0)
+        if config.uses_l2:
+            runtime.set_l2_fill(req_id, layer_name, l2_count)
+        if config.uses_l3:
+            runtime.set_l3_fill(req_id, layer_name, l3_count)
+
+    def _commit_sync_input_to_tiers(
+        self,
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
+        req_id: str,
+        layer_name: str,
+        key_row: torch.Tensor,
+        value_row: torch.Tensor,
+        token_sequence: int,
+    ) -> None:
+        """Append the current token into circular L1, displacing its oldest row.
+
+        When L1 is full, the chronological oldest L1 row is appended to L2
+        while L2 has free capacity, otherwise to L3. Existing L2/L3 rows are
+        append-only; both ``l2_span.start`` and ``l3_span.start`` remain
+        zero. CPU destinations use the one-row scratch and publish a changed
+        L2 replica row only when the destination is L2. If no configured tier
+        has a free row, the call fails before any copy or metadata change.
+        """
+        from vllm.v1.attention.backends.swap_attn.ops import (
+            copy_ring_row_to_transfer_scratch,
+        )
+
+        config = runtime._config
+        l1_budget = config.l1_budget
+        l1_fill = runtime.get_l1_fill(req_id, layer_name)
+        l1_start = runtime.get_l1_start(req_id, layer_name)
+        l2_fill = runtime.get_l2_fill(req_id, layer_name) if config.uses_l2 else 0
+        l3_fill = runtime.get_l3_fill(req_id, layer_name) if config.uses_l3 else 0
+        slot, layer_idx = runtime._resolve(req_id, layer_name)
+        kv_heads = runtime._kv_heads
+        head_dim = runtime._head_dim
+        row_bytes = kv_heads * head_dim * 2 * 2
+
+        if l1_fill < l1_budget:
+            physical = (l1_start + l1_fill) % l1_budget
+            state.l1_span.keys[physical].copy_(key_row)
+            state.l1_span.values[physical].copy_(value_row)
+            l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
+            l1_seq[physical] = token_sequence
+            runtime.set_l1_fill(req_id, layer_name, l1_fill + 1)
+            return
+
+        dest: str | None = None
+        if config.uses_l2 and l2_fill < config.l2_budget:
+            dest = "l2"
+        elif config.uses_l3 and l3_fill < config.l3_budget:
+            dest = "l3"
+        if dest is None:
+            raise RuntimeError(
+                "bounded retention is not implemented until Subproject B"
+            )
+
+        oldest_physical = l1_start
+        l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
+        displaced_seq = int(l1_seq[oldest_physical].item())
+
+        def _gpu_row_dest(k_pool: torch.Tensor, v_pool: torch.Tensor, fill: int):
+            k_pool[fill].copy_(state.l1_span.keys[oldest_physical])
+            v_pool[fill].copy_(state.l1_span.values[oldest_physical])
+
+        if config.uses_cpu_l3:
+            alias = runtime._retention_scratch_alias
+            scratch = runtime._retention_scratch
+            copy_ring_row_to_transfer_scratch(
+                state.l1_span.keys,
+                state.l1_span.values,
+                alias[0],
+                alias[1],
+                oldest_physical,
+            )
+            torch.cuda.synchronize()
+            runtime.increment_counter("l1_eviction_d2h_bytes", row_bytes)
+            if dest == "l2":
+                canonical_l2_k = runtime._pools["cpu_l2_k"][layer_idx, slot]
+                canonical_l2_v = runtime._pools["cpu_l2_v"][layer_idx, slot]
+                canonical_l2_k[l2_fill].copy_(
+                    scratch[0, :kv_heads, :head_dim]
+                )
+                canonical_l2_v[l2_fill].copy_(
+                    scratch[1, :kv_heads, :head_dim]
+                )
+                state.l2_span.keys[l2_fill].copy_(
+                    canonical_l2_k[l2_fill]
+                )
+                state.l2_span.values[l2_fill].copy_(
+                    canonical_l2_v[l2_fill]
+                )
+                runtime.increment_counter("l2_replica_h2d_bytes", row_bytes)
+                runtime._pools["cpu_l2_seq"][layer_idx, slot][
+                    l2_fill
+                ] = displaced_seq
+                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = (
+                    displaced_seq
+                )
+                runtime.set_l2_fill(req_id, layer_name, l2_fill + 1)
+            else:
+                l3_k = runtime._pools["l3_k"][layer_idx, slot]
+                l3_v = runtime._pools["l3_v"][layer_idx, slot]
+                l3_k[l3_fill].copy_(scratch[0, :kv_heads, :head_dim])
+                l3_v[l3_fill].copy_(scratch[1, :kv_heads, :head_dim])
+                runtime.increment_counter("l3_ingest_d2h_bytes", row_bytes)
+                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = (
+                    displaced_seq
+                )
+                runtime.set_l3_fill(req_id, layer_name, l3_fill + 1)
+        else:
+            if dest == "l2":
+                _gpu_row_dest(
+                    state.l2_span.keys, state.l2_span.values, l2_fill
+                )
+                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = (
+                    displaced_seq
+                )
+                runtime.set_l2_fill(req_id, layer_name, l2_fill + 1)
+            else:
+                _gpu_row_dest(
+                    runtime._pools["l3_k"][layer_idx, slot],
+                    runtime._pools["l3_v"][layer_idx, slot],
+                    l3_fill,
+                )
+                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = (
+                    displaced_seq
+                )
+                runtime.set_l3_fill(req_id, layer_name, l3_fill + 1)
+
+        state.l1_span.keys[oldest_physical].copy_(key_row)
+        state.l1_span.values[oldest_physical].copy_(value_row)
+        l1_seq[oldest_physical] = token_sequence
+        runtime.set_l1_start(
+            req_id, layer_name, (l1_start + 1) % l1_budget
+        )
 
     def _compact_decode(
         self,
@@ -324,21 +431,17 @@ class SwapAttentionImpl(TritonAttentionImpl):
         state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        query_block: torch.Tensor,
+        key_block: torch.Tensor,
+        value_block: torch.Tensor,
+        output_block: torch.Tensor,
         token_sequence: int = -1,
-    ) -> torch.Tensor:
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            dense_decode_attention,
-        )
+    ) -> None:
         from vllm.v1.attention.backends.swap_attn.runtime import (
             SwapAttentionPhase,
         )
 
         layer_config = runtime._config
-        num_kv_groups = self.num_heads // self.num_kv_heads
-
         phase = state.phase
         if phase != SwapAttentionPhase.READY and phase != SwapAttentionPhase.COMPRESSED:
             raise RuntimeError(
@@ -347,98 +450,84 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 f"policy={layer_config.policy}"
             )
 
-        l1_fill = runtime.get_l1_fill(req_id, layer_name)
-        l2_fill = runtime.get_l2_fill(req_id, layer_name) if layer_config.uses_l2 else 0
-
-        if layer_config.l3_backend == "gpu_sync":
-            if layer_config.uses_l3:
-                l2_fill = self._rebalance_gpu_sync(
-                    runtime, state, req_id, layer_name, query,
-                    l1_fill, l2_fill, num_kv_groups, layer_config,
-                )
-        else:
-            current_stream = (
-                torch.cuda.current_stream(query.device)
-                if query.device.type == "cuda"
-                else None
-            )
-            step = runtime.begin_cpu_decode(
-                req_id, layer_name, current_stream
-            )
-            runtime.stage_cpu_epoch(req_id, layer_name, step, query)
-
-        evicted_k, evicted_v, evicted_seq = self._append_l1(
-            runtime, state, req_id, layer_name, key, value,
-            token_sequence=token_sequence,
+        self._target_partial_attention(
+            runtime,
+            state,
+            req_id,
+            layer_name,
+            query_block,
+            key_block,
+            value_block,
+            output_block,
+        )
+        self._commit_sync_input_to_tiers(
+            runtime,
+            state,
+            req_id,
+            layer_name,
+            key_block[0],
+            value_block[0],
+            token_sequence,
         )
 
-        if layer_config.l3_backend == "gpu_sync":
-            if evicted_k is not None and layer_config.uses_l2:
-                self._update_l2_from_eviction(
-                    runtime, state, req_id, layer_name,
-                    query, evicted_k, evicted_v,
+    def _direct_decode_span(
+        self,
+        runtime: SwapAttentionRuntime,
+        state: SwapAttentionLayerState,
+        req_id: str,
+        layer_name: str,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+        output: torch.Tensor,
+        q_start_np: np.ndarray,
+        i: int,
+        num_computed: np.ndarray,
+    ) -> None:
+        from vllm.v1.attention.backends.swap_attn.runtime import (
+            SwapAttentionPhase,
+        )
+
+        phase = state.phase
+        decode_start = int(q_start_np[i])
+        decode_q = query[decode_start]
+        decode_k = key[decode_start]
+        decode_v = value[decode_start]
+
+        if phase == SwapAttentionPhase.READY:
+            num_history = int(num_computed[i])
+            if num_history > 0:
+                runtime.increment_counter("bootstrap_layer_calls")
+                block_table = attn_metadata.block_table[i]
+                block_size = kv_cache.shape[2]
+                self._bootstrap_sync_exact_coverage(
+                    runtime,
+                    state,
+                    req_id,
+                    layer_name,
+                    kv_cache,
+                    block_table,
+                    num_history,
+                    block_size,
                 )
-        else:
-            if phase == SwapAttentionPhase.READY:
-                if evicted_k is not None and layer_config.uses_l2:
-                    self._update_l2_from_eviction(
-                        runtime, state, req_id, layer_name,
-                        query, evicted_k, evicted_v,
-                    )
-            elif evicted_k is not None and evicted_seq is not None:
-                for idx in range(evicted_seq.shape[0]):
-                    runtime.append_cpu_candidate(
-                        req_id, layer_name, int(evicted_seq[idx].item()),
-                        evicted_k[idx], evicted_v[idx],
-                    )
 
-        l1_fill = runtime.get_l1_fill(req_id, layer_name)
-        l2_fill = runtime.get_l2_fill(req_id, layer_name) if layer_config.uses_l2 else 0
+        runtime.increment_counter("compact_decode_layer_calls")
+        self._compact_decode(
+            runtime,
+            state,
+            req_id,
+            layer_name,
+            decode_q.unsqueeze(0),
+            decode_k.unsqueeze(0),
+            decode_v.unsqueeze(0),
+            output[decode_start : decode_start + 1],
+            token_sequence=int(num_computed[i]),
+        )
 
-        parts_k = []
-        parts_v = []
-
-        if layer_config.l3_backend == "gpu_sync":
-            if l2_fill > 0:
-                parts_k.append(state.l2_k[:l2_fill])
-                parts_v.append(state.l2_v[:l2_fill])
-        else:
-            pending_k, pending_v = runtime.pending_gpu_parts(req_id, layer_name)
-            if l2_fill > 0:
-                parts_k.append(state.l2_k[:l2_fill])
-                parts_v.append(state.l2_v[:l2_fill])
-            for pk, pv in zip(pending_k, pending_v):
-                if pk.shape[0] > 0:
-                    parts_k.append(pk)
-                    parts_v.append(pv)
-
-        parts_k.append(state.l1_k[:l1_fill])
-        parts_v.append(state.l1_v[:l1_fill])
-        effective_k = torch.cat(parts_k, dim=0)
-        effective_v = torch.cat(parts_v, dim=0)
-
-        if effective_k.shape[0] == 0:
-            raise RuntimeError(
-                f"SwapAttention: req_id={req_id} layer={layer_name} "
-                f"policy={layer_config.policy} phase=COMPRESSED; "
-                "cannot produce compact result: empty effective K/V"
-            )
-
-        output = dense_decode_attention(
-            query.unsqueeze(0),
-            effective_k,
-            effective_v,
-            num_kv_groups,
-            self.scale,
-        )[0]
-
-        if not torch.isfinite(output).all():
-            raise RuntimeError(
-                f"SwapAttention: req_id={req_id} layer={layer_name} "
-                "non-finite compact attention output"
-            )
-
-        return output
+        if phase == SwapAttentionPhase.READY:
+            runtime.mark_layer_compressed(req_id, layer_name)
 
     def forward(
         self,
@@ -452,20 +541,18 @@ class SwapAttentionImpl(TritonAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        result = super().forward(
-            layer,
-            query,
-            key,
-            value,
-            kv_cache,
-            attn_metadata,
-            output,
-            output_scale,
-            output_block_scale,
-        )
-
         if attn_metadata is None:
-            return result
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
 
         from vllm.forward_context import (
             get_forward_context,
@@ -473,238 +560,131 @@ class SwapAttentionImpl(TritonAttentionImpl):
         )
 
         if not is_forward_context_available():
-            return result
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
 
         ctx = get_forward_context()
         swapatt_ctx = ctx.additional_kwargs.get("swapatt")
         if swapatt_ctx is None:
-            return result
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
+
+        from vllm.v1.attention.backends.swap_attn.runtime import (
+            SwapAttentionPhase,
+        )
 
         runtime = swapatt_ctx.runtime
         req_ids = swapatt_ctx.req_ids
         num_scheduled = swapatt_ctx.num_scheduled_tokens
         num_computed = swapatt_ctx.num_computed_tokens
-        prefill_lens = swapatt_ctx.prefill_lens
-        q_start = swapatt_ctx.query_start_loc.cpu().numpy()
-        l1_budget = runtime._config.l1_budget
+        q_start_np = swapatt_ctx.query_start_loc_np
 
         layer_name = layer.layer_name
         if not self._is_configured_active_layer(layer_name):
             runtime.increment_counter("native_full_attn_layer_calls", len(req_ids))
-            return result
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
 
-        # --- PREFILL PATH: capture tail-Q ---
-        from vllm.v1.attention.backends.swap_attn.runtime import (
-            SwapAttentionPhase,
-        )
-
-        for i, req_id in enumerate(req_ids):
-            if not swapatt_ctx.is_prefilling[i]:
-                continue
-
-            state = runtime.require_layer_state(req_id, layer_name)
-
-            tail_q = state.tail_q
-            if tail_q is None:
-                continue
-
-            start = int(q_start[i])
-            end = start + int(num_scheduled[i])
-            req_q = query[start:end]
-            q_len = req_q.shape[0]
-
-            fill = runtime.get_tail_q_fill(req_id, layer_name)
-            new_fill = min(fill + q_len, l1_budget)
-
-            if fill + q_len > l1_budget:
-                discard = fill + q_len - l1_budget
-                if fill > discard:
-                    keep = fill - discard
-                    tail_q[:keep] = tail_q[discard:fill].clone()
-                fill = max(0, fill - discard)
-
-            if q_len >= l1_budget:
-                tail_q[:] = req_q[-l1_budget:]
-            else:
-                tail_q[fill : fill + q_len] = req_q
-
-            runtime.set_tail_q_fill(req_id, layer_name, new_fill)
-
-            if (
-                int(num_computed[i]) + int(num_scheduled[i])
-                >= int(prefill_lens[i])
-                and state.phase == SwapAttentionPhase.PREFILLING
-            ):
-                runtime.mark_layer_ready(req_id, layer_name)
-
-        # --- DECODE PATH: single-token decode ---
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            complement_indices,
-            gather_paged_kv,
-            score_keys,
-            select_with_sink,
-        )
-
+        direct_spans: list[int] = []
+        all_direct = True
         for i, req_id in enumerate(req_ids):
             if swapatt_ctx.is_prefilling[i]:
+                all_direct = False
                 continue
-
             if int(num_scheduled[i]) != 1:
+                all_direct = False
                 continue
-
             state = runtime.require_layer_state(req_id, layer_name)
-
             phase = state.phase
-            layer_config = runtime._config
-            if layer_config.policy == "passthrough":
-                continue
-
             if (
                 phase != SwapAttentionPhase.READY
                 and phase != SwapAttentionPhase.COMPRESSED
             ):
-                raise RuntimeError(
-                    f"SwapAttention: unexpected phase {phase} for "
-                    f"req_id={req_id}. Expected READY or COMPRESSED for decode."
-                )
+                all_direct = False
+                continue
+            direct_spans.append(i)
 
-            decode_start = int(q_start[i])
-            decode_q = query[decode_start]
-            decode_k = key[decode_start]
-            decode_v = value[decode_start]
-            num_kv_groups = self.num_heads // self.num_kv_heads
-
-            # --- BOOTSTRAP: initialize compact state from KV cache ---
-            if phase == SwapAttentionPhase.READY:
-                runtime.increment_counter("bootstrap_layer_calls")
-                block_table = attn_metadata.block_table[i].long()
-                num_history = int(num_computed[i])
-                if num_history == 0:
-                    continue
-                block_size = kv_cache.shape[2]
-
-                history_k, history_v = gather_paged_kv(
-                    kv_cache, block_table, num_history, block_size
-                )
-
-                l1_count = min(l1_budget, num_history)
-                l1_k_prompt = history_k[-l1_count:].contiguous()
-                l1_v_prompt = history_v[-l1_count:].contiguous()
-                history_prefix_k = (
-                    history_k[:-l1_count] if l1_count < num_history else history_k[:0]
-                )
-                history_prefix_v = (
-                    history_v[:-l1_count] if l1_count < num_history else history_v[:0]
-                )
-
-                state.l1_k[:l1_count] = l1_k_prompt
-                state.l1_v[:l1_count] = l1_v_prompt
-                runtime.set_l1_fill(req_id, layer_name, l1_count)
-
-                cpu_l3 = runtime._config.uses_cpu_l3
-                if cpu_l3 and "l1_seq" in runtime._pools:
-                    slot, layer_idx = runtime._resolve(req_id, layer_name)
-                    l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
-                    start_seq = num_history - l1_count
-                    for s in range(l1_count):
-                        l1_seq[s] = start_seq + s
-                    for s in range(l1_count, l1_seq.shape[0]):
-                        l1_seq[s] = 0
-
-                if layer_config.uses_l2 and history_prefix_k.shape[0] > 0:
-                    tail_q = state.tail_q
-                    fill = runtime.get_tail_q_fill(req_id, layer_name)
-                    valid_tail_q = tail_q[:fill] if fill > 0 else tail_q[:0]
-
-                    if valid_tail_q.shape[0] > 0:
-                        scores = score_keys(
-                            valid_tail_q,
-                            history_prefix_k,
-                            num_kv_groups,
-                            self.scale,
-                        )
-                        l2_budget = layer_config.l2_budget
-                        sink_count = 0
-                        if layer_config.uses_sink:
-                            sink_count = min(
-                                layer_config.num_sink_tokens,
-                                min(l2_budget, history_prefix_k.shape[0]),
-                            )
-
-                        l2_indices = select_with_sink(scores, l2_budget, sink_count)
-                        n_selected = min(l2_indices.shape[0], state.l2_k.shape[0])
-                        state.l2_k[:n_selected] = history_prefix_k[
-                            l2_indices[:n_selected]
-                        ]
-                        state.l2_v[:n_selected] = history_prefix_v[
-                            l2_indices[:n_selected]
-                        ]
-                        runtime.set_l2_fill(req_id, layer_name, n_selected)
-
-                        if layer_config.uses_l3:
-                            l3_pinned_k = runtime.get_l3_k(req_id, layer_name)
-                            l3_pinned_v = runtime.get_l3_v(req_id, layer_name)
-                            displaced_l3 = complement_indices(
-                                history_prefix_k.shape[0],
-                                l2_indices,
-                                history_prefix_k.device,
-                            )
-                            top_displaced = torch.empty(0, dtype=torch.int64, device=history_prefix_k.device)
-                            if displaced_l3.numel() > 0:
-                                l3_cand = min(
-                                    layer_config.l3_budget, displaced_l3.numel()
-                                )
-                                displaced_scores = scores[displaced_l3]
-                                _, top_l3 = torch.topk(displaced_scores, k=l3_cand)
-                                top_displaced = displaced_l3[top_l3]
-                                l3_pinned_k[:l3_cand].copy_(
-                                    history_prefix_k[top_displaced],
-                                    non_blocking=False,
-                                )
-                                l3_pinned_v[:l3_cand].copy_(
-                                    history_prefix_v[top_displaced],
-                                    non_blocking=False,
-                                )
-                                runtime.set_l3_fill(req_id, layer_name, l3_cand)
-
-                            if cpu_l3:
-                                l2_fill = runtime.get_l2_fill(req_id, layer_name)
-                                l3_fill = runtime.get_l3_fill(req_id, layer_name)
-                                if l2_fill > 0:
-                                    runtime.stage_cpu_bootstrap(
-                                        req_id, layer_name,
-                                        state.l2_k[:l2_fill],
-                                        state.l2_v[:l2_fill],
-                                        torch.tensor(
-                                            l2_indices[:l2_fill].cpu().tolist(),
-                                            dtype=torch.int64,
-                                        ),
-                                        torch.tensor(
-                                            [
-                                                int(idx.item()) < sink_count
-                                                for idx in l2_indices[:l2_fill]
-                                            ],
-                                            dtype=torch.bool,
-                                        ),
-                                        l3_pinned_k[:l3_fill],
-                                        l3_pinned_v[:l3_fill],
-                                        torch.tensor(
-                                            top_displaced[:l3_fill].cpu().tolist(),
-                                            dtype=torch.int64,
-                                        ),
-                                    )
-
-            # --- COMPACT DECODE for all non-passthrough policies ---
-            runtime.increment_counter("compact_decode_layer_calls")
-            compact_out = self._compact_decode(
-                runtime, state, req_id, layer_name,
-                decode_q, decode_k, decode_v,
-                token_sequence=int(num_computed[i]),
+        if all_direct:
+            result = output
+            runtime.increment_counter(
+                "target_split_attn_layer_calls", len(req_ids)
             )
-            output[decode_start] = compact_out
+        else:
+            result = super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
+            runtime.increment_counter(
+                "native_full_attn_layer_calls", len(req_ids)
+            )
+            if direct_spans:
+                runtime.increment_counter(
+                    "target_split_attn_layer_calls", len(direct_spans)
+                )
 
-            if phase == SwapAttentionPhase.READY:
-                runtime.mark_layer_compressed(req_id, layer_name)
+        for i, req_id in enumerate(req_ids):
+            if not swapatt_ctx.is_prefilling[i]:
+                continue
+            state = runtime.require_layer_state(req_id, layer_name)
+            if (
+                int(num_computed[i]) + int(num_scheduled[i])
+                >= int(swapatt_ctx.prefill_lens[i])
+                and state.phase == SwapAttentionPhase.PREFILLING
+            ):
+                runtime.mark_layer_ready(req_id, layer_name)
+
+        for i in direct_spans:
+            req_id = req_ids[i]
+            state = runtime.require_layer_state(req_id, layer_name)
+            self._direct_decode_span(
+                runtime,
+                state,
+                req_id,
+                layer_name,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                q_start_np,
+                i,
+                num_computed,
+            )
 
         return result
 

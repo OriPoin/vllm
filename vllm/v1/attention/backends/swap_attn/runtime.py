@@ -80,7 +80,7 @@ class SwapAttentionRuntimeCounters:
 @dataclass(frozen=True)
 class SwapAttentionBatchContext:
     req_ids: tuple[str, ...]
-    query_start_loc: torch.Tensor
+    query_start_loc_np: np.ndarray
     num_scheduled_tokens: np.ndarray
     num_computed_tokens: np.ndarray
     prefill_lens: np.ndarray
@@ -90,11 +90,6 @@ class SwapAttentionBatchContext:
 
 @dataclass
 class SwapAttentionLayerState:
-    l1_k: torch.Tensor | None = None
-    l1_v: torch.Tensor | None = None
-    l2_k: torch.Tensor | None = None
-    l2_v: torch.Tensor | None = None
-    tail_q: torch.Tensor | None = None
     phase: SwapAttentionPhase = SwapAttentionPhase.PREFILLING
     l1_span: KvSpan | None = None
     l2_span: KvSpan | None = None
@@ -109,8 +104,7 @@ class SwapAttentionPoolSizing:
     ``tier_pool_bytes`` is the sum of all K/V tier storage plus sequence/fill
     metadata; ``target_workspace_bytes``, ``cpu_transfer_lease_bytes`` and
     ``retention_scratch_bytes`` are the separate non-tier categories.
-    ``gpu_compact_pool_bytes`` is the total CUDA compact-memory footprint
-    (including the temporary ``l3_staging`` migration bridge) and
+    ``gpu_compact_pool_bytes`` is the total CUDA compact-memory footprint and
     ``cpu_pinned_pool_bytes`` is the total pinned host footprint (including
     the transfer lease and one-row scratch).
     """
@@ -128,7 +122,6 @@ class SwapAttentionPoolSizing:
     l3_tier_bytes: int
     cpu_l2_replica_bytes: int
     seq_metadata_bytes: int
-    l3_staging_bytes: int
     target_workspace_bytes: int
     cpu_transfer_lease_bytes: int
     retention_scratch_bytes: int
@@ -146,12 +139,7 @@ class SwapAttentionPoolSizing:
     @property
     def gpu_compact_pool_bytes(self) -> int:
         gpu_l3 = self.l3_tier_bytes if self.config.l3_backend == "gpu_sync" else 0
-        return (
-            self.l1_tier_bytes
-            + self.l2_tier_bytes
-            + gpu_l3
-            + self.l3_staging_bytes
-        )
+        return self.l1_tier_bytes + self.l2_tier_bytes + gpu_l3
 
     @property
     def cpu_pinned_pool_bytes(self) -> int:
@@ -223,11 +211,6 @@ def calculate_swapatt_pool_sizing(
         seq_metadata += n * cap * (config.l3_budget * 8 + 4)
     if config.uses_cpu_l3:
         seq_metadata += n * cap * (config.l2_budget * 8 + config.l2_budget)
-    l3_staging = (
-        cap * 2 * config.l3_budget * token_kv
-        if config.uses_l3 and config.l3_backend == "gpu_sync"
-        else 0
-    )
     target_workspace = _workspace_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
     cpu_transfer_lease = (
         _transfer_lease_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
@@ -249,7 +232,6 @@ def calculate_swapatt_pool_sizing(
         l3_tier_bytes=l3_tier,
         cpu_l2_replica_bytes=cpu_l2_replica,
         seq_metadata_bytes=seq_metadata,
-        l3_staging_bytes=l3_staging,
         target_workspace_bytes=target_workspace,
         cpu_transfer_lease_bytes=cpu_transfer_lease,
         retention_scratch_bytes=retention_scratch,
@@ -380,10 +362,6 @@ class SwapAttentionRuntime:
                     new_pools["l3_v"] = torch.zeros(
                         l3_shape, dtype=dtype, device=device
                     )
-                    new_pools["l3_staging"] = torch.zeros(
-                        cap, 2, l3, kv_heads, head_dim, dtype=dtype,
-                        device=device,
-                    )
                 else:
                     if executor is None:
                         raise RuntimeError(
@@ -434,14 +412,8 @@ class SwapAttentionRuntime:
 
             max_kv_rows = max(
                 2 + MAX_TARGET_ROWS,
-                *(
-                    budget
-                    for budget in (
-                        l1,
-                        l2 if self._config.uses_l2 else 0,
-                        l3 if self._config.uses_l3 else 0,
-                    )
-                ),
+                l1 + (l2 if self._config.uses_l2 else 0),
+                l3 if self._config.uses_l3 else 0,
             )
             self._target_workspace = allocate_target_attention_workspace(
                 max_target_rows=MAX_TARGET_ROWS,
@@ -520,11 +492,6 @@ class SwapAttentionRuntime:
                     l3_k, l3_v = l1_k, l1_v
                 layer_states.append(
                     SwapAttentionLayerState(
-                        l1_k=l1_k,
-                        l1_v=l1_v,
-                        l2_k=l2_k,
-                        l2_v=l2_v,
-                        tail_q=None,
                         phase=SwapAttentionPhase.PREFILLING,
                         l1_span=KvSpan(l1_k, l1_v),
                         l2_span=(
@@ -602,8 +569,6 @@ class SwapAttentionRuntime:
         ):
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
-        if "l3_staging" in self._pools:
-            self._pools["l3_staging"][slot].zero_()
 
         self._free_slots.append(slot)
         self._last_processed_tokens[slot] = 0
@@ -1170,9 +1135,7 @@ class SwapAttentionRuntime:
         for name, tensor in self._pools.items():
             nbytes = tensor.numel() * tensor.element_size()
             pool_bytes[name] = nbytes
-            if name == "l3_staging":
-                gpu_bytes += nbytes
-            elif name in _TIER_POOL_NAMES:
+            if name in _TIER_POOL_NAMES:
                 tier_bytes += nbytes
                 if tensor.device.type == "cuda":
                     gpu_bytes += nbytes

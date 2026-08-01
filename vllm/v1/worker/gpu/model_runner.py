@@ -49,7 +49,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
@@ -889,7 +889,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     f"l3_tier_bytes={sizing.l3_tier_bytes}, "
                     f"cpu_l2_replica_bytes={sizing.cpu_l2_replica_bytes}, "
                     f"seq_metadata_bytes={sizing.seq_metadata_bytes}, "
-                    f"l3_staging_bytes={sizing.l3_staging_bytes}, "
                     f"target_workspace_bytes={sizing.target_workspace_bytes}, "
                     f"cpu_transfer_lease_bytes="
                     f"{sizing.cpu_transfer_lease_bytes}, "
@@ -1006,18 +1005,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
+    def _validate_swapatt_new_request(
+        self, new_req_data: NewRequestData
+    ) -> None:
+        """Reject SwapAttention-incompatible new requests before any state
+        removal, slot allocation, sampler insertion, or staged write."""
+        params = new_req_data.sampling_params
+        if params is None or params.temperature != 0.0 or params.n != 1:
+            raise ValueError("SwapAttention requires one greedy output")
+        if params.structured_outputs is not None:
+            raise ValueError("SwapAttention does not support structured output")
+        if new_req_data.lora_request is not None:
+            raise ValueError("SwapAttention does not support LoRA requests")
+        if new_req_data.mm_features:
+            raise ValueError("SwapAttention does not support multimodal inputs")
+        if new_req_data.prompt_embeds is not None:
+            raise ValueError("SwapAttention requires token-ID prompt inputs")
+
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             assert new_req_data.prompt_token_ids is not None
             assert new_req_data.prefill_token_ids is not None
             req_id = new_req_data.req_id
 
-            # Streaming input update: request already exists from a prior
-            # chunk. Remove old state so it can be cleanly re-added below
-            # with the updated prompt_token_ids and mm_features.
-            if self.swapatt_runtime is not None and self.swapatt_runtime.has_request(req_id):
-                self.swapatt_runtime.remove_request(req_id)
-            self._remove_request(req_id)
+            if self.swapatt_runtime is not None:
+                self._validate_swapatt_new_request(new_req_data)
+                if self.swapatt_runtime.has_request(req_id):
+                    raise RuntimeError(
+                        "SwapAttention streaming continuation is not "
+                        "implemented until Subproject B"
+                    )
+            else:
+                # Streaming input update: request already exists from a prior
+                # chunk. Remove old state so it can be cleanly re-added below
+                # with the updated prompt_token_ids and mm_features.
+                self._remove_request(req_id)
 
             prompt_len = len(new_req_data.prompt_token_ids)
             sampling_params = new_req_data.sampling_params
@@ -1561,7 +1583,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.swapatt_runtime is not None:
                 batch_ctx = SwapAttentionBatchContext(
                     req_ids=tuple(input_batch.req_ids),
-                    query_start_loc=input_batch.query_start_loc,
+                    query_start_loc_np=input_batch.query_start_loc_np,
                     num_scheduled_tokens=input_batch.num_scheduled_tokens,
                     num_computed_tokens=input_batch.num_computed_tokens_np,
                     prefill_lens=input_batch.prefill_len_np,
