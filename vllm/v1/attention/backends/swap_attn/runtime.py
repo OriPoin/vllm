@@ -1,33 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SwapAttention per-request runtime state management."""
+"""SwapAttention per-request runtime state management.
+
+Task 5 replaces the cadence runtime with synchronous workspaces: the fixed
+CPU partial-attention pool owns all pinned transfer storage, every tier is
+allocated and first-touched before the CUDA target workspace, and decode
+acquires/releases prebuilt leases instead of staging epochs.
+"""
 
 import threading
-import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Iterator
 
 import numpy as np
 import torch
 
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
-from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-    CpuL3Batch,
-    CpuL3Key,
-    CpuL3PolicyResult,
-    CpuL3Publication,
-    CpuL3State,
-    CpuL3Task,
-    CpuL3Worker,
-    CpuL3WorkerStats,
-    allocate_cpu_l3_scratch,
-    apply_cpu_l3_policy,
+from vllm.v1.attention.backends.swap_attn.config import (
+    SwapAttentionConfig,
+    parse_qwen_layer_index,
+)
+from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+    CpuPartialAttentionPool,
+    CpuTopology,
+)
+from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
+from vllm.v1.attention.backends.swap_attn.partial_attention import (
+    MAX_TARGET_ROWS,
+    KvSpan,
+    PartialAttentionState,
+    TargetAttentionStates,
+    allocate_target_attention_workspace,
+    empty_partial_state_,
+    validate_partial_state_values_cuda,
+    warm_target_attention_kernels,
 )
 
 logger = init_logger(__name__)
+
+_TIER_POOL_NAMES = frozenset({
+    "l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v",
+    "cpu_l2_k", "cpu_l2_v",
+    "l1_fill", "l1_start", "l1_seq",
+    "l2_fill", "l2_seq", "l3_fill", "l3_seq",
+    "cpu_l2_seq", "cpu_l2_sink",
+})
 
 
 class SwapAttentionPhase(Enum):
@@ -47,45 +64,17 @@ class SwapAttentionRuntimeCounters:
     bootstrap_layer_calls: int = 0
     compact_decode_layer_calls: int = 0
     native_full_attn_layer_calls: int = 0
-    l3_score_checks: int = 0
-    l3_triggered_rebalances: int = 0
-    l3_h2d_bytes: int = 0
-    l3_d2h_bytes: int = 0
-    cpu_l3_query_d2h_bytes: int = 0
-    cpu_l3_candidate_d2h_bytes: int = 0
-    cpu_l3_bootstrap_d2h_bytes: int = 0
-    cpu_l3_publication_h2d_bytes: int = 0
-    cpu_l3_tasks_submitted: int = 0
-    cpu_l3_sync_drains: int = 0
-    cpu_l3_shutdown_timeouts: int = 0
-    cpu_l3_tasks_stale: int = 0
-    cpu_l3_tasks_completed: int = 0
-    cpu_l3_publications_applied: int = 0
-    cpu_l3_mailbox_coalesced: int = 0
-    cpu_l3_tasks_cancelled: int = 0
-    cpu_l3_max_observed_lag_steps: int = 0
-    cpu_l3_worker_score_ns: int = 0
-    cpu_l3_worker_queue_ns: int = 0
-    cpu_l3_publication_apply_ns: int = 0
-    cpu_l3_worker_errors: int = 0
-
-
-@dataclass
-class _CpuL3EpochState:
-    decode_step: int = 0
-    next_epoch: int = 0
-    ring_head: int = 0
-    ring_size: int = 0
-    last_candidate_sequence: int = -1
-    submitted_through_sequence: int = -1
-    outstanding_epoch: int | None = None
-    release_step: int | None = None
-    candidate_ready_event: torch.cuda.Event | None = None
-    ingress_ready_event: torch.cuda.Event | None = None
-    publication_h2d_event: torch.cuda.Event | None = None
-    staged_task: CpuL3Task | None = None
-    bootstrap_ready_event: torch.cuda.Event | None = None
-    cpu_bootstrap_ready: bool = False
+    l3_ingest_d2h_bytes: int = 0
+    l1_eviction_d2h_bytes: int = 0
+    l2_replica_h2d_bytes: int = 0
+    target_query_d2h_bytes: int = 0
+    partial_result_h2d_bytes: int = 0
+    complete_l3_h2d_bytes: int = 0
+    complete_l3_d2h_bytes: int = 0
+    complete_l3_transfer_bytes: int = 0
+    cpu_partial_tasks: int = 0
+    cpu_partial_failures: int = 0
+    target_split_attn_layer_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -107,6 +96,164 @@ class SwapAttentionLayerState:
     l2_v: torch.Tensor | None = None
     tail_q: torch.Tensor | None = None
     phase: SwapAttentionPhase = SwapAttentionPhase.PREFILLING
+    l1_span: KvSpan | None = None
+    l2_span: KvSpan | None = None
+    block_span: KvSpan | None = None
+    l3_span: KvSpan | None = None
+
+
+@dataclass(frozen=True)
+class SwapAttentionPoolSizing:
+    """Expected bytes for every concrete tier and workspace.
+
+    ``tier_pool_bytes`` is the sum of all K/V tier storage plus sequence/fill
+    metadata; ``target_workspace_bytes``, ``cpu_transfer_lease_bytes`` and
+    ``retention_scratch_bytes`` are the separate non-tier categories.
+    ``gpu_compact_pool_bytes`` is the total CUDA compact-memory footprint
+    (including the temporary ``l3_staging`` migration bridge) and
+    ``cpu_pinned_pool_bytes`` is the total pinned host footprint (including
+    the transfer lease and one-row scratch).
+    """
+
+    config: SwapAttentionConfig
+    active_layer_count: int
+    request_capacity: int
+    q_heads: int
+    kv_heads: int
+    head_dim: int
+    dtype: torch.dtype
+    elem_bytes: int
+    l1_tier_bytes: int
+    l2_tier_bytes: int
+    l3_tier_bytes: int
+    cpu_l2_replica_bytes: int
+    seq_metadata_bytes: int
+    l3_staging_bytes: int
+    target_workspace_bytes: int
+    cpu_transfer_lease_bytes: int
+    retention_scratch_bytes: int
+
+    @property
+    def tier_pool_bytes(self) -> int:
+        return (
+            self.l1_tier_bytes
+            + self.l2_tier_bytes
+            + self.l3_tier_bytes
+            + self.cpu_l2_replica_bytes
+            + self.seq_metadata_bytes
+        )
+
+    @property
+    def gpu_compact_pool_bytes(self) -> int:
+        gpu_l3 = self.l3_tier_bytes if self.config.l3_backend == "gpu_sync" else 0
+        return (
+            self.l1_tier_bytes
+            + self.l2_tier_bytes
+            + gpu_l3
+            + self.l3_staging_bytes
+        )
+
+    @property
+    def cpu_pinned_pool_bytes(self) -> int:
+        pinned_l3 = self.l3_tier_bytes if self.config.l3_backend != "gpu_sync" else 0
+        return (
+            self.cpu_l2_replica_bytes
+            + pinned_l3
+            + self.cpu_transfer_lease_bytes
+            + self.retention_scratch_bytes
+        )
+
+
+def _workspace_bytes_for(
+    max_target_rows: int, q_heads: int, head_dim: int
+) -> int:
+    total = 0
+    for rows in range(1, max_target_rows + 1):
+        total += 5 * (rows * q_heads * head_dim * 4 + q_heads * rows * 4 + 4)
+    return total
+
+
+def _transfer_lease_bytes_for(
+    max_target_rows: int, q_heads: int, head_dim: int
+) -> int:
+    """Bytes of the fixed CPU partial-pool lease buffers.
+
+    The pool shares one max-size FP16 query and one max-size FP32 output
+    buffer across all row groups, one int32 status, and one contiguous
+    head-major FP32 LSE buffer per row group.
+    """
+    query = max_target_rows * q_heads * head_dim * 2
+    output = max_target_rows * q_heads * head_dim * 4
+    status = 4
+    lse = sum(rows * q_heads * 4 for rows in range(1, max_target_rows + 1))
+    return query + output + status + lse
+
+
+def calculate_swapatt_pool_sizing(
+    config: SwapAttentionConfig,
+    active_layer_count: int,
+    request_capacity: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+) -> SwapAttentionPoolSizing:
+    """Return the expected pool bytes before any tier allocation."""
+    config.validate()
+    elem = dtype.itemsize
+    n = active_layer_count
+    cap = request_capacity
+    token_kv = kv_heads * head_dim * elem
+    l1 = config.l1_budget
+    l2 = config.l2_budget if config.uses_l2 else 0
+    l3 = config.l3_budget if config.uses_l3 else 0
+
+    l1_tier = n * cap * config.l1_budget * token_kv * 2
+    l2_tier = n * cap * l2 * token_kv * 2
+    l3_tier = n * cap * l3 * token_kv * 2
+    cpu_l2_replica = (
+        n * cap * config.l2_budget * token_kv * 2
+        if config.uses_cpu_l3
+        else 0
+    )
+    seq_metadata = n * cap * (config.l1_budget * 8 + 4 + 4)
+    if config.uses_l2:
+        seq_metadata += n * cap * (config.l2_budget * 8 + 4)
+    if config.uses_l3:
+        seq_metadata += n * cap * (config.l3_budget * 8 + 4)
+    if config.uses_cpu_l3:
+        seq_metadata += n * cap * (config.l2_budget * 8 + config.l2_budget)
+    l3_staging = (
+        cap * 2 * config.l3_budget * token_kv
+        if config.uses_l3 and config.l3_backend == "gpu_sync"
+        else 0
+    )
+    target_workspace = _workspace_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
+    cpu_transfer_lease = (
+        _transfer_lease_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
+        if config.uses_cpu_l3
+        else 0
+    )
+    retention_scratch = 2 * 8 * 128 * 2 if config.uses_cpu_l3 else 0
+    return SwapAttentionPoolSizing(
+        config=config,
+        active_layer_count=n,
+        request_capacity=cap,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        elem_bytes=elem,
+        l1_tier_bytes=l1_tier,
+        l2_tier_bytes=l2_tier,
+        l3_tier_bytes=l3_tier,
+        cpu_l2_replica_bytes=cpu_l2_replica,
+        seq_metadata_bytes=seq_metadata,
+        l3_staging_bytes=l3_staging,
+        target_workspace_bytes=target_workspace,
+        cpu_transfer_lease_bytes=cpu_transfer_lease,
+        retention_scratch_bytes=retention_scratch,
+    )
 
 
 class SwapAttentionRuntime:
@@ -123,6 +270,17 @@ class SwapAttentionRuntime:
         self._pools: dict[str, torch.Tensor] = {}
         self._layer_names: list[str] = []
         self._layer_idx: dict[str, int] = {}
+        self._layer_states: list[list[SwapAttentionLayerState]] = []
+        self._contract: Qwen3ModelContract | None = None
+        self._q_heads = 0
+        self._kv_heads = 0
+        self._head_dim = 0
+        self._dtype: torch.dtype | None = None
+        self._sizing: SwapAttentionPoolSizing | None = None
+        self._cpu_executor: CpuPartialAttentionPool | None = None
+        self._target_workspace = None
+        self._retention_scratch: torch.Tensor | None = None
+        self._retention_scratch_alias: torch.Tensor | None = None
         self._batch_ctx: SwapAttentionBatchContext | None = None
         self._step_layer_ready: dict[str, set[int]] = {}
         self._step_layer_compressed: dict[str, set[int]] = {}
@@ -131,6 +289,7 @@ class SwapAttentionRuntime:
         )
         self._metrics_enabled = metrics_enabled
         self._counters = SwapAttentionRuntimeCounters()
+        self._last_drained = SwapAttentionRuntimeCounters()
         self._last_processed_tokens: list[int] = [0] * max_num_reqs
         self._pending_restarts: dict[str, None] = {}
         self._peak_active_slots: int = 0
@@ -138,152 +297,261 @@ class SwapAttentionRuntime:
         self._generation_lock = threading.Lock()
         self._closed: bool = False
         self._saved_torch_threads: int | None = None
-        self._l3_scratch = None
-        self._transfer_events: dict = {}
-        self._transfer_stream: torch.cuda.Stream | None = None
-        self._cpu_l3_epochs: dict[CpuL3Key, _CpuL3EpochState] = {}
-        self._step_ingress_checkpoints: dict[CpuL3Key, tuple[int, int, int, int, int]] = {}
-        self._staged_cpu_l3_tasks: list[CpuL3Task] = []
-        self._cpu_sync_publications: dict[CpuL3Key, CpuL3Publication] = {}
-        self._worker: CpuL3Worker | None = None
-        self._pending_high_watermark: int = 0
-        self._outstanding_epoch_count: int = 0
-        self._last_drained = SwapAttentionRuntimeCounters()
-        self._max_observed_lag_steps: int = 0
 
     def initialize_pool(
         self,
+        *,
+        contract: Qwen3ModelContract,
         active_layers: list[str],
+        q_heads: int,
         kv_heads: int,
         head_dim: int,
-        q_heads: int,
         dtype: torch.dtype,
         device: torch.device,
+        cpu_topology: CpuTopology | None,
     ) -> None:
+        """Create the executor, allocate/first-touch tiers, then the CUDA
+        target workspace. On any exception, ``close()`` shuts the executor
+        down and restores the saved ATen thread count."""
         if self._closed:
             raise RuntimeError("SwapAttention runtime is closed")
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise RuntimeError(
+                "SwapAttention: non-passthrough initialize_pool requires a "
+                f"CUDA device, got {device}"
+            )
         cap = self._max_num_reqs
         nlayers = len(active_layers)
         l1 = self._config.l1_budget
         l2 = self._config.l2_budget
         l3 = self._config.l3_budget
         cpu_l3 = self._config.uses_cpu_l3
-        pin = device.type == "cuda"
 
-        new_pools: dict[str, torch.Tensor] = {}
+        try:
+            self._cpu_executor = None
+            if cpu_topology is not None:
+                self._cpu_executor = CpuPartialAttentionPool(
+                    topology=cpu_topology,
+                    max_target_rows=MAX_TARGET_ROWS,
+                    q_heads=q_heads,
+                    kv_heads=kv_heads,
+                    head_dim=head_dim,
+                )
+            executor = self._cpu_executor
 
-        new_pools["tail_q"] = torch.zeros(
-            nlayers, cap, l1, q_heads, head_dim, dtype=dtype, device=device
-        )
-        new_pools["tail_q_fill"] = torch.zeros(
-            nlayers, cap, dtype=torch.int32, device="cpu"
-        )
-        new_pools["l1_fill"] = torch.zeros(
-            nlayers, cap, dtype=torch.int32, device="cpu"
-        )
-        new_pools["l1_k"] = torch.zeros(
-            nlayers, cap, l1, kv_heads, head_dim, dtype=dtype, device=device
-        )
-        new_pools["l1_v"] = torch.zeros(
-            nlayers, cap, l1, kv_heads, head_dim, dtype=dtype, device=device
-        )
-        if self._config.uses_l2:
-            new_pools["l2_k"] = torch.zeros(
-                nlayers, cap, l2, kv_heads, head_dim, dtype=dtype, device=device
+            new_pools: dict[str, torch.Tensor] = {}
+            new_pools["l1_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
+            new_pools["l1_start"] = torch.zeros(nlayers, cap, dtype=torch.int32)
+            new_pools["l1_seq"] = torch.zeros(
+                nlayers, cap, l1, dtype=torch.int64
             )
-            new_pools["l2_v"] = torch.zeros(
-                nlayers, cap, l2, kv_heads, head_dim, dtype=dtype, device=device
-            )
+            l1_shape = (nlayers, cap, l1, kv_heads, head_dim)
+            new_pools["l1_k"] = torch.zeros(l1_shape, dtype=dtype, device=device)
+            new_pools["l1_v"] = torch.zeros(l1_shape, dtype=dtype, device=device)
 
-        if self._config.uses_l2:
-            new_pools["l2_fill"] = torch.zeros(
-                nlayers, cap, dtype=torch.int32, device="cpu"
-            )
-
-        if self._config.uses_l3:
-            new_pools["l3_k"] = torch.zeros(
-                nlayers, cap, l3, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["l3_v"] = torch.zeros(
-                nlayers, cap, l3, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["l3_fill"] = torch.zeros(
-                nlayers, cap, dtype=torch.int32, device="cpu"
-            )
-            if not cpu_l3:
-                new_pools["l3_staging"] = torch.zeros(
-                    cap, 2, l3, kv_heads, head_dim, dtype=dtype, device=device
+            if self._config.uses_l2:
+                new_pools["l2_fill"] = torch.zeros(
+                    nlayers, cap, dtype=torch.int32
+                )
+                new_pools["l2_seq"] = torch.zeros(
+                    nlayers, cap, l2, dtype=torch.int64
+                )
+                l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
+                new_pools["l2_k"] = torch.zeros(
+                    l2_shape, dtype=dtype, device=device
+                )
+                new_pools["l2_v"] = torch.zeros(
+                    l2_shape, dtype=dtype, device=device
                 )
 
-        if cpu_l3 and self._config.uses_l3:
-            pending = self._config.resolved_pending_capacity
-            new_pools["l1_seq"] = torch.zeros(
-                nlayers, cap, l1, dtype=torch.int64, device="cpu"
-            )
-            new_pools["cpu_l2_k"] = torch.zeros(
-                nlayers, cap, l2, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["cpu_l2_v"] = torch.zeros(
-                nlayers, cap, l2, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["cpu_l2_seq"] = torch.zeros(
-                nlayers, cap, l2, dtype=torch.int64, device="cpu"
-            )
-            new_pools["cpu_l2_sink"] = torch.zeros(
-                nlayers, cap, l2, dtype=torch.bool, device="cpu"
-            )
-            new_pools["l3_seq"] = torch.zeros(
-                nlayers, cap, l3, dtype=torch.int64, device="cpu"
-            )
-            new_pools["pending_gpu_k"] = torch.zeros(
-                nlayers, cap, pending, kv_heads, head_dim, dtype=dtype, device=device
-            )
-            new_pools["pending_gpu_v"] = torch.zeros(
-                nlayers, cap, pending, kv_heads, head_dim, dtype=dtype, device=device
-            )
-            new_pools["pending_cpu_k"] = torch.zeros(
-                nlayers, cap, pending, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["pending_cpu_v"] = torch.zeros(
-                nlayers, cap, pending, kv_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
-            new_pools["pending_seq"] = torch.zeros(
-                nlayers, cap, pending, dtype=torch.int64, device="cpu"
-            )
-            new_pools["query_staging"] = torch.zeros(
-                nlayers, cap, q_heads, head_dim, dtype=dtype, device=device
-            )
-            new_pools["query_cpu"] = torch.zeros(
-                nlayers, cap, q_heads, head_dim, dtype=dtype, pin_memory=pin
-            )
+            if self._config.uses_l3:
+                new_pools["l3_fill"] = torch.zeros(
+                    nlayers, cap, dtype=torch.int32
+                )
+                new_pools["l3_seq"] = torch.zeros(
+                    nlayers, cap, l3, dtype=torch.int64
+                )
+                l3_shape = (nlayers, cap, l3, kv_heads, head_dim)
+                if self._config.l3_backend == "gpu_sync":
+                    new_pools["l3_k"] = torch.zeros(
+                        l3_shape, dtype=dtype, device=device
+                    )
+                    new_pools["l3_v"] = torch.zeros(
+                        l3_shape, dtype=dtype, device=device
+                    )
+                    new_pools["l3_staging"] = torch.zeros(
+                        cap, 2, l3, kv_heads, head_dim, dtype=dtype,
+                        device=device,
+                    )
+                else:
+                    if executor is None:
+                        raise RuntimeError(
+                            "SwapAttention: backend "
+                            f"{self._config.l3_backend} requires a "
+                            "cpu_topology"
+                        )
+                    new_pools["l3_k"] = executor.allocate_pinned(l3_shape, dtype)
+                    new_pools["l3_v"] = executor.allocate_pinned(l3_shape, dtype)
 
-            scratch = allocate_cpu_l3_scratch(
-                l2_budget=l2,
-                l3_budget=l3,
-                pending_capacity=pending,
+            if cpu_l3:
+                if executor is None:
+                    raise RuntimeError(
+                        "SwapAttention: backend "
+                        f"{self._config.l3_backend} requires a cpu_topology"
+                    )
+                cpu_l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
+                new_pools["cpu_l2_k"] = executor.allocate_pinned(
+                    cpu_l2_shape, dtype
+                )
+                new_pools["cpu_l2_v"] = executor.allocate_pinned(
+                    cpu_l2_shape, dtype
+                )
+                new_pools["cpu_l2_seq"] = torch.zeros(
+                    nlayers, cap, l2, dtype=torch.int64
+                )
+                new_pools["cpu_l2_sink"] = torch.zeros(
+                    nlayers, cap, l2, dtype=torch.bool
+                )
+
+            if executor is not None:
+                pinned_tensors = [
+                    tensor
+                    for tensor in new_pools.values()
+                    if tensor.device.type == "cpu" and tensor.is_pinned()
+                ]
+                if pinned_tensors:
+                    executor.first_touch(pinned_tensors)
+                scratch = executor.allocate_pinned((2, 8, 128), torch.float16)
+                executor.first_touch([scratch])
+                self._retention_scratch = scratch
+                self._retention_scratch_alias = (
+                    torch.ops._C.get_cuda_view_from_cpu_tensor(scratch)
+                )
+            else:
+                self._retention_scratch = None
+                self._retention_scratch_alias = None
+
+            max_kv_rows = max(
+                2 + MAX_TARGET_ROWS,
+                *(
+                    budget
+                    for budget in (
+                        l1,
+                        l2 if self._config.uses_l2 else 0,
+                        l3 if self._config.uses_l3 else 0,
+                    )
+                ),
+            )
+            self._target_workspace = allocate_target_attention_workspace(
+                max_target_rows=MAX_TARGET_ROWS,
+                max_kv_rows=max_kv_rows,
+                q_heads=q_heads,
+                head_dim=head_dim,
+                device=device,
+                num_kv_groups=q_heads // kv_heads,
+            )
+            warm_target_attention_kernels(self._target_workspace)
+
+            self._pools = new_pools
+            self._layer_names = active_layers
+            self._layer_idx = {name: i for i, name in enumerate(active_layers)}
+            self._contract = contract
+            self._q_heads = q_heads
+            self._kv_heads = kv_heads
+            self._head_dim = head_dim
+            self._dtype = dtype
+            self._sizing = calculate_swapatt_pool_sizing(
+                config=self._config,
+                active_layer_count=nlayers,
+                request_capacity=cap,
+                q_heads=q_heads,
                 kv_heads=kv_heads,
                 head_dim=head_dim,
                 dtype=dtype,
-                pin_memory=pin,
             )
-            self._l3_scratch = scratch
+            self._precreate_layer_states()
+        except Exception:
+            self.close()
+            raise
 
-            if device.type == "cuda":
-                self._transfer_stream = torch.cuda.Stream(device=device)
-            else:
-                self._transfer_stream = None
-
-        self._pools = new_pools
-        self._layer_names = active_layers
-        self._layer_idx = {name: i for i, name in enumerate(active_layers)}
-
-        total_bytes = sum(t.numel() * t.element_size() for t in self._pools.values())
+        total_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in self._pools.values()
+        )
         logger.info(
-            "SwapAttention runtime pool: %d layers, %d slots, %.1f MiB GPU",
+            "SwapAttention runtime pool: %d layers, %d slots, %.1f MiB GPU, "
+            "%.1f MiB pinned CPU",
             nlayers,
             cap,
-            total_bytes / (1024 * 1024),
+            self._sizing.gpu_compact_pool_bytes / (1024 * 1024),
+            self._sizing.cpu_pinned_pool_bytes / (1024 * 1024),
         )
+
+    def _precreate_layer_states(self) -> None:
+        """Precreate one ``SwapAttentionLayerState`` per (layer, slot).
+
+        Disabled tiers alias the non-empty L1 storage and permanently carry
+        ``fill=0, start=0``; the producer never reads the alias.
+        """
+        cap = self._max_num_reqs
+        l1_k_pool = self._pools["l1_k"]
+        l1_v_pool = self._pools["l1_v"]
+        l2_k_pool = self._pools.get("l2_k")
+        l2_v_pool = self._pools.get("l2_v")
+        l3_k_pool = self._pools.get("l3_k")
+        l3_v_pool = self._pools.get("l3_v")
+        scratch_alias = self._retention_scratch_alias
+        self._layer_states = []
+        for li in range(len(self._layer_names)):
+            layer_states: list[SwapAttentionLayerState] = []
+            for slot in range(cap):
+                l1_k = l1_k_pool[li, slot]
+                l1_v = l1_v_pool[li, slot]
+                if l2_k_pool is not None:
+                    l2_k = l2_k_pool[li, slot]
+                    l2_v = l2_v_pool[li, slot]
+                else:
+                    l2_k, l2_v = l1_k, l1_v
+                if l3_k_pool is not None:
+                    l3_k = l3_k_pool[li, slot]
+                    l3_v = l3_v_pool[li, slot]
+                else:
+                    l3_k, l3_v = l1_k, l1_v
+                layer_states.append(
+                    SwapAttentionLayerState(
+                        l1_k=l1_k,
+                        l1_v=l1_v,
+                        l2_k=l2_k,
+                        l2_v=l2_v,
+                        tail_q=None,
+                        phase=SwapAttentionPhase.PREFILLING,
+                        l1_span=KvSpan(l1_k, l1_v),
+                        l2_span=(
+                            KvSpan(l2_k, l2_v)
+                            if l2_k_pool is not None
+                            else KvSpan(l1_k, l1_v, 0, 0)
+                        ),
+                        block_span=(
+                            KvSpan(scratch_alias, scratch_alias)
+                            if scratch_alias is not None
+                            else KvSpan(l1_k, l1_v, 0, 0)
+                        ),
+                        l3_span=(
+                            KvSpan(l3_k, l3_v)
+                            if l3_k_pool is not None
+                            else KvSpan(l1_k, l1_v, 0, 0)
+                        ),
+                    )
+                )
+            self._layer_states.append(layer_states)
+
+    def _sync_layer_phases(self, slot: int) -> None:
+        if not self._layer_states:
+            return
+        phase = SwapAttentionPhase(int(self._phases[slot].item()))
+        for layer_states in self._layer_states:
+            layer_states[slot].phase = phase
 
     def add_request(self, req_id: str) -> None:
         if self._closed:
@@ -319,19 +587,23 @@ class SwapAttentionRuntime:
         if entry is None:
             return
         slot, _gen = entry
-        with self._generation_lock:
-            self._slot_generations[slot] += 1
 
-        if self._worker is not None:
-            self._worker.cancel_slot(slot, timeout_s=2.0)
-
-        keys_to_remove = [
-            k for k in self._cpu_l3_epochs if k.slot == slot
-        ]
-        for k in keys_to_remove:
-            self._cpu_sync_publications.pop(k, None)
-            self._cpu_l3_epochs.pop(k, None)
-            self._step_ingress_checkpoints.pop(k, None)
+        for key in ("l1_fill", "l1_start", "l2_fill", "l3_fill"):
+            if key in self._pools:
+                self._pools[key][:, slot] = 0
+        for key in ("l1_seq", "l2_seq", "l3_seq", "cpu_l2_seq"):
+            if key in self._pools:
+                self._pools[key][:, slot] = 0
+        if "cpu_l2_sink" in self._pools:
+            self._pools["cpu_l2_sink"][:, slot] = False
+        for key in (
+            "l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v",
+            "cpu_l2_k", "cpu_l2_v",
+        ):
+            if key in self._pools:
+                self._pools[key][:, slot].zero_()
+        if "l3_staging" in self._pools:
+            self._pools["l3_staging"][slot].zero_()
 
         self._free_slots.append(slot)
         self._last_processed_tokens[slot] = 0
@@ -341,97 +613,25 @@ class SwapAttentionRuntime:
                 layer_marks.discard(slot)
 
         self._phases[slot] = SwapAttentionPhase.PREFILLING.value
-
-        if "tail_q" in self._pools:
-            self._pools["tail_q"][:, slot].zero_()
-        if "tail_q_fill" in self._pools:
-            self._pools["tail_q_fill"][:, slot] = 0
-        if "l1_fill" in self._pools:
-            self._pools["l1_fill"][:, slot] = 0
-        for key in ["l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v"]:
-            if key in self._pools:
-                self._pools[key][:, slot].zero_()
-        for key in ["l2_fill", "l3_fill"]:
-            if key in self._pools:
-                self._pools[key][:, slot] = 0
-        if "l3_staging" in self._pools:
-            self._pools["l3_staging"][slot].zero_()
-
-        for key in [
-            "l1_seq", "cpu_l2_k", "cpu_l2_v", "cpu_l2_seq",
-            "cpu_l2_sink", "l3_seq", "pending_gpu_k", "pending_gpu_v",
-            "pending_cpu_k", "pending_cpu_v", "pending_seq",
-            "query_staging", "query_cpu",
-        ]:
-            if key in self._pools:
-                tensor = self._pools[key]
-                if tensor.ndim >= 2 and tensor.shape[1] == self._max_num_reqs:
-                    tensor[:, slot].zero_()
-                elif tensor.ndim >= 1 and tensor.shape[0] == self._max_num_reqs:
-                    tensor[slot].zero_()
-                else:
-                    tensor[:, slot].zero_()
-
+        self._sync_layer_phases(slot)
         self.increment_counter("requests_removed")
 
-    def close(self, timeout_s: float = 5.0) -> None:
+    def close(self) -> None:
+        """Close the executor exactly once and restore the saved ATen count."""
         if self._closed:
             return
         self._closed = True
 
-        if self._worker is not None:
+        if self._cpu_executor is not None:
             try:
-                ws = self._worker.snapshot_and_drain_stats()
-                self._merge_worker_stats(ws)
+                self._cpu_executor.close()
             except Exception:
                 logger.warning(
-                    "SwapAttention: error draining worker stats on close",
+                    "SwapAttention: error closing CPU partial pool",
                     exc_info=True,
                 )
+            self._cpu_executor = None
 
-        with self._generation_lock:
-            for slot in range(self._max_num_reqs):
-                self._slot_generations[slot] += 1
-
-        if self._worker is not None:
-            try:
-                self._worker.close(timeout_s=timeout_s)
-                if self._worker._thread is not None and self._worker._thread.is_alive():
-                    self.increment_counter("cpu_l3_shutdown_timeouts")
-                    logger.warning(
-                        "SwapAttention: CPU L3 worker did not stop within "
-                        "timeout_s=%.1f", timeout_s
-                    )
-            except Exception:
-                logger.warning(
-                    "SwapAttention: error closing CPU L3 worker", exc_info=True
-                )
-            self._worker = None
-
-        if self._transfer_stream is not None:
-            try:
-                self._transfer_stream.synchronize()
-            except Exception:
-                pass
-
-        for epoch in list(self._cpu_l3_epochs.values()):
-            for attr in (
-                "candidate_ready_event",
-                "ingress_ready_event",
-                "publication_h2d_event",
-                "bootstrap_ready_event",
-            ):
-                event = getattr(epoch, attr, None)
-                if isinstance(event, torch.cuda.Event):
-                    try:
-                        event.synchronize()
-                    except Exception:
-                        pass
-
-        self._cpu_l3_epochs.clear()
-        self._cpu_sync_publications.clear()
-        self._step_ingress_checkpoints.clear()
-        self._staged_cpu_l3_tasks.clear()
         self._batch_ctx = None
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
@@ -456,30 +656,13 @@ class SwapAttentionRuntime:
             raise RuntimeError(
                 f"SwapAttention: no state for req_id={req_id}"
             )
-        slot, _gen = entry
         if layer_name not in self._layer_idx:
             raise RuntimeError(
                 f"SwapAttention: layer {layer_name} not in active layers"
             )
         li = self._layer_idx[layer_name]
-
-        l1_k = self._pools.get("l1_k")
-        l1_v = self._pools.get("l1_v")
-        l2_k = self._pools.get("l2_k")
-        l2_v = self._pools.get("l2_v")
-        tail_q = self._pools.get("tail_q")
-
-        phase_val = int(self._phases[slot].item())
-        phase = SwapAttentionPhase(phase_val)
-
-        return SwapAttentionLayerState(
-            l1_k=l1_k[li, slot] if l1_k is not None else None,
-            l1_v=l1_v[li, slot] if l1_v is not None else None,
-            l2_k=l2_k[li, slot] if l2_k is not None else None,
-            l2_v=l2_v[li, slot] if l2_v is not None else None,
-            tail_q=tail_q[li, slot] if tail_q is not None else None,
-            phase=phase,
-        )
+        slot, _gen = entry
+        return self._layer_states[li][slot]
 
     # ------------------------------------------------------------------
     # Resolver and error construction
@@ -494,31 +677,6 @@ class SwapAttentionRuntime:
             raise self.state_error(req_id, layer_name, "layer is not active")
         slot, _generation = entry
         return slot, layer_idx
-
-    # ------------------------------------------------------------------
-    # Generation isolation
-    # ------------------------------------------------------------------
-
-    def current_key(self, req_id: str, layer_name: str) -> CpuL3Key:
-        slot, layer_idx = self._resolve(req_id, layer_name)
-        generation = self._req_id_to_slot[req_id][1]
-        return CpuL3Key(slot, generation, layer_idx)
-
-    def is_generation_current(self, key: CpuL3Key) -> bool:
-        with self._generation_lock:
-            return self._slot_generations[key.slot] == key.generation
-
-    def require_current_key(self, key: CpuL3Key) -> None:
-        if not self.is_generation_current(key):
-            raise RuntimeError(
-                "SwapAttention CPU L3 stale slot generation: "
-                f"slot={key.slot} generation={key.generation}"
-            )
-
-    @contextmanager
-    def generation_commit_guard(self, key: CpuL3Key) -> Iterator[bool]:
-        with self._generation_lock:
-            yield self._slot_generations[key.slot] == key.generation
 
     def state_error(
         self, req_id: str, layer_name: str, detail: str
@@ -562,14 +720,18 @@ class SwapAttentionRuntime:
             "l1_fill", req_id, layer_name, fill, self._config.l1_budget
         )
 
-    def get_tail_q_fill(self, req_id: str, layer_name: str) -> int:
+    def get_l1_start(self, req_id: str, layer_name: str) -> int:
         slot, layer_idx = self._resolve(req_id, layer_name)
-        return int(self._pools["tail_q_fill"][layer_idx, slot].item())
+        return int(self._pools["l1_start"][layer_idx, slot].item())
 
-    def set_tail_q_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        self._set_fill(
-            "tail_q_fill", req_id, layer_name, fill, self._config.l1_budget
-        )
+    def set_l1_start(self, req_id: str, layer_name: str, start: int) -> None:
+        if not 0 <= start < self._config.l1_budget:
+            raise RuntimeError(
+                f"SwapAttention: req_id={req_id} layer={layer_name} "
+                f"l1_start={start} exceeds capacity={self._config.l1_budget}"
+            )
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        self._pools["l1_start"][layer_idx, slot] = start
 
     def get_l2_fill(self, req_id: str, layer_name: str) -> int:
         slot, layer_idx = self._resolve(req_id, layer_name)
@@ -601,6 +763,7 @@ class SwapAttentionRuntime:
             )
         slot, _gen = entry
         self._phases[slot] = phase.value
+        self._sync_layer_phases(slot)
 
     def get_phase(self, req_id: str) -> SwapAttentionPhase:
         entry = self._req_id_to_slot.get(req_id)
@@ -631,24 +794,9 @@ class SwapAttentionRuntime:
         if current is not None:
             setattr(self._counters, name, current + value)
 
-    def _merge_worker_stats(self, worker_stats: "CpuL3WorkerStats") -> None:
-        if not self._metrics_enabled:
-            return
-        self.increment_counter("cpu_l3_tasks_submitted", worker_stats.tasks_submitted)
-        self.increment_counter("cpu_l3_tasks_completed", worker_stats.tasks_completed)
-        self.increment_counter("cpu_l3_mailbox_coalesced", worker_stats.mailbox_coalesced)
-        self.increment_counter("cpu_l3_tasks_stale", worker_stats.tasks_stale)
-        self.increment_counter("cpu_l3_tasks_cancelled", worker_stats.tasks_cancelled)
-        self.increment_counter("cpu_l3_worker_errors", worker_stats.worker_errors)
-        self.increment_counter("cpu_l3_worker_queue_ns", worker_stats.worker_queue_ns)
-        self.increment_counter("cpu_l3_worker_score_ns", worker_stats.worker_score_ns)
-
     def snapshot_and_drain_counter_deltas(self) -> dict[str, int] | None:
         if not self._metrics_enabled:
             return None
-        if self._worker is not None:
-            ws = self._worker.snapshot_and_drain_stats()
-            self._merge_worker_stats(ws)
         counters = self._counters
         last = self._last_drained
         deltas: dict[str, int] = {}
@@ -661,26 +809,16 @@ class SwapAttentionRuntime:
             "bootstrap_layer_calls",
             "compact_decode_layer_calls",
             "native_full_attn_layer_calls",
-            "l3_score_checks",
-            "l3_triggered_rebalances",
-            "l3_h2d_bytes",
-            "l3_d2h_bytes",
-            "cpu_l3_query_d2h_bytes",
-            "cpu_l3_candidate_d2h_bytes",
-            "cpu_l3_bootstrap_d2h_bytes",
-            "cpu_l3_publication_h2d_bytes",
-            "cpu_l3_tasks_submitted",
-            "cpu_l3_tasks_completed",
-            "cpu_l3_publications_applied",
-            "cpu_l3_mailbox_coalesced",
-            "cpu_l3_tasks_stale",
-            "cpu_l3_tasks_cancelled",
-            "cpu_l3_sync_drains",
-            "cpu_l3_shutdown_timeouts",
-            "cpu_l3_worker_score_ns",
-            "cpu_l3_worker_queue_ns",
-            "cpu_l3_publication_apply_ns",
-            "cpu_l3_worker_errors",
+            "l3_ingest_d2h_bytes",
+            "l1_eviction_d2h_bytes",
+            "l2_replica_h2d_bytes",
+            "target_query_d2h_bytes",
+            "partial_result_h2d_bytes",
+            "complete_l3_h2d_bytes",
+            "complete_l3_d2h_bytes",
+            "cpu_partial_tasks",
+            "cpu_partial_failures",
+            "target_split_attn_layer_calls",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -688,16 +826,14 @@ class SwapAttentionRuntime:
             setattr(last, field_name, total)
             if delta != 0:
                 deltas[field_name] = delta
-        hwm = self._pending_high_watermark
-        prev_hwm = getattr(last, "cpu_l3_pending_high_watermark", 0)
-        if hwm != prev_hwm:
-            deltas["cpu_l3_pending_high_watermark"] = hwm
-        setattr(last, "cpu_l3_pending_high_watermark", hwm)
-        max_lag = self._max_observed_lag_steps
-        prev_lag = getattr(last, "cpu_l3_max_observed_lag_steps", 0)
-        if max_lag != prev_lag:
-            deltas["cpu_l3_max_observed_lag_steps"] = max_lag
-        setattr(last, "cpu_l3_max_observed_lag_steps", max_lag)
+        h2d_total = counters.complete_l3_h2d_bytes
+        d2h_total = counters.complete_l3_d2h_bytes
+        h2d_prev = last.complete_l3_h2d_bytes
+        d2h_prev = last.complete_l3_d2h_bytes
+        transfer = (h2d_total - h2d_prev) + (d2h_total - d2h_prev)
+        setattr(last, "complete_l3_transfer_bytes", h2d_total + d2h_total)
+        if transfer != 0:
+            deltas["complete_l3_transfer_bytes"] = transfer
         return deltas
 
     def begin_step(self, batch: SwapAttentionBatchContext) -> None:
@@ -858,8 +994,10 @@ class SwapAttentionRuntime:
 
         for slot in ready_slots:
             self._phases[slot] = SwapAttentionPhase.READY.value
+            self._sync_layer_phases(slot)
         for slot in compressed_slots:
             self._phases[slot] = SwapAttentionPhase.COMPRESSED.value
+            self._sync_layer_phases(slot)
 
         compressed_req_ids = [
             slot_to_req[slot] for slot in sorted(compressed_slots)
@@ -877,8 +1015,6 @@ class SwapAttentionRuntime:
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
 
-        dispatched_ids = self._dispatch_staged_cpu_l3_tasks()
-
         self._batch_ctx = None
         return compressed_req_ids
 
@@ -888,603 +1024,306 @@ class SwapAttentionRuntime:
         self._batch_ctx = None
 
     def abort_step(self) -> None:
-        for key, (decode_step, ring_head, ring_size, last_candidate, next_epoch) in (
-            self._step_ingress_checkpoints.items()
-        ):
-            epoch = self._cpu_l3_epochs.get(key)
-            if epoch is not None:
-                epoch.decode_step = decode_step
-                epoch.ring_head = ring_head
-                epoch.ring_size = ring_size
-                epoch.last_candidate_sequence = last_candidate
-                epoch.next_epoch = next_epoch
-        self._staged_cpu_l3_tasks.clear()
-        self._step_ingress_checkpoints.clear()
-
         if self._batch_ctx is not None:
             for req_id in self._batch_ctx.req_ids:
                 entry = self._req_id_to_slot.get(req_id)
                 if entry is not None:
                     slot, _generation = entry
                     self._phases[slot] = SwapAttentionPhase.INVALID.value
+                    self._sync_layer_phases(slot)
         self._step_layer_ready.clear()
         self._step_layer_compressed.clear()
         self._batch_ctx = None
 
     # ------------------------------------------------------------------
-    # CPU L3 epoch coordination
+    # Target workspace access
     # ------------------------------------------------------------------
 
-    def _get_or_create_epoch(self, key: CpuL3Key) -> _CpuL3EpochState:
-        epoch = self._cpu_l3_epochs.get(key)
-        if epoch is None:
-            epoch = _CpuL3EpochState()
-            if (
-                self._transfer_stream is not None
+    def acquire_target_states(self, rows: int) -> TargetAttentionStates:
+        if self._target_workspace is None:
+            raise RuntimeError(
+                "SwapAttention: target workspace not initialized"
+            )
+        return self._target_workspace.states(rows)
+
+    def release_target_states(self) -> None:
+        if self._target_workspace is None:
+            raise RuntimeError(
+                "SwapAttention: target workspace not initialized"
+            )
+        self._target_workspace.release()
+
+    # ------------------------------------------------------------------
+    # CPU partial bridge
+    # ------------------------------------------------------------------
+
+    def compute_cpu_l3_partial_into(
+        self,
+        req_id: str,
+        layer_name: str,
+        query: torch.Tensor,
+        destination: PartialAttentionState,
+    ) -> None:
+        """Compute the CPU partial state over pinned canonical L3.
+
+        Blocking D2H query copy and H2D result copy; no streams or events.
+        The CPU lease is always released in a ``finally`` block.
+        """
+        if self._closed:
+            raise RuntimeError("SwapAttention runtime is closed")
+        if self._cpu_executor is None:
+            raise RuntimeError(
+                "SwapAttention: CPU partial executor is not initialized"
+            )
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        l3_fill = int(self._pools["l3_fill"][layer_idx, slot].item())
+        if l3_fill == 0:
+            empty_partial_state_(destination)
+            return
+
+        lease = self._cpu_executor.lease(query.shape[0])
+        try:
+            lease.query.copy_(query)
+            self.increment_counter(
+                "target_query_d2h_bytes", query.numel() * query.element_size()
+            )
+            torch.cuda.synchronize(query.device)
+
+            keys = self._pools["l3_k"][layer_idx, slot, :l3_fill]
+            values = self._pools["l3_v"][layer_idx, slot, :l3_fill]
+            num_kv_groups = self._q_heads // self._kv_heads
+            scale = self._head_dim**-0.5
+            try:
+                self._cpu_executor.compute_into(
+                    lease, keys, values, l3_fill, num_kv_groups, scale
+                )
+            except BaseException:
+                self.increment_counter("cpu_partial_failures")
+                raise
+            self.increment_counter("cpu_partial_tasks")
+
+            destination.output.copy_(lease.state.output)
+            destination.lse.copy_(lease.state.lse)
+            nbytes = (
+                destination.output.numel() + destination.lse.numel()
+            ) * 4
+            self.increment_counter("partial_result_h2d_bytes", nbytes)
+            torch.cuda.synchronize(destination.output.device)
+            destination.is_empty = False
+            destination.status.zero_()
+            validate_partial_state_values_cuda(destination)
+        finally:
+            self._cpu_executor.release(lease)
+
+    # ------------------------------------------------------------------
+    # Snapshot
+    # ------------------------------------------------------------------
+
+    def _lease_bytes(self) -> int:
+        executor = self._cpu_executor
+        leases = getattr(executor, "_leases", None)
+        if leases is None:
+            return 0
+        seen: set[int] = set()
+        total = 0
+        for lease in leases.values():
+            for tensor in (
+                lease.query,
+                lease.state.output,
+                lease.state.lse,
+                lease.state.status,
             ):
-                epoch.candidate_ready_event = torch.cuda.Event()
-                epoch.ingress_ready_event = torch.cuda.Event()
-                epoch.publication_h2d_event = torch.cuda.Event()
-                epoch.bootstrap_ready_event = torch.cuda.Event()
-            self._cpu_l3_epochs[key] = epoch
-        return epoch
+                storage = tensor.untyped_storage()
+                key = storage.data_ptr()
+                if key not in seen:
+                    seen.add(key)
+                    total += storage.nbytes()
+        return total
 
-    def _resolve_capacity(self, key: CpuL3Key) -> int:
-        return self._config.resolved_pending_capacity
+    def _target_workspace_bytes(self) -> int:
+        workspace = self._target_workspace
+        if workspace is None:
+            return 0
+        seen: set[int] = set()
+        total = 0
+        for row_states in workspace._states.values():
+            for state in (
+                row_states.hot,
+                row_states.block,
+                row_states.cold,
+                row_states.gpu_union,
+                row_states.final,
+            ):
+                for tensor in (state.output, state.lse, state.status):
+                    storage = tensor.untyped_storage()
+                    key = storage.data_ptr()
+                    if key not in seen:
+                        seen.add(key)
+                        total += storage.nbytes()
+        return total
 
-    def begin_cpu_decode(
-        self, req_id: str, layer_name: str, current_stream
-    ) -> int:
-        key = self.current_key(req_id, layer_name)
-        epoch = self._get_or_create_epoch(key)
-        epoch.decode_step += 1
-        step = epoch.decode_step
-
-        self.release_cpu_publication(req_id, layer_name, step, current_stream)
-
-        self._step_ingress_checkpoints[key] = (
-            epoch.decode_step,
-            epoch.ring_head,
-            epoch.ring_size,
-            epoch.last_candidate_sequence,
-            epoch.next_epoch,
+    def _memory_inventory(self) -> dict[str, int]:
+        pool_bytes: dict[str, int] = {}
+        tier_bytes = 0
+        gpu_bytes = 0
+        pinned_bytes = 0
+        for name, tensor in self._pools.items():
+            nbytes = tensor.numel() * tensor.element_size()
+            pool_bytes[name] = nbytes
+            if name == "l3_staging":
+                gpu_bytes += nbytes
+            elif name in _TIER_POOL_NAMES:
+                tier_bytes += nbytes
+                if tensor.device.type == "cuda":
+                    gpu_bytes += nbytes
+                elif tensor.is_pinned():
+                    pinned_bytes += nbytes
+        scratch_bytes = (
+            self._retention_scratch.untyped_storage().nbytes()
+            if self._retention_scratch is not None
+            else 0
         )
-        return step
+        lease_bytes = self._lease_bytes()
+        return {
+            "tier_pool_bytes": tier_bytes,
+            "target_workspace_bytes": self._target_workspace_bytes(),
+            "cpu_transfer_lease_bytes": lease_bytes,
+            "retention_scratch_bytes": scratch_bytes,
+            "gpu_compact_pool_bytes": gpu_bytes,
+            "cpu_pinned_pool_bytes": pinned_bytes + lease_bytes + scratch_bytes,
+            "pool_bytes": pool_bytes,
+        }
 
-    def append_cpu_candidate(
-        self, req_id: str, layer_name: str, sequence: int,
-        key: torch.Tensor, value: torch.Tensor,
-    ) -> None:
-        if sequence < 0:
-            raise RuntimeError(
-                "SwapAttention CPU L3: negative candidate sequence {sequence}"
-            )
-        ckey = self.current_key(req_id, layer_name)
-        epoch = self._cpu_l3_epochs.get(ckey)
-        if epoch is None:
-            raise RuntimeError(
-                "SwapAttention CPU L3: no epoch state for {ckey}"
-            )
-
-        if ckey not in self._step_ingress_checkpoints:
-            self._step_ingress_checkpoints[ckey] = (
-                epoch.decode_step,
-                epoch.ring_head,
-                epoch.ring_size,
-                epoch.last_candidate_sequence,
-                epoch.next_epoch,
-            )
-
-        capacity = self._resolve_capacity(ckey)
-        if epoch.ring_size >= capacity:
-            raise RuntimeError(
-                "SwapAttention CPU L3: pending ring overflow, "
-                f"ring_size={epoch.ring_size} >= capacity={capacity}"
-            )
-
-        li = self._layer_idx[layer_name]
-        slot = ckey.slot
-        pos = (epoch.ring_head + epoch.ring_size) % capacity
-
-        self._pools["pending_gpu_k"][li, slot, pos] = key
-        self._pools["pending_gpu_v"][li, slot, pos] = value
-
-        if "pending_cpu_k" in self._pools:
-            stream = self._transfer_stream
-            if stream is not None and key.device.type == "cuda":
-                prod_event = torch.cuda.Event()
-                prod_event.record()
-                stream.wait_event(prod_event)
-                with torch.cuda.stream(stream):
-                    self._pools["pending_cpu_k"][li, slot, pos].copy_(
-                        self._pools["pending_gpu_k"][li, slot, pos],
-                        non_blocking=True,
-                    )
-                    self._pools["pending_cpu_v"][li, slot, pos].copy_(
-                        self._pools["pending_gpu_v"][li, slot, pos],
-                        non_blocking=True,
-                    )
-                if epoch.candidate_ready_event is not None:
-                    epoch.candidate_ready_event.record(stream)
-                elem = key.element_size()
-                nbytes = key.numel() * elem + value.numel() * elem
-                self.increment_counter("cpu_l3_candidate_d2h_bytes", nbytes)
-            else:
-                self._pools["pending_cpu_k"][li, slot, pos] = key
-                self._pools["pending_cpu_v"][li, slot, pos] = value
-
-        self._pools["pending_seq"][li, slot, pos] = sequence
-
-        epoch.last_candidate_sequence = sequence
-        epoch.ring_size += 1
-        if epoch.ring_size > self._pending_high_watermark:
-            self._pending_high_watermark = epoch.ring_size
-
-    def pending_gpu_parts(
-        self, req_id: str, layer_name: str
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-        ckey = self.current_key(req_id, layer_name)
-        epoch = self._cpu_l3_epochs.get(ckey)
-        if epoch is None or epoch.ring_size == 0:
-            return [], []
-
-        li = self._layer_idx[layer_name]
-        slot = ckey.slot
-        capacity = self._resolve_capacity(ckey)
-
-        k_tensor = self._pools["pending_gpu_k"][li, slot]
-        v_tensor = self._pools["pending_gpu_v"][li, slot]
-
-        head = epoch.ring_head
-        tail = (head + epoch.ring_size) % capacity
-        if tail > head or epoch.ring_size == 0:
-            return (
-                [k_tensor[head : head + epoch.ring_size]],
-                [v_tensor[head : head + epoch.ring_size]],
-            )
-        elif tail == 0:
-            return (
-                [k_tensor[head:capacity]],
-                [v_tensor[head:capacity]],
-            )
-        else:
-            return (
-                [k_tensor[head:capacity], k_tensor[0:tail]],
-                [v_tensor[head:capacity], v_tensor[0:tail]],
-            )
-
-    def stage_cpu_epoch(
-        self, req_id: str, layer_name: str, step: int, query: torch.Tensor,
-    ) -> None:
-        if step % self._config.l3_max_lag_steps != 0:
-            return
-
-        key = self.current_key(req_id, layer_name)
-        epoch = self._cpu_l3_epochs.get(key)
-        if epoch is None:
-            return
-
-        if epoch.outstanding_epoch is not None:
-            raise RuntimeError(
-                "SwapAttention CPU L3: second outstanding epoch, "
-                f"current outstanding={epoch.outstanding_epoch}"
-            )
-
-        li = self._layer_idx[layer_name]
-        slot = key.slot
-        capacity = self._resolve_capacity(key)
-
-        state = CpuL3State(
-            l2_k=self._pools["cpu_l2_k"][li, slot].clone(),
-            l2_v=self._pools["cpu_l2_v"][li, slot].clone(),
-            l2_seq=self._pools["cpu_l2_seq"][li, slot].clone(),
-            l2_sink=self._pools["cpu_l2_sink"][li, slot].clone(),
-            l3_k=self._pools["l3_k"][li, slot].clone(),
-            l3_v=self._pools["l3_v"][li, slot].clone(),
-            l3_seq=self._pools["l3_seq"][li, slot].clone(),
-            l2_fill=int(self._pools["l2_fill"][li, slot].item()),
-            l3_fill=int(self._pools["l3_fill"][li, slot].item()),
-        )
-
-        stream = self._transfer_stream
-
-        if stream is not None and query.device.type == "cuda":
-            self._pools["query_staging"][li, slot] = query
-            prod_event = torch.cuda.Event()
-            prod_event.record()
-            stream.wait_event(prod_event)
-            with torch.cuda.stream(stream):
-                self._pools["query_cpu"][li, slot].copy_(
-                    self._pools["query_staging"][li, slot],
-                    non_blocking=True,
-                )
-            if epoch.ingress_ready_event is not None:
-                epoch.ingress_ready_event.record(stream)
-            elem = query.element_size()
-            self.increment_counter(
-                "cpu_l3_query_d2h_bytes", query.numel() * elem
-            )
-            batch_query = self._pools["query_cpu"][li, slot]
-        elif "pending_cpu_k" in self._pools:
-            batch_query = query
-        else:
-            batch_query = query
-
-        batch = CpuL3Batch(
-            query=batch_query,
-            candidate_k=self._pools["pending_cpu_k"][li, slot]
-            if "pending_cpu_k" in self._pools
-            else self._pools["pending_gpu_k"][li, slot],
-            candidate_v=self._pools["pending_cpu_v"][li, slot]
-            if "pending_cpu_v" in self._pools
-            else self._pools["pending_gpu_v"][li, slot],
-            candidate_seq=self._pools["pending_seq"][li, slot],
-            candidate_head=epoch.ring_head,
-            candidate_fill=epoch.ring_size,
-        )
-
-        epoch_num = epoch.next_epoch
-        release_step = step + self._config.l3_max_lag_steps
-
-        def _make_commit_guard(key: CpuL3Key):
-            def _guard():
-                return self.generation_commit_guard(key)
-            return _guard
-
-        task = CpuL3Task(
-            key=key,
-            epoch=epoch_num,
-            release_step=release_step,
-            state=state,
-            batch=batch,
-            ready_event=epoch.ingress_ready_event,
-            commit_guard=_make_commit_guard(key),
-            submitted_ns=0,
-        )
-
-        epoch.staged_task = task
-        self._staged_cpu_l3_tasks.append(task)
-        epoch.next_epoch += 1
-        epoch.submitted_through_sequence = epoch.last_candidate_sequence
-
-    def release_cpu_publication(
-        self, req_id: str, layer_name: str, step: int, current_stream
-    ) -> None:
-        key = self.current_key(req_id, layer_name)
-        epoch = self._cpu_l3_epochs.get(key)
-        if epoch is None:
-            return
-        if epoch.release_step is None or step != epoch.release_step:
-            return
-
-        if self._config.l3_backend == "cpu_async":
-            worker = self._worker
-            if worker is None:
-                raise RuntimeError("SwapAttention CPU L3: no worker for cpu_async")
-            pub = worker.poll(key, epoch.outstanding_epoch)
-            if pub is None:
-                pub = worker.wait(key, epoch.outstanding_epoch)
-                self.increment_counter("cpu_l3_sync_drains")
-            if pub.result.triggered:
-                self.increment_counter("l3_triggered_rebalances")
-        else:
-            pub = self._cpu_sync_publications.get(key)
-            if pub is None:
-                raise RuntimeError(
-                    f"SwapAttention CPU L3: no publication for {key}"
-                )
-            self.require_current_key(key)
-
-        if not self.is_generation_current(key):
-            return
-        if pub.epoch != epoch.outstanding_epoch:
-            raise RuntimeError(
-                f"SwapAttention CPU L3: publication epoch mismatch "
-                f"expected={epoch.outstanding_epoch} got={pub.epoch}"
-            )
-
-        if pub.result.committed:
-            apply_start_ns = time.perf_counter_ns()
-            self.increment_counter("cpu_l3_publications_applied")
-
-            li = self._layer_idx[layer_name]
-            slot = key.slot
-            task = epoch.staged_task
-            if task is not None:
-                state = task.state
-
-                self._pools["cpu_l2_k"][li, slot, :state.l2_fill] = (
-                    state.l2_k[:state.l2_fill]
-                )
-                self._pools["cpu_l2_v"][li, slot, :state.l2_fill] = (
-                    state.l2_v[:state.l2_fill]
-                )
-                self._pools["cpu_l2_seq"][li, slot, :state.l2_fill] = (
-                    state.l2_seq[:state.l2_fill]
-                )
-                self._pools["cpu_l2_sink"][li, slot, :state.l2_fill] = (
-                    state.l2_sink[:state.l2_fill]
-                )
-
-                stream = self._transfer_stream
-                l2_fill = state.l2_fill
-
-                if stream is not None:
-                    with torch.cuda.stream(stream):
-                        self._pools["l2_k"][li, slot, :l2_fill].copy_(
-                            self._pools["cpu_l2_k"][li, slot, :l2_fill],
-                            non_blocking=True,
-                        )
-                        self._pools["l2_v"][li, slot, :l2_fill].copy_(
-                            self._pools["cpu_l2_v"][li, slot, :l2_fill],
-                            non_blocking=True,
-                        )
-                    if epoch.publication_h2d_event is not None:
-                        epoch.publication_h2d_event.record(stream)
-                    elem = state.l2_k.element_size()
-                    nbytes = (
-                        l2_fill * state.l2_k[0].numel() * elem
-                        + l2_fill * state.l2_v[0].numel() * elem
-                    )
-                    self.increment_counter(
-                        "cpu_l3_publication_h2d_bytes", nbytes
-                    )
-
-                    wait_stream = (
-                        current_stream
-                        if current_stream is not None
-                        else torch.cuda.current_stream()
-                    )
-                    if epoch.publication_h2d_event is not None:
-                        wait_stream.wait_event(epoch.publication_h2d_event)
-                else:
-                    self._pools["l2_k"][li, slot, :l2_fill] = (
-                        state.l2_k[:l2_fill]
-                    )
-                    self._pools["l2_v"][li, slot, :l2_fill] = (
-                        state.l2_v[:l2_fill]
-                    )
-
-                self._pools["l2_fill"][li, slot] = l2_fill
-
-                self._pools["l3_k"][li, slot, :state.l3_fill] = (
-                    state.l3_k[:state.l3_fill]
-                )
-                self._pools["l3_v"][li, slot, :state.l3_fill] = (
-                    state.l3_v[:state.l3_fill]
-                )
-                self._pools["l3_seq"][li, slot, :state.l3_fill] = (
-                    state.l3_seq[:state.l3_fill]
-                )
-                self._pools["l3_fill"][li, slot] = state.l3_fill
-
-            consumed = pub.result.consumed_through_sequence
-            if consumed >= 0 and epoch.ring_size > 0:
-                capacity = self._resolve_capacity(key)
-                advance = 0
-                for i in range(epoch.ring_size):
-                    pos = (epoch.ring_head + i) % capacity
-                    seq = int(self._pools["pending_seq"][li, slot, pos].item())
-                    if seq <= consumed:
-                        advance += 1
-                    else:
-                        break
-                epoch.ring_head = (epoch.ring_head + advance) % capacity
-                epoch.ring_size -= advance
-
-        if self._config.l3_backend == "cpu_sync":
-            self._cpu_sync_publications.pop(key, None)
-        else:
-            worker = self._worker
-            if worker is not None:
-                worker.acknowledge(key, epoch.outstanding_epoch)
-
-        epoch.outstanding_epoch = None
-        epoch.release_step = None
-        epoch.staged_task = None
-        self._outstanding_epoch_count = max(0, self._outstanding_epoch_count - 1)
-        apply_elapsed_ns = int(time.perf_counter_ns() - apply_start_ns)
-        self.increment_counter("cpu_l3_publication_apply_ns", apply_elapsed_ns)
-
-    def _dispatch_staged_cpu_l3_tasks(self) -> list[str]:
-        if not self._staged_cpu_l3_tasks:
+    def _inactive_layer_names(self) -> list[str]:
+        if not self._layer_names or self._contract is None:
             return []
-
-        dispatched_req_ids: list[str] = []
-        backend = self._config.l3_backend
-
-        if backend == "cpu_sync":
-            scratch = self._l3_scratch
-            actual_kv = self._pools["cpu_l2_k"].shape[3]
-            actual_q = self._pools["query_staging"].shape[2]
-            actual_d = self._pools["query_staging"].shape[3]
-            num_kv_groups = actual_q // actual_kv
-            scale = actual_d ** -0.5
-
-            for task in self._staged_cpu_l3_tasks:
-                result = apply_cpu_l3_policy(
-                    task.state,
-                    task.batch,
-                    scratch,
-                    num_kv_groups,
-                    scale,
-                    self._config.num_sink_tokens,
-                    commit_guard=task.commit_guard,
-                )
-                self.increment_counter("l3_score_checks")
-                if result.triggered:
-                    self.increment_counter("l3_triggered_rebalances")
-                pub = CpuL3Publication(
-                    key=task.key,
-                    epoch=task.epoch,
-                    release_step=task.release_step,
-                    result=result,
-                    queue_ns=0,
-                    score_ns=0,
-                )
-                self._cpu_sync_publications[task.key] = pub
-        elif backend == "cpu_async":
-            worker = self._worker
-            if worker is None:
-                raise RuntimeError("SwapAttention CPU L3: no worker for cpu_async")
-            submitted = worker.submit_many(list(self._staged_cpu_l3_tasks))
-            self.increment_counter(
-                "cpu_l3_tasks_submitted", sum(1 for v in submitted if v)
+        num_layers = 28
+        for key, value in self._contract.resolved_config:
+            if key == "num_hidden_layers":
+                num_layers = int(value)
+        active_indices = {
+            index
+            for index in (
+                parse_qwen_layer_index(name) for name in self._layer_names
             )
-            for i, ok in enumerate(submitted):
-                if ok:
-                    self.increment_counter("l3_score_checks")
-
-        for task in self._staged_cpu_l3_tasks:
-            key = task.key
-            epoch = self._cpu_l3_epochs.get(key)
-            if epoch is not None:
-                epoch.outstanding_epoch = task.epoch
-                epoch.release_step = task.release_step
-                self._outstanding_epoch_count += 1
-                if self._outstanding_epoch_count > self._max_observed_lag_steps:
-                    self._max_observed_lag_steps = self._outstanding_epoch_count
-
-            slot_to_req = {
-                slot: req_id
-                for req_id, (slot, _gen) in self._req_id_to_slot.items()
-            }
-            req_id = slot_to_req.get(key.slot)
-            if req_id is not None:
-                dispatched_req_ids.append(req_id)
-
-        self._staged_cpu_l3_tasks.clear()
-        self._step_ingress_checkpoints.clear()
-        return dispatched_req_ids
-
-    def set_worker(self, worker: CpuL3Worker) -> None:
-        self._worker = worker
+            if index is not None
+        }
+        suffix = "self_attn.attn"
+        first_name = self._layer_names[0]
+        first_index = parse_qwen_layer_index(first_name)
+        if first_index is not None:
+            suffix = first_name.split(f"layers.{first_index}.")[1]
+        return [
+            f"model.layers.{i}.{suffix}"
+            for i in range(num_layers)
+            if i not in active_indices
+        ]
 
     def snapshot(self) -> dict[str, object]:
-        active_layer_indices = sorted(self._layer_idx.values())
-        gpu_bytes = sum(
-            tensor.numel() * tensor.element_size()
-            for tensor in self._pools.values()
-            if tensor.device.type == "cuda"
-        )
-        cpu_pinned_bytes = sum(
-            tensor.numel() * tensor.element_size()
-            for tensor in self._pools.values()
-            if tensor.device.type == "cpu" and tensor.is_pinned()
-        )
-        pool_bytes: dict[str, int] = {}
-        for name, tensor in self._pools.items():
-            pool_bytes[name] = tensor.numel() * tensor.element_size()
         phase_counts: dict[str, int] = {}
         for slot in range(self._max_num_reqs):
             val = int(self._phases[slot].item())
             name = SwapAttentionPhase(val).name.lower()
             phase_counts[name] = phase_counts.get(name, 0) + 1
-        pending_capacity = (
-            self._config.resolved_pending_capacity
-            if self._config.uses_cpu_l3
-            else 0
-        )
+        inventory = self._memory_inventory()
+        topology = getattr(self._cpu_executor, "topology", None)
+        contract = self._contract
+        counters = self._counters
         return {
             "pool_initialized": self.is_allocated,
-            "active_layer_indices": active_layer_indices,
-            "active_layer_count": len(active_layer_indices),
+            "model_path": contract.model_path if contract is not None else None,
+            "model_config_sha256": (
+                contract.config_sha256 if contract is not None else None
+            ),
+            "resolved_model_config": (
+                dict(contract.resolved_config)
+                if contract is not None
+                else None
+            ),
+            "projection_shapes": (
+                dict(contract.projection_shapes)
+                if contract is not None
+                else None
+            ),
+            "active_layer_names": list(self._layer_names),
+            "inactive_layer_names": self._inactive_layer_names(),
+            "active_layer_pool_indices": {
+                name: index for index, name in enumerate(self._layer_names)
+            },
+            "active_layer_count": len(self._layer_names),
             "slot_capacity": self._max_num_reqs,
             "active_slots": len(self._req_id_to_slot),
             "peak_active_slots": self._peak_active_slots,
             "prefilling_slots": phase_counts.get("prefilling", 0),
             "ready_slots": phase_counts.get("ready", 0),
             "compressed_slots": phase_counts.get("compressed", 0),
-            "gpu_compact_pool_bytes": gpu_bytes,
-            "cpu_pinned_pool_bytes": cpu_pinned_bytes,
             "l3_backend": self._config.l3_backend,
-            "pending_capacity": pending_capacity,
-            "max_lag_steps": self._config.l3_max_lag_steps,
-            "gpu_pool_bytes": sum(
-                bytes_ for name, bytes_ in pool_bytes.items()
-                if self._pools[name].device.type == "cuda"
+            "resolved_cpu_threads": (
+                topology.resolved_threads if topology is not None else None
             ),
-            "cpu_pinned_pool_bytes_detail": sum(
-                bytes_ for name, bytes_ in pool_bytes.items()
-                if self._pools[name].device.type == "cpu"
-                and self._pools[name].is_pinned()
+            "resolved_cpu_ids": (
+                topology.resolved_cpu_ids if topology is not None else ()
             ),
-            "pending_high_watermark": self._pending_high_watermark,
-            "outstanding_epoch_count": self._outstanding_epoch_count,
-            "pool_bytes": pool_bytes,
+            "gpu_pci_bus_id": (
+                topology.gpu_pci_bus_id if topology is not None else None
+            ),
+            "gpu_numa_node": (
+                topology.gpu_numa_node if topology is not None else None
+            ),
+            "cpu_affinity_pinned": (
+                topology.affinity_pinned if topology is not None else None
+            ),
+            "cpu_topology_warnings": (
+                topology.warnings if topology is not None else ()
+            ),
+            "target_query_d2h_bytes": counters.target_query_d2h_bytes,
+            "partial_result_h2d_bytes": counters.partial_result_h2d_bytes,
+            "complete_l3_h2d_bytes": counters.complete_l3_h2d_bytes,
+            "complete_l3_d2h_bytes": counters.complete_l3_d2h_bytes,
+            "complete_l3_transfer_bytes": (
+                counters.complete_l3_h2d_bytes + counters.complete_l3_d2h_bytes
+            ),
+            "custom_draft_target_kv_blocks": 0,
+            "tier_pool_bytes": inventory["tier_pool_bytes"],
+            "target_workspace_bytes": inventory["target_workspace_bytes"],
+            "cpu_transfer_lease_bytes": inventory["cpu_transfer_lease_bytes"],
+            "retention_scratch_bytes": inventory["retention_scratch_bytes"],
+            "gpu_compact_pool_bytes": inventory["gpu_compact_pool_bytes"],
+            "cpu_pinned_pool_bytes": inventory["cpu_pinned_pool_bytes"],
+            "pool_bytes": inventory["pool_bytes"],
             "counters": (
                 {
-                    "requests_added": self._counters.requests_added,
-                    "requests_removed": self._counters.requests_removed,
-                    "compressions_completed": self._counters.compressions_completed,
-                    "request_restarts": self._counters.request_restarts,
+                    "requests_added": counters.requests_added,
+                    "requests_removed": counters.requests_removed,
+                    "compressions_completed": counters.compressions_completed,
+                    "request_restarts": counters.request_restarts,
                     "mixed_prefill_decode_steps": (
-                        self._counters.mixed_prefill_decode_steps
+                        counters.mixed_prefill_decode_steps
                     ),
-                    "bootstrap_layer_calls": (
-                        self._counters.bootstrap_layer_calls
-                    ),
+                    "bootstrap_layer_calls": counters.bootstrap_layer_calls,
                     "compact_decode_layer_calls": (
-                        self._counters.compact_decode_layer_calls
+                        counters.compact_decode_layer_calls
                     ),
                     "native_full_attn_layer_calls": (
-                        self._counters.native_full_attn_layer_calls
+                        counters.native_full_attn_layer_calls
                     ),
-                    "l3_score_checks": self._counters.l3_score_checks,
-                    "l3_triggered_rebalances": (
-                        self._counters.l3_triggered_rebalances
+                    "l3_ingest_d2h_bytes": counters.l3_ingest_d2h_bytes,
+                    "l1_eviction_d2h_bytes": counters.l1_eviction_d2h_bytes,
+                    "l2_replica_h2d_bytes": counters.l2_replica_h2d_bytes,
+                    "target_query_d2h_bytes": counters.target_query_d2h_bytes,
+                    "partial_result_h2d_bytes": (
+                        counters.partial_result_h2d_bytes
                     ),
-                    "l3_h2d_bytes": self._counters.l3_h2d_bytes,
-                    "l3_d2h_bytes": self._counters.l3_d2h_bytes,
-                    "cpu_l3_bootstrap_d2h_bytes": (
-                        self._counters.cpu_l3_bootstrap_d2h_bytes
+                    "complete_l3_h2d_bytes": counters.complete_l3_h2d_bytes,
+                    "complete_l3_d2h_bytes": counters.complete_l3_d2h_bytes,
+                    "complete_l3_transfer_bytes": (
+                        counters.complete_l3_h2d_bytes
+                        + counters.complete_l3_d2h_bytes
                     ),
-                    "cpu_l3_query_d2h_bytes": (
-                        self._counters.cpu_l3_query_d2h_bytes
-                    ),
-                    "cpu_l3_candidate_d2h_bytes": (
-                        self._counters.cpu_l3_candidate_d2h_bytes
-                    ),
-                    "cpu_l3_publication_h2d_bytes": (
-                        self._counters.cpu_l3_publication_h2d_bytes
-                    ),
-                    "cpu_l3_tasks_submitted": (
-                        self._counters.cpu_l3_tasks_submitted
-                    ),
-                    "cpu_l3_tasks_completed": (
-                        self._counters.cpu_l3_tasks_completed
-                    ),
-                    "cpu_l3_publications_applied": (
-                        self._counters.cpu_l3_publications_applied
-                    ),
-                    "cpu_l3_mailbox_coalesced": (
-                        self._counters.cpu_l3_mailbox_coalesced
-                    ),
-                    "cpu_l3_sync_drains": self._counters.cpu_l3_sync_drains,
-                    "cpu_l3_shutdown_timeouts": (
-                        self._counters.cpu_l3_shutdown_timeouts
-                    ),
-                    "cpu_l3_tasks_stale": self._counters.cpu_l3_tasks_stale
-                    + (self._worker.stats.tasks_stale if self._worker is not None else 0),
-                    "cpu_l3_tasks_cancelled": self._counters.cpu_l3_tasks_cancelled
-                    + (self._worker.stats.tasks_cancelled if self._worker is not None else 0),
-                    "cpu_l3_worker_score_ns": (
-                        self._counters.cpu_l3_worker_score_ns
-                    ),
-                    "cpu_l3_worker_queue_ns": (
-                        self._counters.cpu_l3_worker_queue_ns
-                    ),
-                    "cpu_l3_publication_apply_ns": (
-                        self._counters.cpu_l3_publication_apply_ns
-                    ),
-                    "cpu_l3_worker_errors": (
-                        self._counters.cpu_l3_worker_errors
-                    ),
-                    "cpu_l3_pending_high_watermark": (
-                        self._pending_high_watermark
-                    ),
-                    "cpu_l3_max_observed_lag_steps": (
-                        self._max_observed_lag_steps
+                    "cpu_partial_tasks": counters.cpu_partial_tasks,
+                    "cpu_partial_failures": counters.cpu_partial_failures,
+                    "target_split_attn_layer_calls": (
+                        counters.target_split_attn_layer_calls
                     ),
                 }
                 if self._metrics_enabled
@@ -1506,8 +1345,6 @@ class SwapAttentionRuntime:
             "phase": phase,
             "last_processed_tokens": self._last_processed_tokens[slot],
         }
-
-        first_epoch = None
         for name, li in self._layer_idx.items():
             l1_fill = (
                 int(self._pools["l1_fill"][li, slot].item())
@@ -1529,149 +1366,7 @@ class SwapAttentionRuntime:
                 "l2": l2_fill,
                 "l3": l3_fill,
             }
-
-            ckey = CpuL3Key(slot, _gen, li)
-            epoch = self._cpu_l3_epochs.get(ckey)
-            if epoch is not None and first_epoch is None:
-                first_epoch = epoch
-
-        if first_epoch is not None:
-            snapshot["decode_step"] = first_epoch.decode_step
-            snapshot["outstanding_epoch"] = first_epoch.outstanding_epoch
-            snapshot["last_applied_epoch"] = (
-                first_epoch.outstanding_epoch - 1
-                if first_epoch.outstanding_epoch is not None
-                and first_epoch.outstanding_epoch > 0
-                else first_epoch.outstanding_epoch
-            )
-            snapshot["cpu_bootstrap_ready"] = first_epoch.cpu_bootstrap_ready
-            pending_seqs = []
-            if first_epoch.ring_size > 0:
-                for name, li in self._layer_idx.items():
-                    capacity = self._config.resolved_pending_capacity
-                    for i in range(first_epoch.ring_size):
-                        pos = (first_epoch.ring_head + i) % capacity
-                        pending_seqs.append(
-                            int(self._pools["pending_seq"][li, slot, pos].item())
-                        )
-                    break
-            snapshot["pending_sequences"] = pending_seqs
-        else:
-            snapshot["decode_step"] = 0
-            snapshot["outstanding_epoch"] = None
-            snapshot["last_applied_epoch"] = None
-            snapshot["cpu_bootstrap_ready"] = False
-            snapshot["pending_sequences"] = []
         return snapshot
-
-    # ------------------------------------------------------------------
-    # L3 accessors
-    # ------------------------------------------------------------------
-
-    def get_l3_k(self, req_id: str, layer_name: str) -> torch.Tensor:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        return self._pools["l3_k"][li, slot]
-
-    def get_l3_v(self, req_id: str, layer_name: str) -> torch.Tensor:
-        entry = self._req_id_to_slot.get(req_id)
-        if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
-        slot, _gen = entry
-        li = self._layer_idx[layer_name]
-        return self._pools["l3_v"][li, slot]
-
-    # ------------------------------------------------------------------
-    # CPU bootstrap staging
-    # ------------------------------------------------------------------
-
-    def stage_cpu_bootstrap(
-        self,
-        req_id: str,
-        layer_name: str,
-        l2_k: torch.Tensor,
-        l2_v: torch.Tensor,
-        l2_seq: torch.Tensor,
-        l2_sink: torch.Tensor,
-        l3_k: torch.Tensor,
-        l3_v: torch.Tensor,
-        l3_seq: torch.Tensor,
-    ) -> None:
-        key = self.current_key(req_id, layer_name)
-        epoch = self._get_or_create_epoch(key)
-        if epoch.decode_step > 0 or epoch.ring_size > 0:
-            raise RuntimeError(
-                f"SwapAttention CPU L3: duplicate bootstrap for {key}"
-            )
-
-        slot, layer_idx = self._resolve(req_id, layer_name)
-
-        l2_n = min(l2_k.shape[0], self._config.l2_budget)
-        l3_n = min(l3_seq.shape[0], self._config.l3_budget)
-
-        stream = self._transfer_stream
-        use_nonblocking = stream is not None and l2_k.device.type == "cuda"
-        if use_nonblocking:
-            with torch.cuda.stream(stream):
-                self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(
-                    l2_k[:l2_n], non_blocking=True
-                )
-                self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(
-                    l2_v[:l2_n], non_blocking=True
-                )
-                self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(
-                    l2_seq[:l2_n], non_blocking=True
-                )
-                self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(
-                    l2_sink[:l2_n], non_blocking=True
-                )
-                self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(
-                    l3_seq[:l3_n], non_blocking=True
-                )
-                if epoch.bootstrap_ready_event is not None:
-                    epoch.bootstrap_ready_event.record(stream)
-        else:
-            self._pools["cpu_l2_k"][layer_idx, slot, :l2_n].copy_(l2_k[:l2_n])
-            self._pools["cpu_l2_v"][layer_idx, slot, :l2_n].copy_(l2_v[:l2_n])
-            self._pools["cpu_l2_seq"][layer_idx, slot, :l2_n].copy_(l2_seq[:l2_n])
-            self._pools["cpu_l2_sink"][layer_idx, slot, :l2_n].copy_(l2_sink[:l2_n])
-            self._pools["l3_seq"][layer_idx, slot, :l3_n].copy_(l3_seq[:l3_n])
-
-        elem = l2_k.element_size()
-        k_elems = l2_k[0].numel() if l2_n > 0 else 0
-        v_elems = l2_v[0].numel() if l2_n > 0 else 0
-        l3_k_elems = l3_k[0].numel() if l3_n > 0 else 0
-        l3_v_elems = l3_v[0].numel() if l3_n > 0 else 0
-        nbytes = (
-            l2_n * k_elems * elem
-            + l2_n * v_elems * elem
-            + l3_n * l3_k_elems * elem
-            + l3_n * l3_v_elems * elem
-        )
-        self.increment_counter("cpu_l3_bootstrap_d2h_bytes", nbytes)
-
-        epoch.cpu_bootstrap_ready = True
-
-    def get_cpu_l2_sequences(
-        self, req_id: str, layer_name: str
-    ) -> torch.Tensor:
-        slot, layer_idx = self._resolve(req_id, layer_name)
-        l2_fill = int(self._pools["l2_fill"][layer_idx, slot].item())
-        return self._pools["cpu_l2_seq"][layer_idx, slot, :l2_fill]
-
-    def get_cpu_l3_sequences(
-        self, req_id: str, layer_name: str
-    ) -> torch.Tensor:
-        slot, layer_idx = self._resolve(req_id, layer_name)
-        l3_fill = int(self._pools["l3_fill"][layer_idx, slot].item())
-        return self._pools["l3_seq"][layer_idx, slot, :l3_fill]
 
     # ------------------------------------------------------------------
     # Properties
@@ -1688,6 +1383,10 @@ class SwapAttentionRuntime:
     @property
     def is_allocated(self) -> bool:
         return len(self._pools) > 0
+
+    @property
+    def target_workspace(self):
+        return self._target_workspace
 
     def has_request(self, req_id: str) -> bool:
         return req_id in self._req_id_to_slot

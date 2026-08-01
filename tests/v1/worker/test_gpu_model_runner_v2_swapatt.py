@@ -11,7 +11,38 @@ import torch
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import CpuTopology
+from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
 from vllm.v1.attention.backends.swap_attn.runtime import SwapAttentionRuntime
+
+
+def _fake_contract() -> Qwen3ModelContract:
+    return Qwen3ModelContract(
+        model_path="/fake/Model/Qwen3-0.6B",
+        config_sha256="0" * 64,
+        resolved_config=(
+            ("architectures", ("Qwen3ForCausalLM",)),
+            ("num_hidden_layers", 28),
+            ("hidden_size", 1024),
+            ("num_attention_heads", 16),
+            ("num_key_value_heads", 8),
+            ("head_dim", 128),
+        ),
+        projection_shapes=(("q", (2048, 1024)), ("k", (1024, 1024))),
+    )
+
+
+def _fake_topology() -> CpuTopology:
+    return CpuTopology(
+        requested_threads=1,
+        resolved_threads=1,
+        resolved_cpu_ids=(0,),
+        gpu_pci_bus_id=None,
+        gpu_numa_node=None,
+        affinity_pinned=False,
+        warnings=(),
+        fallback_kind="physical_core",
+    )
 
 
 def _make_fake_attention_layer(name, backend_name="TRITON_ATTN", is_swap_att=False):
@@ -56,6 +87,7 @@ def _make_fake_attention_layer(name, backend_name="TRITON_ATTN", is_swap_att=Fal
 
 def _make_vllm_config(**overrides):
     model_config = SimpleNamespace()
+    model_config.model = "fake/Qwen3-0.6B"
     model_config.get_num_layers = lambda *args, **kwargs: 28
     model_config.get_num_kv_heads = lambda *args, **kwargs: 2
     model_config.get_head_size = lambda *args, **kwargs: 64
@@ -91,6 +123,7 @@ def _make_vllm_config(**overrides):
         sliding_window=None,
         calculate_kv_scales=False,
         kv_cache_dtype_skip_layers=None,
+        gpu_memory_utilization=0.9,
     )
 
     attention_config = SimpleNamespace(
@@ -165,6 +198,80 @@ def _make_vllm_config(**overrides):
     return config
 
 
+def _make_runner_with_swapatt(
+    backend: str = "gpu_sync",
+    monkeypatch=None,
+    order: list[str] | None = None,
+    device: torch.device | None = None,
+    init_pool: bool = True,
+):
+    """Build a runner whose swapatt pool init is fully faked.
+
+    ``monkeypatch`` is required: the real ``_init_swapatt_pool`` validates
+    the pinned repository contract and allocates a CUDA target workspace, so
+    tests patch the contract check and the runtime's ``initialize_pool``.
+    """
+    assert monkeypatch is not None, "monkeypatch fixture is required"
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    vllm_config = _make_vllm_config()
+    vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+    vllm_config.attention_config.swap_policy = "full"
+    vllm_config.attention_config.swap_l3_backend = backend
+    vllm_config.attention_config.swap_l3_cpu_threads = 1
+
+    runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner.dtype = torch.float16
+    runner.device = device if device is not None else torch.device("cpu")
+    runner.vllm_config = vllm_config
+    runner.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+
+    runner.swapatt_runtime = SwapAttentionRuntime(
+        8, SwapAttentionConfig.from_vllm_config(vllm_config)
+    )
+    runner._swapatt_pool_initialized = False
+
+    sc = runner.compilation_config = vllm_config.compilation_config
+    sc.static_forward_context = {}
+    for idx in range(28):
+        name = f"model.layers.{idx}.self_attn.attn"
+        sc.static_forward_context[name] = _make_fake_attention_layer(
+            name, backend_name="SWAP_ATT", is_swap_att=True
+        )
+
+    real_contract_check = mrv2.validate_qwen3_06b_contract
+
+    def fake_contract_check(model_path):
+        if order is not None:
+            order.append("contract")
+        return _fake_contract()
+
+    monkeypatch.setattr(mrv2, "validate_qwen3_06b_contract", fake_contract_check)
+    monkeypatch.setattr(
+        mrv2,
+        "resolve_cpu_topology",
+        lambda device_, threads: _fake_topology(),
+    )
+
+    def fake_initialize_pool(**kwargs):
+        if order is not None:
+            order.append("initialize_pool")
+        active_layers = kwargs["active_layers"]
+        runner.swapatt_runtime._layer_names = active_layers
+        runner.swapatt_runtime._layer_idx = {
+            name: i for i, name in enumerate(active_layers)
+        }
+        runner.swapatt_runtime._contract = kwargs["contract"]
+        runner.swapatt_runtime._q_heads = kwargs["q_heads"]
+        runner.swapatt_runtime._kv_heads = kwargs["kv_heads"]
+        runner.swapatt_runtime._head_dim = kwargs["head_dim"]
+
+    runner.swapatt_runtime.initialize_pool = fake_initialize_pool
+    if init_pool:
+        runner._init_swapatt_pool()
+    return runner
+
+
 class TestSwapAttPoolInit:
     def test_backend_name_alone_does_not_select_inactive_layers(self):
         """Only layers whose backend reports 'SWAP_ATT' are active, not 'swapatt'."""
@@ -224,144 +331,302 @@ class TestSwapAttPoolInit:
         )
         assert should_create is True
 
-    def test_init_swapatt_pool_selects_active_layers(self):
+    def test_init_swapatt_pool_selects_active_layers(self, monkeypatch):
         """_init_swapatt_pool selects only active layers from config and
         initializes the pool."""
-        from vllm.v1.worker.gpu import model_runner as mrv2
-
-        vllm_config = _make_vllm_config()
-        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-        vllm_config.attention_config.swap_policy = "full"
-
-        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-        runner.dtype = torch.float16
-        runner.device = torch.device("cpu")
-        runner.vllm_config = vllm_config
-
-        runner.swapatt_runtime = SwapAttentionRuntime(
-            8, SwapAttentionConfig.from_vllm_config(vllm_config)
-        )
-        runner._swapatt_pool_initialized = False
-
-        sc = runner.compilation_config = vllm_config.compilation_config
-        sc.static_forward_context = {}
-        for idx in range(28):
-            name = f"model.layers.{idx}.self_attn.attn"
-            sc.static_forward_context[name] = _make_fake_attention_layer(
-                name, backend_name="SWAP_ATT", is_swap_att=True
-            )
-
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
         runner._init_swapatt_pool()
 
         assert runner._swapatt_pool_initialized is True
-        assert runner.swapatt_runtime.is_allocated is True
-        assert len(runner.swapatt_runtime._layer_names) == 24
         assert runner.swapatt_runtime._layer_names == [
             f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
         ]
+        assert len(runner.swapatt_runtime._layer_names) == 24
+        assert runner.swapatt_runtime._q_heads == 8
+        assert runner.swapatt_runtime._kv_heads == 2
+        assert runner.swapatt_runtime._head_dim == 64
 
-    def test_init_swapatt_pool_zero_active_layers_raises(self):
+    def test_init_swapatt_pool_zero_active_layers_raises(self, monkeypatch):
         """When a compressed policy resolves zero active layers, raise
         RuntimeError."""
         from vllm.v1.worker.gpu import model_runner as mrv2
 
-        vllm_config = _make_vllm_config()
-        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-        vllm_config.attention_config.swap_policy = "full"
-        vllm_config.attention_config.swap_start_layer = 100
-        vllm_config.attention_config.swap_end_layer = -1
-
-        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-        runner.dtype = torch.float16
-        runner.device = torch.device("cpu")
-        runner.vllm_config = vllm_config
-
-        runner.swapatt_runtime = SwapAttentionRuntime(
-            8, SwapAttentionConfig.from_vllm_config(vllm_config)
-        )
-        runner._swapatt_pool_initialized = False
-
-        sc = runner.compilation_config = vllm_config.compilation_config
-        sc.static_forward_context = {}
-        for idx in range(28):
-            name = f"model.layers.{idx}.self_attn.attn"
-            sc.static_forward_context[name] = _make_fake_attention_layer(
-                name, backend_name="SWAP_ATT"
-            )
-
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        runner.vllm_config.attention_config.swap_start_layer = 100
         with pytest.raises(
             RuntimeError,
             match="SwapAttention.*zero active layers",
         ):
             runner._init_swapatt_pool()
 
-    def test_init_swapatt_pool_skips_non_attn_layers(self):
+    def test_init_swapatt_pool_skips_non_attn_layers(self, monkeypatch):
         """Non-attention names like embed_tokens are parsed to None and skipped."""
-        from vllm.v1.worker.gpu import model_runner as mrv2
-
-        vllm_config = _make_vllm_config()
-        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-
-        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-        runner.dtype = torch.float16
-        runner.device = torch.device("cpu")
-        runner.vllm_config = vllm_config
-
-        runner.swapatt_runtime = SwapAttentionRuntime(
-            8, SwapAttentionConfig.from_vllm_config(vllm_config)
-        )
-        runner._swapatt_pool_initialized = False
-
-        sc = runner.compilation_config = vllm_config.compilation_config
-        entries = {}
-        for idx in range(28):
-            name = f"model.layers.{idx}.self_attn.attn"
-            entries[name] = _make_fake_attention_layer(
-                name, backend_name="SWAP_ATT", is_swap_att=True
-            )
-        entries["model.embed_tokens"] = SimpleNamespace()
-        sc.static_forward_context = entries
-
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        runner.compilation_config.static_forward_context[
+            "model.embed_tokens"
+        ] = SimpleNamespace()
         runner._init_swapatt_pool()
 
         assert runner._swapatt_pool_initialized is True
-        assert runner.swapatt_runtime.is_allocated is True
         assert len(runner.swapatt_runtime._layer_names) == 24
 
-    def test_init_swapatt_pool_non_swapatt_spec_filtered(self):
+    def test_init_swapatt_pool_non_swapatt_spec_filtered(self, monkeypatch):
         """Layers with non-SwapAttentionSpec are filtered out, causing zero-active
         error for non-passthrough policies."""
-        from vllm.v1.worker.gpu import model_runner as mrv2
+        from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 
-        vllm_config = _make_vllm_config()
-        vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-        vllm_config.attention_config.swap_policy = "full"
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
 
-        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-        runner.dtype = torch.float16
-        runner.device = torch.device("cpu")
-        runner.vllm_config = vllm_config
+        def non_swap_spec(vllm_config):
+            return None
 
-        runner.swapatt_runtime = SwapAttentionRuntime(
-            8, SwapAttentionConfig.from_vllm_config(vllm_config)
-        )
-        runner._swapatt_pool_initialized = False
-
-        sc = runner.compilation_config = vllm_config.compilation_config
-        sc.static_forward_context = {
-            f"model.layers.{idx}.self_attn.attn": _make_fake_attention_layer(
-                f"model.layers.{idx}.self_attn.attn",
-                backend_name="TRITON_ATTN",
-                is_swap_att=False,
-            )
-            for idx in range(28)
-        }
+        for idx in range(28):
+            name = f"model.layers.{idx}.self_attn.attn"
+            layer = runner.compilation_config.static_forward_context[name]
+            layer.get_kv_cache_spec = non_swap_spec
 
         with pytest.raises(
             RuntimeError,
             match="SwapAttention.*zero active layers",
         ):
             runner._init_swapatt_pool()
+
+
+class TestLayerResolution:
+    def test_missing_layer_raises(self, monkeypatch):
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        del runner.compilation_config.static_forward_context[
+            "model.layers.5.self_attn.attn"
+        ]
+        with pytest.raises(RuntimeError, match="active layer mismatch.*missing"):
+            runner._init_swapatt_pool()
+
+    def test_duplicate_names_raise(self, monkeypatch):
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        ctx = runner.compilation_config.static_forward_context
+        ctx["model.layers.4.self_attn.attn.duplicate"] = ctx[
+            "model.layers.4.self_attn.attn"
+        ]
+        with pytest.raises(ValueError, match="duplicate Qwen layer index"):
+            runner._init_swapatt_pool()
+
+    def test_unsorted_names_resolve_sorted(self, monkeypatch):
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        ctx = runner.compilation_config.static_forward_context
+        entries = dict(ctx)
+        for idx in range(28):
+            name = f"model.layers.{idx}.self_attn.attn"
+            ctx[name] = entries[name]
+        ctx = {k: ctx[k] for k in reversed(list(ctx.keys()))}
+        runner.compilation_config.static_forward_context = ctx
+        layers, q_heads, kv_heads, head_dim = runner._resolve_swapatt_layers()
+        assert layers == [
+            f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
+        ]
+        assert (q_heads, kv_heads, head_dim) == (8, 2, 64)
+
+    def test_mismatched_layer_shape_raises(self, monkeypatch):
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        ctx = runner.compilation_config.static_forward_context
+        mismatched = _make_fake_attention_layer(
+            "model.layers.9.self_attn.attn",
+            backend_name="SWAP_ATT",
+            is_swap_att=True,
+        )
+        mismatched.num_heads = 16
+        ctx["model.layers.9.self_attn.attn"] = mismatched
+        with pytest.raises(RuntimeError, match="active layer shape mismatch"):
+            runner._init_swapatt_pool()
+
+    def test_passthrough_skips_all_stages(self, monkeypatch):
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        order: list[str] = []
+        vllm_config = _make_vllm_config()
+        vllm_config.attention_config.swap_policy = "passthrough"
+
+        runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+        runner.dtype = torch.float16
+        runner.device = torch.device("cpu")
+        runner.vllm_config = vllm_config
+        runner.max_num_reqs = 8
+        runner.swapatt_runtime = SwapAttentionRuntime(8, SwapAttentionConfig.from_vllm_config(vllm_config))
+        runner._swapatt_pool_initialized = False
+        runner.compilation_config = vllm_config.compilation_config
+
+        def unexpected(*args, **kwargs):
+            order.append("unexpected")
+            raise AssertionError("passthrough must not reach later stages")
+
+        monkeypatch.setattr(mrv2, "validate_qwen3_06b_contract", unexpected)
+        runner.swapatt_runtime.initialize_pool = unexpected
+        runner._init_swapatt_pool()
+        assert runner._swapatt_pool_initialized is True
+        assert order == []
+
+
+class TestPoolInitLifecycle:
+    def test_pool_init_call_order(self, monkeypatch):
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        order: list[str] = []
+        runner = _make_runner_with_swapatt(
+            "cpu_sync", monkeypatch, order, init_pool=False
+        )
+        real_resolve = mrv2.GPUModelRunner._resolve_swapatt_layers
+        real_sizing = mrv2.calculate_swapatt_pool_sizing
+
+        def resolve(self):
+            order.append("layers")
+            return real_resolve(self)
+
+        def sizing(**kwargs):
+            order.append("sizing")
+            return real_sizing(**kwargs)
+
+        monkeypatch.setattr(mrv2.GPUModelRunner, "_resolve_swapatt_layers", resolve)
+        monkeypatch.setattr(mrv2, "calculate_swapatt_pool_sizing", sizing)
+        monkeypatch.setattr(
+            runner, "_validate_swapatt_memory_feasibility",
+            lambda sizing_: order.append("memory"),
+        )
+
+        def topology(device, threads):
+            order.append("topology")
+            return _fake_topology()
+
+        monkeypatch.setattr(mrv2, "resolve_cpu_topology", topology)
+
+        def set_threads(count):
+            order.append(f"set_num_threads({count})")
+
+        monkeypatch.setattr(torch, "set_num_threads", set_threads)
+        runner._init_swapatt_pool()
+        assert order == [
+            "contract",
+            "layers",
+            "sizing",
+            "memory",
+            "topology",
+            "set_num_threads(1)",
+            "initialize_pool",
+        ]
+
+    @pytest.mark.parametrize(
+        "stage",
+        [
+            "contract",
+            "layers",
+            "sizing",
+            "memory",
+            "topology",
+            "set_num_threads",
+            "initialize_pool",
+        ],
+    )
+    def test_pool_init_failure_cleans_up(self, monkeypatch, stage):
+        from vllm.v1.worker.gpu import model_runner as mrv2
+
+        order: list[str] = []
+        runner = _make_runner_with_swapatt(
+            "cpu_sync", monkeypatch, order, init_pool=False
+        )
+        real_resolve = mrv2.GPUModelRunner._resolve_swapatt_layers
+        real_sizing = mrv2.calculate_swapatt_pool_sizing
+
+        def fail_or_pass(name, fn):
+            def wrapper(*args, **kwargs):
+                order.append(name)
+                if stage == name:
+                    raise RuntimeError(f"{name} failure")
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        monkeypatch.setattr(
+            mrv2,
+            "validate_qwen3_06b_contract",
+            fail_or_pass(
+                "contract", lambda model_path: _fake_contract()
+            ),
+        )
+        monkeypatch.setattr(
+            mrv2.GPUModelRunner,
+            "_resolve_swapatt_layers",
+            fail_or_pass("layers", real_resolve),
+        )
+        monkeypatch.setattr(
+            mrv2,
+            "calculate_swapatt_pool_sizing",
+            fail_or_pass("sizing", real_sizing),
+        )
+        monkeypatch.setattr(
+            runner,
+            "_validate_swapatt_memory_feasibility",
+            fail_or_pass("memory", lambda sizing_: None),
+        )
+        monkeypatch.setattr(
+            mrv2,
+            "resolve_cpu_topology",
+            fail_or_pass("topology", lambda device, threads: _fake_topology()),
+        )
+        monkeypatch.setattr(
+            torch,
+            "set_num_threads",
+            fail_or_pass("set_num_threads", lambda count: None),
+        )
+        monkeypatch.setattr(
+            runner.swapatt_runtime,
+            "initialize_pool",
+            fail_or_pass("initialize_pool", lambda **kwargs: None),
+        )
+        with pytest.raises(RuntimeError, match=f"{stage} failure"):
+            runner._init_swapatt_pool()
+        assert runner.swapatt_runtime._closed is True
+        assert runner._swapatt_pool_initialized is False
+
+
+class TestMemoryFeasibility:
+    def test_gpu_deficit_raised_before_any_allocation(self, monkeypatch):
+        runner = _make_runner_with_swapatt(
+            "gpu_sync", monkeypatch, device=torch.device("cuda"),
+            init_pool=False,
+        )
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda device=None: (1000, 0)
+        )
+
+        def unexpected_alloc(*args, **kwargs):
+            raise AssertionError("allocator must not run before the memory gate")
+
+        monkeypatch.setattr(torch, "empty", unexpected_alloc)
+        monkeypatch.setattr(torch, "zeros", unexpected_alloc)
+        with pytest.raises(RuntimeError, match="insufficient memory.*GPU"):
+            runner._init_swapatt_pool()
+        assert runner._swapatt_pool_initialized is False
+
+    def test_host_deficit_raised_before_any_allocation(self, monkeypatch):
+        import psutil
+
+        runner = _make_runner_with_swapatt(
+            "cpu_sync", monkeypatch, init_pool=False
+        )
+
+        def tiny_memory():
+            return SimpleNamespace(available=16)
+
+        monkeypatch.setattr(psutil, "virtual_memory", tiny_memory)
+
+        def unexpected_alloc(*args, **kwargs):
+            raise AssertionError("allocator must not run before the memory gate")
+
+        monkeypatch.setattr(torch, "empty", unexpected_alloc)
+        monkeypatch.setattr(torch, "zeros", unexpected_alloc)
+        with pytest.raises(RuntimeError, match="insufficient memory.*pinned host"):
+            runner._init_swapatt_pool()
+        assert runner._swapatt_pool_initialized is False
 
 
 # ---------------------------------------------------------------------------
@@ -546,10 +811,12 @@ class TestAddRequestsStreaming:
 
         called_remove = False
         orig_remove = runner._remove_request
+
         def tracking_remove(req_id):
             nonlocal called_remove
             called_remove = True
             return True
+
         runner._remove_request = tracking_remove
 
         runner.add_requests(scheduler_output)
@@ -804,8 +1071,49 @@ class TestCapacitySnapshot:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for thread / lifecycle tests
+# Thread limit lifecycle tests
 # ---------------------------------------------------------------------------
+
+
+class TestThreadLifecycle:
+    def test_cpu_backend_sets_and_restores_torch_thread_limit(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
+        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        runner = _make_runner_with_swapatt("cpu_sync", monkeypatch)
+        assert calls == [1]
+        runner.shutdown()
+        assert calls == [1, 8]
+
+    def test_gpu_sync_does_not_change_torch_thread_limit(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        runner.shutdown()
+        assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Shutdown and close ordering tests
+# ---------------------------------------------------------------------------
+
+
+class TestShutdownLifecycle:
+    def test_model_runner_closes_runtime_before_clearing_gpu_state(self, monkeypatch):
+        order = []
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        monkeypatch.setattr(
+            runner.swapatt_runtime, "close", lambda **_: order.append("runtime")
+        )
+        runner.kv_caches = _ClearingList(lambda: order.append("kv"))
+        runner.shutdown()
+        assert order.index("runtime") < order.index("kv")
+
+    def test_shutdown_idempotent_runtime_close(self, monkeypatch):
+        runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
+        runner.swapatt_runtime.close()
+        runner.swapatt_runtime.close()
+        runner.shutdown()
 
 
 class _ClearingList(list):
@@ -817,83 +1125,3 @@ class _ClearingList(list):
         if self._on_clear is not None:
             self._on_clear()
         super().clear()
-
-
-def _make_runner_with_swapatt(backend: str = "gpu_sync"):
-    from vllm.v1.worker.gpu import model_runner as mrv2
-
-    vllm_config = _make_vllm_config()
-    vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
-    vllm_config.attention_config.swap_policy = "full"
-    vllm_config.attention_config.swap_l3_backend = backend
-    vllm_config.attention_config.swap_l3_cpu_threads = 1
-
-    swap_config = SwapAttentionConfig.from_vllm_config(vllm_config)
-    swap_config.validate()
-
-    runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
-    runner.dtype = torch.float16
-    runner.device = torch.device("cpu")
-    runner.vllm_config = vllm_config
-
-    runner.swapatt_runtime = SwapAttentionRuntime(
-        8, SwapAttentionConfig.from_vllm_config(vllm_config)
-    )
-    runner._swapatt_pool_initialized = False
-
-    sc = runner.compilation_config = vllm_config.compilation_config
-    sc.static_forward_context = {}
-    for idx in range(28):
-        name = f"model.layers.{idx}.self_attn.attn"
-        sc.static_forward_context[name] = _make_fake_attention_layer(
-            name, backend_name="SWAP_ATT", is_swap_att=True
-        )
-
-    runner._init_swapatt_pool()
-    return runner
-
-
-# ---------------------------------------------------------------------------
-# Thread limit lifecycle tests (Step 1)
-# ---------------------------------------------------------------------------
-
-
-class TestThreadLifecycle:
-    def test_cpu_backend_sets_and_restores_torch_thread_limit(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
-        monkeypatch.setattr(torch, "set_num_threads", calls.append)
-        runner = _make_runner_with_swapatt("cpu_sync")
-        assert calls == [1]
-        runner.shutdown()
-        assert calls == [1, 8]
-
-    def test_gpu_sync_does_not_change_torch_thread_limit(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(torch, "set_num_threads", calls.append)
-        runner = _make_runner_with_swapatt("gpu_sync")
-        runner.shutdown()
-        assert calls == []
-
-
-# ---------------------------------------------------------------------------
-# Shutdown and close ordering tests (Step 2)
-# ---------------------------------------------------------------------------
-
-
-class TestShutdownLifecycle:
-    def test_model_runner_closes_runtime_before_clearing_gpu_state(self, monkeypatch):
-        order = []
-        runner = _make_runner_with_swapatt("gpu_sync")
-        monkeypatch.setattr(
-            runner.swapatt_runtime, "close", lambda **_: order.append("runtime")
-        )
-        runner.kv_caches = _ClearingList(lambda: order.append("kv"))
-        runner.shutdown()
-        assert order.index("runtime") < order.index("kv")
-
-    def test_shutdown_idempotent_runtime_close(self):
-        runner = _make_runner_with_swapatt("gpu_sync")
-        runner.swapatt_runtime.close()
-        runner.swapatt_runtime.close()
-        runner.shutdown()

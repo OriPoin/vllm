@@ -24,6 +24,7 @@ from copy import deepcopy
 from typing import Any, NamedTuple
 
 import numpy as np
+import psutil
 import torch
 import torch.nn as nn
 
@@ -116,11 +117,20 @@ from vllm.v1.worker.utils import KVBlockZeroer
 
 from vllm.v1.attention.backends.swap_attn.config import (
     SwapAttentionConfig,
+    parse_qwen_layer_index,
     select_active_layer_names,
+)
+from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+    resolve_cpu_topology,
+)
+from vllm.v1.attention.backends.swap_attn.model_contract import (
+    validate_qwen3_06b_contract,
 )
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
+    SwapAttentionPoolSizing,
     SwapAttentionRuntime,
+    calculate_swapatt_pool_sizing,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -699,6 +709,59 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.swapatt_runtime is not None
         assert hasattr(self, "vllm_config"), "vllm_config must be set before pool init"
 
+        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
+        if swap_config.policy == "passthrough":
+            self._swapatt_pool_initialized = True
+            return
+
+        try:
+            contract = validate_qwen3_06b_contract(
+                self.vllm_config.model_config.model
+            )
+            active_layers, q_heads, kv_heads, head_dim = (
+                self._resolve_swapatt_layers()
+            )
+            sizing = calculate_swapatt_pool_sizing(
+                config=swap_config,
+                active_layer_count=len(active_layers),
+                request_capacity=self.max_num_reqs,
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                dtype=self.dtype,
+            )
+            self._validate_swapatt_memory_feasibility(sizing)
+            topology = None
+            if swap_config.uses_cpu_l3:
+                topology = resolve_cpu_topology(
+                    self.device, swap_config.l3_cpu_threads
+                )
+                saved_threads = torch.get_num_threads()
+                self.swapatt_runtime.save_torch_threads(saved_threads)
+                torch.set_num_threads(1)
+            self.swapatt_runtime.initialize_pool(
+                contract=contract,
+                active_layers=active_layers,
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                dtype=self.dtype,
+                device=self.device,
+                cpu_topology=topology,
+            )
+        except Exception:
+            self.swapatt_runtime.close()
+            raise
+        self._swapatt_pool_initialized = True
+
+    def _resolve_swapatt_layers(self) -> tuple[list[str], int, int, int]:
+        """Resolve the exact active SwapAttention model-layer set.
+
+        Filters static forward-context entries to ``SwapAttentionSpec``,
+        requires exact configured active model-layer coverage, verifies every
+        active layer reports identical Q/KV heads and head dimension, and
+        returns the sorted model-layer names plus Q/KV/head dimensions.
+        """
         from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 
         swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
@@ -723,8 +786,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             active_layers.append(name)
 
         if not active_layers:
-            if swap_config.policy == "passthrough":
-                return
             raise RuntimeError(
                 "SwapAttention: zero active layers resolved by "
                 f"policy={swap_config.policy} "
@@ -740,9 +801,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         }
         actual_indices: set[int] = set()
         for name in active_layers:
-            from vllm.v1.attention.backends.swap_attn.config import (
-                parse_qwen_layer_index,
-            )
             idx = parse_qwen_layer_index(name)
             if idx is not None:
                 actual_indices.add(idx)
@@ -760,69 +818,90 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         first_layer = self.compilation_config.static_forward_context[
             active_layers[0]
         ]
+        q_heads = first_layer.num_heads
         kv_heads = first_layer.num_kv_heads
         head_dim = first_layer.head_size
-        q_heads = first_layer.num_heads
-        self.swapatt_runtime.initialize_pool(
-            active_layers=active_layers,
-            kv_heads=kv_heads,
-            head_dim=head_dim,
-            q_heads=q_heads,
-            dtype=self.dtype,
-            device=self.device,
-        )
+        for name in active_layers[1:]:
+            layer = self.compilation_config.static_forward_context[name]
+            if (
+                layer.num_heads != q_heads
+                or layer.num_kv_heads != kv_heads
+                or layer.head_size != head_dim
+            ):
+                raise RuntimeError(
+                    "SwapAttention: active layer shape mismatch. "
+                    f"{active_layers[0]} has "
+                    f"q_heads={q_heads} kv_heads={kv_heads} head_dim={head_dim}, "
+                    f"but {name} has "
+                    f"q_heads={layer.num_heads} kv_heads={layer.num_kv_heads} "
+                    f"head_dim={layer.head_size}"
+                )
 
-        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
-        is_cpu_backend = swap_config.l3_backend in ("cpu_sync", "cpu_async")
-        if is_cpu_backend:
-            saved_threads = torch.get_num_threads()
-            self.swapatt_runtime.save_torch_threads(saved_threads)
-            target = swap_config.l3_cpu_threads
-            try:
-                torch.set_num_threads(target)
-            except Exception:
-                self.swapatt_runtime.close(timeout_s=1.0)
-                raise
-            if swap_config.l3_backend == "cpu_async":
-                try:
-                    self._init_swapatt_cpu_async_worker(
-                        active_layers, kv_heads, head_dim, q_heads
-                    )
-                except Exception:
-                    self.swapatt_runtime.close(timeout_s=1.0)
-                    torch.set_num_threads(saved_threads)
-                    raise
+        active_layers.sort(key=lambda name: parse_qwen_layer_index(name) or 0)
+        return active_layers, q_heads, kv_heads, head_dim
 
-        self._swapatt_pool_initialized = True
-
-    def _init_swapatt_cpu_async_worker(
-        self,
-        active_layers: list[str],
-        kv_heads: int,
-        head_dim: int,
-        q_heads: int,
+    def _validate_swapatt_memory_feasibility(
+        self, sizing: SwapAttentionPoolSizing
     ) -> None:
-        from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-            CpuL3Worker,
-            apply_cpu_l3_policy,
-        )
-
-        runtime = self.swapatt_runtime
-        num_kv_groups = q_heads // kv_heads
-        scale = head_dim**-0.5
-
-        swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
-
-        worker = CpuL3Worker(
-            policy_fn=apply_cpu_l3_policy,
-            scratch=runtime._l3_scratch,
-            num_kv_groups=num_kv_groups,
-            scale=scale,
-            num_sink_tokens=swap_config.num_sink_tokens,
-            generation_is_current=runtime.is_generation_current,
-        )
-        worker.start()
-        runtime.set_worker(worker)
+        """Reject GPU or pinned-host memory deficits before any allocation."""
+        deficits: list[str] = []
+        if self.device.type == "cuda":
+            try:
+                total_bytes, free_bytes = torch.cuda.mem_get_info(self.device)
+            except Exception as exc:
+                raise RuntimeError(
+                    "SwapAttention: failed to query GPU memory: "
+                    f"{exc}"
+                ) from exc
+            utilization = getattr(
+                self.vllm_config.cache_config,
+                "gpu_memory_utilization",
+                0.9,
+            )
+            allowance = int(total_bytes * utilization) - (
+                total_bytes - free_bytes
+            )
+            gpu_need = (
+                sizing.gpu_compact_pool_bytes
+                + sizing.target_workspace_bytes
+            )
+            if gpu_need > allowance:
+                deficits.append(
+                    f"GPU needs {gpu_need} bytes but only {allowance} "
+                    "bytes are available"
+                )
+        if sizing.cpu_pinned_pool_bytes > 0:
+            host_available = psutil.virtual_memory().available
+            if sizing.cpu_pinned_pool_bytes > host_available:
+                deficits.append(
+                    "pinned host needs "
+                    f"{sizing.cpu_pinned_pool_bytes} bytes but only "
+                    f"{host_available} bytes are available"
+                )
+        if deficits:
+            raise RuntimeError(
+                "SwapAttention: insufficient memory for compact pools: "
+                + "; ".join(deficits)
+                + " "
+                + (
+                    f"[l1_tier_bytes={sizing.l1_tier_bytes}, "
+                    f"l2_tier_bytes={sizing.l2_tier_bytes}, "
+                    f"l3_tier_bytes={sizing.l3_tier_bytes}, "
+                    f"cpu_l2_replica_bytes={sizing.cpu_l2_replica_bytes}, "
+                    f"seq_metadata_bytes={sizing.seq_metadata_bytes}, "
+                    f"l3_staging_bytes={sizing.l3_staging_bytes}, "
+                    f"target_workspace_bytes={sizing.target_workspace_bytes}, "
+                    f"cpu_transfer_lease_bytes="
+                    f"{sizing.cpu_transfer_lease_bytes}, "
+                    f"retention_scratch_bytes="
+                    f"{sizing.retention_scratch_bytes}, "
+                    f"tier_pool_bytes={sizing.tier_pool_bytes}, "
+                    f"gpu_compact_pool_bytes="
+                    f"{sizing.gpu_compact_pool_bytes}, "
+                    f"cpu_pinned_pool_bytes="
+                    f"{sizing.cpu_pinned_pool_bytes}]"
+                )
+            )
 
     def post_kv_cache_wake_up(self) -> None:
         self.block_tables.init_block_table_layout_tensors()

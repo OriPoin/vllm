@@ -62,9 +62,17 @@ def _make_swap_attn_stats():
             "swap_attention": 20,
             "inactive_full_attention": 30,
         },
-        cpu_l3_tasks_submitted=11,
-        cpu_l3_sync_drains=2,
-        cpu_l3_pending_high_watermark=8,
+        l3_ingest_d2h_bytes=2048,
+        l1_eviction_d2h_bytes=1024,
+        l2_replica_h2d_bytes=4096,
+        target_query_d2h_bytes=512,
+        partial_result_h2d_bytes=768,
+        complete_l3_h2d_bytes=8192,
+        complete_l3_d2h_bytes=4096,
+        complete_l3_transfer_bytes=12288,
+        cpu_partial_tasks=11,
+        cpu_partial_failures=1,
+        target_split_attn_layer_calls=7,
     )
 
 
@@ -86,9 +94,9 @@ class TestSwapAttentionSchedulerStats:
         assert stats.swap_attention.minimum_free_blocks == 42
         assert stats.swap_attention.live_null_blocks_by_group["swap_attention"] == 10
         assert stats.swap_attention.live_non_null_blocks_by_group["swap_attention"] == 20
-        assert stats.swap_attention.cpu_l3_tasks_submitted == 11
-        assert stats.swap_attention.cpu_l3_sync_drains == 2
-        assert stats.swap_attention.cpu_l3_pending_high_watermark == 8
+        assert stats.swap_attention.cpu_partial_tasks == 11
+        assert stats.swap_attention.target_split_attn_layer_calls == 7
+        assert stats.swap_attention.complete_l3_transfer_bytes == 12288
 
 
 class TestSwapAttentionPrometheus:
@@ -118,11 +126,10 @@ class TestSwapAttentionPrometheus:
         assert (
             "inactive_full_attention" in logger.gauge_swap_attn_live_non_null_blocks
         )
-        # CPU L3 pipeline metrics
-        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) > 0
-        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) > 0
-        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) > 0
-        assert len(logger.gauge_swap_attn_cpu_l3_max_observed_lag_steps) > 0
+        # CPU partial / transfer pipeline metrics
+        assert len(logger.counter_swap_attn_cpu_partial_tasks) > 0
+        assert len(logger.counter_swap_attn_target_query_d2h_bytes) > 0
+        assert len(logger.counter_swap_attn_complete_l3_transfer_bytes) > 0
 
     def test_metrics_not_registered_when_disabled(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=False)
@@ -140,11 +147,10 @@ class TestSwapAttentionPrometheus:
         assert len(logger.gauge_swap_attn_minimum_free_blocks) == 0
         assert len(logger.gauge_swap_attn_live_null_blocks) == 0
         assert len(logger.gauge_swap_attn_live_non_null_blocks) == 0
-        # CPU L3 pipeline metrics absent
-        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) == 0
-        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) == 0
-        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) == 0
-        assert len(logger.gauge_swap_attn_cpu_l3_max_observed_lag_steps) == 0
+        # CPU partial / transfer pipeline metrics absent
+        assert len(logger.counter_swap_attn_cpu_partial_tasks) == 0
+        assert len(logger.counter_swap_attn_target_query_d2h_bytes) == 0
+        assert len(logger.counter_swap_attn_complete_l3_transfer_bytes) == 0
 
     def test_record_swap_attention_updates_metrics(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=True)
@@ -168,7 +174,7 @@ class TestSwapAttentionPrometheus:
             assert logger.gauge_swap_attn_current_free_blocks[0]._value.get() == 50
             assert logger.gauge_swap_attn_minimum_free_blocks[0]._value.get() == 42
 
-    def test_record_cpu_l3_metrics(self):
+    def test_record_cpu_partial_metrics(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=True)
         with mock.patch(
             "vllm.v1.metrics.prometheus.unregister_vllm_metrics"
@@ -181,9 +187,11 @@ class TestSwapAttentionPrometheus:
 
         with mock.patch.object(logger, "gauge_scheduler_running"):
             logger.record(scheduler_stats, None, engine_idx=0)
-        assert logger.counter_swap_attn_cpu_l3_tasks_submitted[0]._value.get() == 11
-        assert logger.counter_swap_attn_cpu_l3_sync_drains[0]._value.get() == 2
-        assert logger.gauge_swap_attn_cpu_l3_pending_high_watermark[0]._value.get() == 8
+        assert logger.counter_swap_attn_cpu_partial_tasks[0]._value.get() == 11
+        assert logger.counter_swap_attn_cpu_partial_failures[0]._value.get() == 1
+        assert logger.counter_swap_attn_target_query_d2h_bytes[0]._value.get() == 512
+        assert logger.counter_swap_attn_complete_l3_transfer_bytes[0]._value.get() == 12288
+        assert logger.counter_swap_attn_target_split_attn_layer_calls[0]._value.get() == 7
 
     def test_record_does_nothing_when_swap_attention_none(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=True)
@@ -200,12 +208,12 @@ class TestSwapAttentionPrometheus:
         stats = SchedulerStats()
         assert stats.swap_attention is None
 
-    def test_cpu_l3_metrics_not_registered_when_disabled(self):
+    def test_cpu_partial_metrics_not_registered_when_disabled(self):
         vllm_config = _make_vllm_config(swap_attention_metrics=False)
         with mock.patch(
             "vllm.v1.metrics.prometheus.unregister_vllm_metrics"
         ):
             logger = PrometheusStatLogger(vllm_config, engine_indexes=[0])
-        assert len(logger.counter_swap_attn_cpu_l3_tasks_submitted) == 0
-        assert len(logger.counter_swap_attn_cpu_l3_sync_drains) == 0
-        assert len(logger.gauge_swap_attn_cpu_l3_pending_high_watermark) == 0
+        assert len(logger.counter_swap_attn_cpu_partial_tasks) == 0
+        assert len(logger.counter_swap_attn_target_query_d2h_bytes) == 0
+        assert len(logger.counter_swap_attn_complete_l3_transfer_bytes) == 0

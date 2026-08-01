@@ -6,8 +6,6 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import threading
-import time
 import torch
 
 from vllm.forward_context import (
@@ -1410,182 +1408,13 @@ class TestDynamicBatchFailClosed:
 # ---------------------------------------------------------------------------
 
 
-def _runtime_with_blocked_worker(
-    max_num_reqs: int = 8,
-    policy: str = "full",
-) -> SwapAttentionRuntime:
-    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-        CpuL3Worker,
-        CpuL3PolicyResult,
-        allocate_cpu_l3_scratch,
-    )
-
-    config = _make_config(policy=policy)
-    runtime = SwapAttentionRuntime(max_num_reqs, config, metrics_enabled=True)
-
-    active_layers = [LAYER_NAME]
-    runtime._layer_names = active_layers
-    runtime._layer_idx = {LAYER_NAME: 0}
-
-    scratch = allocate_cpu_l3_scratch(
-        l2_budget=L2_BUDGET,
-        l3_budget=L3_BUDGET,
-        pending_capacity=config.resolved_pending_capacity,
-        kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
-        dtype=torch.float32,
-        pin_memory=False,
-    )
-
-    release_event = threading.Event()
-
-    def blocked_policy(
-        state,
-        batch,
-        scratch,
-        num_kv_groups,
-        scale,
-        num_sink_tokens,
-        commit_guard=None,
-    ):
-        release_event.wait()
-        return CpuL3PolicyResult(
-            committed=True,
-            triggered=True,
-            consumed_through_sequence=-1,
-        )
-
-    worker = CpuL3Worker(
-        policy_fn=blocked_policy,
-        scratch=scratch,
-        num_kv_groups=Q_HEADS // KV_HEADS,
-        scale=HEAD_DIM**-0.5,
-        num_sink_tokens=2,
-        generation_is_current=runtime.is_generation_current,
-    )
-    worker.start()
-    runtime.set_worker(worker)
-
-    runtime._release_event = release_event
-    return runtime
-
-
-def _stage_running_epoch(
-    runtime: SwapAttentionRuntime, req_id: str
-) -> None:
-    from contextlib import contextmanager
-    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-        CpuL3Key,
-        CpuL3Task,
-        CpuL3State,
-        CpuL3Batch,
-    )
-
-    slot, gen = runtime._req_id_to_slot[req_id]
-    key = CpuL3Key(slot, gen, 0)
-
-    epoch = type("_CpuL3EpochState", (), {
-        "decode_step": 0,
-        "next_epoch": 1,
-        "ring_head": 0,
-        "ring_size": 0,
-        "last_candidate_sequence": -1,
-        "submitted_through_sequence": -1,
-        "outstanding_epoch": None,
-        "release_step": None,
-        "candidate_ready_event": None,
-        "ingress_ready_event": None,
-        "publication_h2d_event": None,
-        "staged_task": None,
-        "bootstrap_ready_event": None,
-        "cpu_bootstrap_ready": False,
-    })()
-    runtime._cpu_l3_epochs[key] = epoch
-
-    state = CpuL3State(
-        l2_k=torch.zeros(L2_BUDGET, KV_HEADS, HEAD_DIM),
-        l2_v=torch.zeros(L2_BUDGET, KV_HEADS, HEAD_DIM),
-        l2_seq=torch.zeros(L2_BUDGET, dtype=torch.int64),
-        l2_sink=torch.zeros(L2_BUDGET, dtype=torch.bool),
-        l3_k=torch.zeros(L3_BUDGET, KV_HEADS, HEAD_DIM),
-        l3_v=torch.zeros(L3_BUDGET, KV_HEADS, HEAD_DIM),
-        l3_seq=torch.zeros(L3_BUDGET, dtype=torch.int64),
-    )
-
-    batch = CpuL3Batch(
-        query=torch.randn(Q_HEADS, HEAD_DIM),
-        candidate_k=torch.zeros(
-            runtime._config.resolved_pending_capacity, KV_HEADS, HEAD_DIM
-        ),
-        candidate_v=torch.zeros(
-            runtime._config.resolved_pending_capacity, KV_HEADS, HEAD_DIM
-        ),
-        candidate_seq=torch.zeros(
-            runtime._config.resolved_pending_capacity, dtype=torch.int64
-        ),
-        candidate_head=0,
-        candidate_fill=0,
-    )
-
-    @contextmanager
-    def commit_guard():
-        yield True
-
-    task = CpuL3Task(
-        key=key,
-        epoch=1,
-        release_step=0,
-        state=state,
-        batch=batch,
-        ready_event=None,
-        commit_guard=commit_guard,
-        submitted_ns=0,
-    )
-
-    worker = runtime._worker
-    worker.submit(task)
-
-    deadline = time.perf_counter() + 5.0
-    while key not in worker._running:
-        if time.perf_counter() > deadline:
-            raise RuntimeError("timed out waiting for worker to pick up task")
-        time.sleep(0.001)
-
-
-def _release_blocked_worker(runtime: SwapAttentionRuntime) -> None:
-    runtime._release_event.set()
-    worker = runtime._worker
-    # Wait for the worker to finish the stale task
-    deadline = time.perf_counter() + 5.0
-    while worker._running:
-        if time.perf_counter() > deadline:
-            raise RuntimeError("timed out waiting for worker to finish")
-        time.sleep(0.001)
-
-
-def _assert_no_worker_leak():
-    alive = [t for t in threading.enumerate() if t.name == "cpu-l3-worker"]
-    assert len(alive) == 0, f"cpu-l3-worker thread leaked: {alive}"
-
-
+@pytest.mark.skip(
+    reason="worker lifecycle machinery removed with cpu_l3.py; "
+    "rewritten against sync workspaces in Task 6"
+)
 class TestWorkerPreemptionLifecycle:
     def test_preemption_invalidates_running_worker_task_before_reuse(self):
-        runtime = _runtime_with_blocked_worker(max_num_reqs=1)
-        try:
-            runtime.add_request("req_a")
-            _stage_running_epoch(runtime, "req_a")
-            runtime.remove_request("req_a", preempted=True)
-            runtime.add_request("req_a")
-            _release_blocked_worker(runtime)
-            assert runtime.request_snapshot("req_a")["outstanding_epoch"] is None
-            assert runtime.snapshot()["counters"]["request_restarts"] == 1
-        finally:
-            try:
-                runtime._release_event.set()
-            except Exception:
-                pass
-            runtime.close()
-        _assert_no_worker_leak()
+        pass
 
 
 class TestRuntimeClose:
@@ -1605,41 +1434,12 @@ class TestRuntimeClose:
         runtime.close()
         assert runtime._closed is True
 
+    @pytest.mark.skip(
+        reason="CpuL3Worker shutdown removed with cpu_l3.py; "
+        "rewritten against sync workspaces in Task 6"
+    )
     def test_shutdown_timeout_error_context(self):
-        from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-            CpuL3Worker,
-            allocate_cpu_l3_scratch,
-        )
-        from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
-
-        config = SwapAttentionConfig(
-            policy="full", l1_budget=4, l2_budget=8, l3_budget=12,
-            num_sink_tokens=2, l3_backend="cpu_async",
-        )
-        runtime = SwapAttentionRuntime(max_num_reqs=4, config=config)
-        runtime._metrics_enabled = True
-
-        scratch = allocate_cpu_l3_scratch(
-            l2_budget=8, l3_budget=12, pending_capacity=10,
-            kv_heads=2, head_dim=16, dtype=torch.float32, pin_memory=False,
-        )
-        worker = CpuL3Worker(
-            policy_fn=lambda s, b, sc, n_k, sca, si, cg=None: type(
-                'R', (), {'committed': False, 'triggered': False, 'consumed_through_sequence': -1}
-            )(),
-            scratch=scratch,
-            num_kv_groups=2, scale=16 ** -0.5, num_sink_tokens=2,
-            generation_is_current=lambda k: True,
-        )
-        runtime.set_worker(worker)
-
-        # Close with plenty of time: idle worker should join immediately.
-        # We cannot deterministically test the timeout path in a unit test
-        # because the daemon thread drops and close() counts the timeout.
-        runtime.close(timeout_s=2.0)
-        assert runtime._closed
-        # Verify worker is cleaned up
-        assert runtime._worker is None
+        pass
 
     def test_close_restores_torch_threads(self, monkeypatch):
         calls = []

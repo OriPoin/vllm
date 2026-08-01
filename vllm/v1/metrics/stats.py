@@ -179,24 +179,17 @@ class SwapAttentionSchedulerStats:
     live_null_blocks_by_group: dict[str, int] = field(default_factory=dict)
     live_non_null_blocks_by_group: dict[str, int] = field(default_factory=dict)
 
-    cpu_l3_tasks_submitted: int = 0
-    cpu_l3_tasks_completed: int = 0
-    cpu_l3_publications_applied: int = 0
-    cpu_l3_mailbox_coalesced: int = 0
-    cpu_l3_tasks_stale: int = 0
-    cpu_l3_tasks_cancelled: int = 0
-    cpu_l3_sync_drains: int = 0
-    cpu_l3_shutdown_timeouts: int = 0
-    cpu_l3_worker_score_ns: int = 0
-    cpu_l3_worker_queue_ns: int = 0
-    cpu_l3_publication_apply_ns: int = 0
-    cpu_l3_worker_errors: int = 0
-    cpu_l3_query_d2h_bytes: int = 0
-    cpu_l3_candidate_d2h_bytes: int = 0
-    cpu_l3_bootstrap_d2h_bytes: int = 0
-    cpu_l3_publication_h2d_bytes: int = 0
-    cpu_l3_pending_high_watermark: int = 0
-    cpu_l3_max_observed_lag_steps: int = 0
+    l3_ingest_d2h_bytes: int = 0
+    l1_eviction_d2h_bytes: int = 0
+    l2_replica_h2d_bytes: int = 0
+    target_query_d2h_bytes: int = 0
+    partial_result_h2d_bytes: int = 0
+    complete_l3_h2d_bytes: int = 0
+    complete_l3_d2h_bytes: int = 0
+    complete_l3_transfer_bytes: int = 0
+    cpu_partial_tasks: int = 0
+    cpu_partial_failures: int = 0
+    target_split_attn_layer_calls: int = 0
 
 
 @dataclass

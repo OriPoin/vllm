@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for SwapAttention runtime."""
+"""Tests for the synchronous SwapAttention runtime."""
 
 import threading
-import time
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -16,12 +16,23 @@ from vllm.forward_context import (
     set_forward_context,
 )
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
-from vllm.v1.attention.backends.swap_attn.cpu_l3 import CpuL3Key
+from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+    CpuTopology,
+    CpuPartialAttentionPool,
+)
+from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
+from vllm.v1.attention.backends.swap_attn.partial_attention import (
+    MAX_TARGET_ROWS,
+    PartialAttentionState,
+    empty_partial_state_,
+)
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
     SwapAttentionLayerState,
     SwapAttentionPhase,
+    SwapAttentionPoolSizing,
     SwapAttentionRuntime,
+    calculate_swapatt_pool_sizing,
 )
 
 
@@ -40,8 +51,46 @@ def _make_config(policy: str = "full", **overrides) -> SwapAttentionConfig:
     return config
 
 
+def _fake_contract() -> Qwen3ModelContract:
+    return Qwen3ModelContract(
+        model_path="/fake/Model/Qwen3-0.6B",
+        config_sha256="0" * 64,
+        resolved_config=(
+            ("architectures", ("Qwen3ForCausalLM",)),
+            ("num_hidden_layers", 28),
+            ("hidden_size", 1024),
+            ("num_attention_heads", 16),
+            ("num_key_value_heads", 8),
+            ("head_dim", 128),
+        ),
+        projection_shapes=(
+            ("model.layers.0.self_attn.q_proj.weight", (2048, 1024)),
+            ("model.layers.0.self_attn.k_proj.weight", (1024, 1024)),
+        ),
+    )
+
+
+def _fake_topology(
+    resolved_threads: int = 1,
+    resolved_cpu_ids: tuple[int, ...] = (0,),
+    affinity_pinned: bool = False,
+) -> CpuTopology:
+    return CpuTopology(
+        requested_threads=resolved_threads,
+        resolved_threads=resolved_threads,
+        resolved_cpu_ids=resolved_cpu_ids,
+        gpu_pci_bus_id="0000:01:00.0",
+        gpu_numa_node=0,
+        affinity_pinned=affinity_pinned,
+        warnings=("test warning",),
+        fallback_kind="physical_core",
+    )
+
+
 def _make_runtime(
-    max_num_reqs: int = 16, policy: str = "full", metrics_enabled: bool = False,
+    max_num_reqs: int = 16,
+    policy: str = "full",
+    metrics_enabled: bool = False,
     l3_backend: str = "gpu_sync",
 ) -> SwapAttentionRuntime:
     config = _make_config(policy=policy, l3_backend=l3_backend)
@@ -55,12 +104,14 @@ def _allocated_runtime(
     l1_budget: int = 4,
     l2_budget: int = 8,
     l3_budget: int = 12,
-    l3_max_lag_steps: int = 4,
     kv_heads: int = 2,
     q_heads: int = 4,
     head_dim: int = 16,
     dtype: torch.dtype = torch.float16,
     device: torch.device | None = None,
+    cpu_topology: CpuTopology | None = None,
+    metrics_enabled: bool = False,
+    active_layers: list[str] | None = None,
 ) -> SwapAttentionRuntime:
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -70,18 +121,66 @@ def _allocated_runtime(
         l2_budget=l2_budget,
         l3_budget=l3_budget,
         l3_backend=l3_backend,
-        l3_max_lag_steps=l3_max_lag_steps,
     )
-    runtime = SwapAttentionRuntime(max_num_reqs, config)
+    runtime = SwapAttentionRuntime(
+        max_num_reqs, config, metrics_enabled=metrics_enabled
+    )
     runtime.initialize_pool(
-        ["layer_0"],
+        contract=_fake_contract(),
+        active_layers=active_layers or ["layer_0"],
+        q_heads=q_heads,
         kv_heads=kv_heads,
         head_dim=head_dim,
-        q_heads=q_heads,
         dtype=dtype,
         device=device,
+        cpu_topology=cpu_topology,
     )
     return runtime
+
+
+class _FakeExecutor:
+    """Deterministic fake of CpuPartialAttentionPool for the partial bridge."""
+
+    def __init__(self, q_heads: int = 4, head_dim: int = 16, value: float = 3.5):
+        self.q_heads = q_heads
+        self.head_dim = head_dim
+        self.value = value
+        self._held: SimpleNamespace | None = None
+        self.close_calls = 0
+
+    def lease(self, rows: int):
+        self._held = SimpleNamespace(
+            rows=rows,
+            query=torch.zeros(
+                rows, self.q_heads, self.head_dim, dtype=torch.float16,
+                pin_memory=True,
+            ),
+            state=SimpleNamespace(output=None, lse=None),
+        )
+        return self._held
+
+    def release(self, lease) -> None:
+        self._held = None
+
+    def compute_into(self, lease, keys, values, fill, num_kv_groups, scale) -> None:
+        rows = lease.rows
+        lease.state.output = torch.full(
+            (rows, self.q_heads, self.head_dim), self.value,
+            dtype=torch.float32, pin_memory=True,
+        )
+        lease.state.lse = torch.full(
+            (self.q_heads, rows), 1.0, dtype=torch.float32, pin_memory=True
+        )
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def _assert_no_swapatt_threads():
+    alive = [
+        t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")
+    ]
+    assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"
 
 
 # ---------------------------------------------------------------------------
@@ -124,16 +223,6 @@ def _decode_batch(
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _assert_no_worker_leak():
-    alive = [t for t in threading.enumerate() if t.name == "cpu-l3-worker"]
-    assert len(alive) == 0, f"cpu-l3-worker thread leaked: {alive}"
-
-
-# ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
@@ -144,21 +233,20 @@ def runtime():
     rt._layer_names = ["layer.0", "layer.1"]
     rt._layer_idx = {"layer.0": 0, "layer.1": 1}
     l1 = rt._config.l1_budget
-    rt._pools["tail_q_fill"] = torch.zeros(
-        2, 4, dtype=torch.int32, device="cpu"
-    )
-    rt._pools["l1_fill"] = torch.zeros(
-        2, 4, dtype=torch.int32, device="cpu"
-    )
-    rt._pools["tail_q"] = torch.zeros(
-        2, 4, l1, 8, 64, dtype=torch.float32, device="cpu"
-    )
-    rt._pools["l1_k"] = torch.zeros(
-        2, 4, l1, 4, 64, dtype=torch.float32, device="cpu"
-    )
-    rt._pools["l1_v"] = torch.zeros(
-        2, 4, l1, 4, 64, dtype=torch.float32, device="cpu"
-    )
+    rt._pools["l1_fill"] = torch.zeros(2, 4, dtype=torch.int32)
+    rt._pools["l1_start"] = torch.zeros(2, 4, dtype=torch.int32)
+    rt._pools["l1_k"] = torch.zeros(2, 4, l1, 4, 64, dtype=torch.float32)
+    rt._pools["l1_v"] = torch.zeros(2, 4, l1, 4, 64, dtype=torch.float32)
+    rt._layer_states = [
+        [
+            SwapAttentionLayerState(
+                l1_k=rt._pools["l1_k"][li, slot],
+                l1_v=rt._pools["l1_v"][li, slot],
+            )
+            for slot in range(4)
+        ]
+        for li in range(2)
+    ]
     return rt
 
 
@@ -169,7 +257,6 @@ def runtime():
 
 def test_add_request_allocates_slot():
     runtime = _make_runtime(max_num_reqs=8)
-    runtime.initialize_pool([], 1, 1, 1, torch.float32, torch.device("cpu"))
     runtime.add_request("req_0")
     entry = runtime._req_id_to_slot.get("req_0")
     assert entry is not None
@@ -226,36 +313,58 @@ def test_remove_nonexistent_does_not_crash():
 # ---------------------------------------------------------------------------
 
 
-def test_get_layer_state_returns_tensors():
-    runtime = _make_runtime(max_num_reqs=4, policy="l1_l2")
-    runtime.initialize_pool(
-        ["layer_0", "layer_1"],
-        kv_heads=8,
-        head_dim=64,
-        q_heads=16,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
+def test_layer_state_precreated_descriptors():
+    runtime = _allocated_runtime(
+        l3_backend="gpu_sync", device=torch.device("cuda"),
     )
     runtime.add_request("req_0")
     state = runtime.get_layer_state("req_0", "layer_0")
     assert isinstance(state, SwapAttentionLayerState)
-    assert state.l1_k is not None
-    assert state.l1_k.shape == (32, 8, 64)
-    assert state.l2_k is not None
-    assert state.tail_q is not None
+    assert state.l1_k.shape == (4, 2, 16)
+    assert state.l2_k.shape == (8, 2, 16)
+    assert state.l3_span.keys.shape == (12, 2, 16)
+    assert state.tail_q is None
     assert state.phase == SwapAttentionPhase.PREFILLING
+    assert state.l1_span.keys is state.l1_k
+    assert state.l1_span.fill == 0
+    assert state.l1_span.capacity == 4
+    assert state.l3_span.keys.shape == (12, 2, 16)
+    assert state.l3_span.capacity == 12
+    assert runtime.require_layer_state("req_0", "layer_0") is state
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
+def test_disabled_tier_spans_alias_l1_with_fill_zero():
+    runtime = _allocated_runtime(
+        l3_backend="gpu_sync",
+        policy="l1_only",
+        device=torch.device("cuda"),
+    )
+    runtime.add_request("req_0")
+    state = runtime.get_layer_state("req_0", "layer_0")
+    assert state.l2_k is state.l1_k
+    assert state.l2_span.keys is state.l1_k
+    assert state.l2_span.fill == 0
+    assert state.l2_span.start == 0
+    assert state.l3_span.keys is state.l1_k
+    assert state.l3_span.fill == 0
+    assert state.l3_span.start == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
+def test_descriptor_phase_tracks_request_phase():
+    runtime = _allocated_runtime(
+        l3_backend="gpu_sync", device=torch.device("cuda"),
+    )
+    runtime.add_request("req_0")
+    state = runtime.get_layer_state("req_0", "layer_0")
+    runtime.set_phase("req_0", SwapAttentionPhase.READY)
+    assert state.phase == SwapAttentionPhase.READY
 
 
 def test_get_layer_state_missing_raises():
     runtime = _make_runtime(max_num_reqs=4)
-    runtime.initialize_pool(
-        ["layer_0"],
-        kv_heads=4,
-        head_dim=32,
-        q_heads=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
     runtime.add_request("req_0")
     with pytest.raises(RuntimeError, match="no state for req_id=nonexistent"):
         runtime.get_layer_state("nonexistent", "layer_0")
@@ -263,21 +372,13 @@ def test_get_layer_state_missing_raises():
 
 def test_get_layer_state_bad_layer_raises():
     runtime = _make_runtime(max_num_reqs=4)
-    runtime.initialize_pool(
-        ["layer_0"],
-        kv_heads=4,
-        head_dim=32,
-        q_heads=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
     runtime.add_request("req_0")
     with pytest.raises(RuntimeError, match="not in active layers"):
         runtime.get_layer_state("req_0", "layer_99")
 
 
 # ---------------------------------------------------------------------------
-# Batch context and finish_step tests (old, updated for new API)
+# Batch context and finish_step tests
 # ---------------------------------------------------------------------------
 
 
@@ -355,15 +456,114 @@ def test_finish_step_returns_compressed_ids():
 
     batch = _decode_batch(runtime, "req_a", "req_b", "req_c")
     runtime.begin_step(batch)
-    runtime.mark_layer_compressed("req_a", "layer_0")
-    runtime.mark_layer_compressed("req_a", "layer_1")
-    runtime.mark_layer_compressed("req_b", "layer_0")
-    runtime.mark_layer_compressed("req_b", "layer_1")
-    runtime.mark_layer_compressed("req_c", "layer_0")
-    runtime.mark_layer_compressed("req_c", "layer_1")
+    for req_id in ("req_a", "req_b", "req_c"):
+        runtime.mark_layer_compressed(req_id, "layer_0")
+        runtime.mark_layer_compressed(req_id, "layer_1")
     result = runtime.finish_step()
     assert sorted(result) == ["req_a", "req_b", "req_c"]
     assert runtime._batch_ctx is None
+
+
+# ---------------------------------------------------------------------------
+# Sizing tests (pure, device-independent)
+# ---------------------------------------------------------------------------
+
+
+class TestPoolSizing:
+    def test_sizing_records_every_category(self):
+        config = _make_config(policy="full", l3_backend="gpu_sync")
+        sizing = calculate_swapatt_pool_sizing(
+            config=config,
+            active_layer_count=2,
+            request_capacity=4,
+            q_heads=4,
+            kv_heads=2,
+            head_dim=16,
+            dtype=torch.float16,
+        )
+        assert isinstance(sizing, SwapAttentionPoolSizing)
+        assert sizing.l1_tier_bytes > 0
+        assert sizing.l2_tier_bytes > 0
+        assert sizing.l3_tier_bytes > 0
+        assert sizing.l3_staging_bytes > 0
+        assert sizing.target_workspace_bytes > 0
+        assert sizing.cpu_transfer_lease_bytes == 0
+        assert sizing.retention_scratch_bytes == 0
+        assert sizing.tier_pool_bytes == (
+            sizing.l1_tier_bytes
+            + sizing.l2_tier_bytes
+            + sizing.l3_tier_bytes
+            + sizing.cpu_l2_replica_bytes
+            + sizing.seq_metadata_bytes
+        )
+        assert sizing.gpu_compact_pool_bytes == (
+            sizing.l1_tier_bytes
+            + sizing.l2_tier_bytes
+            + sizing.l3_tier_bytes
+            + sizing.l3_staging_bytes
+        )
+
+    def test_cpu_sync_moves_l3_to_pinned_and_adds_cpu_l2(self):
+        config = _make_config(policy="full", l3_backend="cpu_sync")
+        sizing = calculate_swapatt_pool_sizing(
+            config=config,
+            active_layer_count=1,
+            request_capacity=4,
+            q_heads=4,
+            kv_heads=2,
+            head_dim=16,
+            dtype=torch.float16,
+        )
+        assert sizing.l3_staging_bytes == 0
+        assert sizing.cpu_l2_replica_bytes > 0
+        assert sizing.cpu_pinned_pool_bytes > 0
+        assert sizing.cpu_pinned_pool_bytes == (
+            sizing.l3_tier_bytes
+            + sizing.cpu_l2_replica_bytes
+            + sizing.cpu_transfer_lease_bytes
+            + sizing.retention_scratch_bytes
+        )
+        assert sizing.gpu_compact_pool_bytes == (
+            sizing.l1_tier_bytes + sizing.l2_tier_bytes
+        )
+
+    def test_l1_only_has_no_l2_l3(self):
+        config = _make_config(policy="l1_only")
+        sizing = calculate_swapatt_pool_sizing(
+            config=config,
+            active_layer_count=1,
+            request_capacity=4,
+            q_heads=4,
+            kv_heads=2,
+            head_dim=16,
+            dtype=torch.float16,
+        )
+        assert sizing.l2_tier_bytes == 0
+        assert sizing.l3_tier_bytes == 0
+        assert sizing.l3_staging_bytes == 0
+        assert sizing.gpu_compact_pool_bytes == sizing.l1_tier_bytes
+
+    def test_exact_byte_arithmetic(self):
+        config = _make_config(
+            policy="full", l1_budget=4, l2_budget=8, l3_budget=12,
+            l3_backend="gpu_sync",
+        )
+        sizing = calculate_swapatt_pool_sizing(
+            config=config,
+            active_layer_count=1,
+            request_capacity=4,
+            q_heads=4,
+            kv_heads=2,
+            head_dim=16,
+            dtype=torch.float16,
+        )
+        token_kv = 2 * 16 * 2
+        assert sizing.l1_tier_bytes == 1 * 4 * 4 * token_kv * 2
+        assert sizing.l2_tier_bytes == 1 * 4 * 8 * token_kv * 2
+        assert sizing.l3_tier_bytes == 1 * 4 * 12 * token_kv * 2
+        assert sizing.l3_staging_bytes == 4 * 2 * 12 * token_kv
+        assert sizing.retention_scratch_bytes == 0
+        assert sizing.cpu_transfer_lease_bytes == 0
 
 
 # ---------------------------------------------------------------------------
@@ -371,72 +571,396 @@ def test_finish_step_returns_compressed_ids():
 # ---------------------------------------------------------------------------
 
 
-def test_pool_initialization_allocates_correct_shapes():
-    runtime = _make_runtime(max_num_reqs=4, policy="full")
-    runtime.initialize_pool(
-        ["layer_0", "layer_1", "layer_2"],
-        kv_heads=8,
-        head_dim=128,
-        q_heads=16,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
+class TestPoolInitialization:
+    def test_allocates_correct_shapes(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+            max_num_reqs=4, l1_budget=4, l2_budget=8, l3_budget=12,
+        )
+        assert runtime._pools["l1_k"].shape == (1, 4, 4, 2, 16)
+        assert runtime._pools["l1_v"].shape == (1, 4, 4, 2, 16)
+        assert runtime._pools["l2_k"].shape == (1, 4, 8, 2, 16)
+        assert runtime._pools["l2_v"].shape == (1, 4, 8, 2, 16)
+        assert runtime._pools["l3_k"].shape == (1, 4, 12, 2, 16)
+        assert runtime._pools["l3_v"].shape == (1, 4, 12, 2, 16)
+        assert runtime._pools["l1_fill"].shape == (1, 4)
+        assert runtime._pools["l1_start"].shape == (1, 4)
+        assert runtime._pools["l1_seq"].shape == (1, 4, 4)
+        assert runtime._pools["l2_seq"].shape == (1, 4, 8)
+        assert runtime._pools["l3_seq"].shape == (1, 4, 12)
+        assert runtime._pools["l1_fill"].dtype == torch.int32
+        assert runtime._pools["l1_seq"].dtype == torch.int64
+
+    def test_l1_only_policy_no_l2_l3_pool(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", policy="l1_only",
+            device=torch.device("cuda"),
+        )
+        assert "l1_k" in runtime._pools
+        assert "l2_k" not in runtime._pools
+        assert "l3_k" not in runtime._pools
+        assert "l3_staging" not in runtime._pools
+
+    def test_cpu_sync_allocation_uses_executor_pinned(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        assert "l3_staging" not in runtime._pools
+        assert "cpu_l2_k" in runtime._pools
+        assert runtime._pools["cpu_l2_k"].is_pinned()
+        assert runtime._pools["cpu_l2_seq"].dtype == torch.int64
+        assert runtime._pools["cpu_l2_sink"].dtype == torch.bool
+        runtime.close()
+        _assert_no_swapatt_threads()
+
+    def test_pool_bytes_include_staging_bridge(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        pool_bytes = runtime.snapshot()["pool_bytes"]
+        assert "l3_staging" in pool_bytes
+        assert pool_bytes["l3_staging"] == runtime._pools["l3_staging"].numel() * 2
+
+    def test_memory_matches_sizing(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        snap = runtime.snapshot()
+        assert snap["gpu_compact_pool_bytes"] == (
+            runtime._sizing.gpu_compact_pool_bytes
+        )
+        assert snap["cpu_pinned_pool_bytes"] == (
+            runtime._sizing.cpu_pinned_pool_bytes
+        )
+        assert snap["target_workspace_bytes"] == (
+            runtime._sizing.target_workspace_bytes
+        )
+
+    def test_initialization_requires_cuda_device(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="full")
+        with pytest.raises(RuntimeError, match="CUDA"):
+            runtime.initialize_pool(
+                contract=_fake_contract(),
+                active_layers=["layer_0"],
+                q_heads=4,
+                kv_heads=2,
+                head_dim=16,
+                dtype=torch.float16,
+                device=torch.device("cpu"),
+                cpu_topology=None,
+            )
+        assert not runtime.is_allocated
+
+    def test_closed_rejects_pool_init(self):
+        runtime = _make_runtime(max_num_reqs=4, policy="full")
+        runtime.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            runtime.initialize_pool(
+                contract=_fake_contract(),
+                active_layers=["layer_0"],
+                q_heads=4,
+                kv_heads=2,
+                head_dim=16,
+                dtype=torch.float16,
+                device=torch.device("cuda"),
+                cpu_topology=None,
+            )
+
+    def test_initialize_pool_failure_cleans_up(self, monkeypatch):
+        runtime = _make_runtime(max_num_reqs=4, policy="full")
+        with patch.object(
+            torch, "zeros",
+            side_effect=RuntimeError("simulated tier alloc failure"),
+        ):
+            with pytest.raises(RuntimeError, match="simulated tier alloc failure"):
+                runtime.initialize_pool(
+                    contract=_fake_contract(),
+                    active_layers=["layer_0"],
+                    q_heads=4,
+                    kv_heads=2,
+                    head_dim=16,
+                    dtype=torch.float16,
+                    device=torch.device("cuda"),
+                    cpu_topology=None,
+                )
+        assert not runtime.is_allocated
+        assert runtime._cpu_executor is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA target workspace")
+class TestInitializationOrder:
+    def test_executor_then_pinned_then_workspace(self, monkeypatch):
+        order: list[str] = []
+        real_allocate = CpuPartialAttentionPool.allocate_pinned
+
+        def tracking_allocate(pool, shape, dtype):
+            order.append("pinned")
+            return real_allocate(pool, shape, dtype)
+
+        monkeypatch.setattr(
+            CpuPartialAttentionPool, "allocate_pinned", tracking_allocate
+        )
+        import vllm.v1.attention.backends.swap_attn.runtime as runtime_module
+
+        real_workspace_fn = runtime_module.allocate_target_attention_workspace
+
+        def tracking_workspace(*args, **kwargs):
+            order.append("workspace")
+            return real_workspace_fn(*args, **kwargs)
+
+        monkeypatch.setattr(
+            runtime_module, "allocate_target_attention_workspace",
+            tracking_workspace,
+        )
+
+        def tracking_warmup(workspace):
+            order.append("warmup")
+
+        monkeypatch.setattr(runtime_module, "warm_target_attention_kernels",
+                            tracking_warmup)
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        assert order[0] == "pinned"
+        assert all(step == "pinned" for step in order[:-2])
+        assert order[-2] == "workspace"
+        assert order[-1] == "warmup"
+        runtime.close()
+
+    def test_executor_stage_failure_closes_runtime(self, monkeypatch):
+        import vllm.v1.attention.backends.swap_attn.runtime as runtime_module
+
+        def failing_pool(*args, **kwargs):
+            raise RuntimeError("executor construction failed")
+
+        monkeypatch.setattr(runtime_module, "CpuPartialAttentionPool", failing_pool)
+        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_sync")
+        with pytest.raises(RuntimeError, match="executor construction failed"):
+            runtime.initialize_pool(
+                contract=_fake_contract(),
+                active_layers=["layer_0"],
+                q_heads=4,
+                kv_heads=2,
+                head_dim=16,
+                dtype=torch.float16,
+                device=torch.device("cuda"),
+                cpu_topology=_fake_topology(),
+            )
+        assert not runtime.is_allocated
+        assert runtime._cpu_executor is None
+
+    def test_workspace_stage_failure_closes_executor(self, monkeypatch):
+        import vllm.v1.attention.backends.swap_attn.runtime as runtime_module
+
+        def failing_warmup(workspace):
+            raise RuntimeError("warmup failed")
+
+        monkeypatch.setattr(runtime_module, "warm_target_attention_kernels",
+                            failing_warmup)
+        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_sync")
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            runtime.initialize_pool(
+                contract=_fake_contract(),
+                active_layers=["layer_0"],
+                q_heads=4,
+                kv_heads=2,
+                head_dim=16,
+                dtype=torch.float16,
+                device=torch.device("cuda"),
+                cpu_topology=_fake_topology(),
+            )
+        assert not runtime.is_allocated
+        assert runtime._cpu_executor is None
+        _assert_no_swapatt_threads()
+
+
+# ---------------------------------------------------------------------------
+# Placement tests (Step 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool placement")
+def test_gpu_sync_l3_is_canonical_on_gpu():
+    runtime = _allocated_runtime(
+        l3_backend="gpu_sync", device=torch.device("cuda")
     )
-    assert runtime._pools["tail_q"].shape == (3, 4, 32, 16, 128)
-    assert runtime._pools["l1_k"].shape == (3, 4, 32, 8, 128)
-    assert runtime._pools["l1_v"].shape == (3, 4, 32, 8, 128)
-    assert runtime._pools["l2_k"].shape == (3, 4, 64, 8, 128)
-    assert runtime._pools["l2_v"].shape == (3, 4, 64, 8, 128)
+    assert runtime._pools["l3_k"].device.type == "cuda"
+    assert runtime._pools["l3_v"].device.type == "cuda"
 
 
-def test_l1_fill_allocated_in_pool():
-    runtime = _make_runtime(max_num_reqs=4, policy="l1_only")
-    runtime.initialize_pool(
-        ["layer_0", "layer_1"],
-        kv_heads=4,
-        head_dim=32,
-        q_heads=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned CPU pool")
+def test_cpu_sync_l3_is_pinned_and_has_no_complete_transfer_workspace():
+    runtime = _allocated_runtime(
+        l3_backend="cpu_sync", device=torch.device("cuda"),
+        cpu_topology=_fake_topology(),
     )
-    assert "l1_fill" in runtime._pools
-    assert runtime._pools["l1_fill"].shape == (2, 4)
+    assert runtime._pools["l3_k"].device.type == "cpu"
+    assert runtime._pools["l3_k"].is_pinned()
+    assert runtime._pools["l3_v"].is_pinned()
+    assert "l3_staging" not in runtime._pools
+    assert not any(name.startswith("pending_") for name in runtime._pools)
+    runtime.close()
+    _assert_no_swapatt_threads()
 
 
-def test_passthrough_policy_skips_pool():
-    config = _make_config(policy="passthrough")
-    runtime = SwapAttentionRuntime(4, config)
-    assert not runtime.is_allocated
-
-
-def test_l1_only_policy_no_l2_pool():
-    runtime = _make_runtime(max_num_reqs=4, policy="l1_only")
-    runtime.initialize_pool(
-        ["layer_0"],
-        kv_heads=4,
-        head_dim=32,
-        q_heads=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA target workspace")
+def test_snapshot_has_no_cadence_state():
+    runtime = _allocated_runtime(
+        l3_backend="gpu_sync", device=torch.device("cuda")
     )
-    assert "tail_q" in runtime._pools
-    assert "l1_k" in runtime._pools
-    assert "l1_v" in runtime._pools
-    assert "l2_k" not in runtime._pools
-    assert "l2_v" not in runtime._pools
+    snapshot = runtime.snapshot()
+    assert "pending_capacity" not in snapshot
+    assert "max_lag_steps" not in snapshot
+    assert "outstanding_epoch_count" not in snapshot
+    assert snapshot["complete_l3_h2d_bytes"] == 0
+    assert snapshot["complete_l3_d2h_bytes"] == 0
+    assert snapshot["complete_l3_transfer_bytes"] == 0
 
 
-def test_is_allocated():
-    runtime = _make_runtime(max_num_reqs=4)
-    assert not runtime.is_allocated
-    runtime.initialize_pool(
-        ["layer_0"],
-        kv_heads=4,
-        head_dim=32,
-        q_heads=8,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-    assert runtime.is_allocated
+# ---------------------------------------------------------------------------
+# Snapshot tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA target workspace")
+class TestSnapshot:
+    def test_snapshot_structural_fields(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+            max_num_reqs=4,
+        )
+        runtime.add_request("req_0")
+        runtime.add_request("req_1")
+        snapshot = runtime.snapshot()
+        assert snapshot["pool_initialized"] is True
+        assert snapshot["active_layer_names"] == ["layer_0"]
+        assert snapshot["active_layer_pool_indices"] == {"layer_0": 0}
+        assert snapshot["active_layer_count"] == 1
+        assert snapshot["slot_capacity"] == 4
+        assert snapshot["active_slots"] == 2
+        assert snapshot["l3_backend"] == "gpu_sync"
+        assert snapshot["counters"] is None
+
+    def test_snapshot_contract_fields(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        snapshot = runtime.snapshot()
+        assert snapshot["model_path"] == "/fake/Model/Qwen3-0.6B"
+        assert snapshot["model_config_sha256"] == "0" * 64
+        assert dict(snapshot["resolved_model_config"])["num_hidden_layers"] == 28
+        assert len(snapshot["projection_shapes"]) == 2
+
+    def test_snapshot_inactive_layer_names(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
+            active_layers=["model.layers.4.self_attn.attn"],
+        )
+        snapshot = runtime.snapshot()
+        expected = [
+            f"model.layers.{i}.self_attn.attn" for i in range(28) if i != 4
+        ]
+        assert snapshot["inactive_layer_names"] == expected
+
+    def test_snapshot_topology_fields_without_executor(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        snapshot = runtime.snapshot()
+        assert snapshot["resolved_cpu_threads"] is None
+        assert snapshot["resolved_cpu_ids"] == ()
+        assert snapshot["gpu_pci_bus_id"] is None
+        assert snapshot["gpu_numa_node"] is None
+        assert snapshot["cpu_affinity_pinned"] is None
+        assert snapshot["cpu_topology_warnings"] == ()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CPU topology")
+    def test_snapshot_topology_fields_with_executor(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(affinity_pinned=True),
+        )
+        snapshot = runtime.snapshot()
+        assert snapshot["resolved_cpu_threads"] == 1
+        assert snapshot["resolved_cpu_ids"] == (0,)
+        assert snapshot["gpu_pci_bus_id"] == "0000:01:00.0"
+        assert snapshot["gpu_numa_node"] == 0
+        assert snapshot["cpu_affinity_pinned"] is True
+        assert snapshot["cpu_topology_warnings"] == ("test warning",)
+        runtime.close()
+
+    def test_snapshot_counters_are_monotonic(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+            metrics_enabled=True,
+        )
+        before = runtime.snapshot()["counters"]
+        assert before is not None
+        runtime.add_request("r")
+        runtime.remove_request("r")
+        after = runtime.snapshot()["counters"]
+        assert after["requests_added"] - before["requests_added"] == 1
+        assert after["requests_removed"] - before["requests_removed"] == 1
+
+    def test_snapshot_without_pool(self):
+        runtime = _make_runtime(max_num_reqs=4)
+        snapshot = runtime.snapshot()
+        assert snapshot["pool_initialized"] is False
+        assert snapshot["active_layer_names"] == []
+        assert snapshot["gpu_compact_pool_bytes"] == 0
+        assert snapshot["custom_draft_target_kv_blocks"] == 0
+
+    def test_snapshot_memory_inventory_categories(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        snapshot = runtime.snapshot()
+        for key in (
+            "tier_pool_bytes",
+            "target_workspace_bytes",
+            "cpu_transfer_lease_bytes",
+            "retention_scratch_bytes",
+            "gpu_compact_pool_bytes",
+            "cpu_pinned_pool_bytes",
+            "pool_bytes",
+        ):
+            assert key in snapshot
+        assert snapshot["retention_scratch_bytes"] == 2 * 8 * 128 * 2
+        assert snapshot["cpu_transfer_lease_bytes"] > 0
+        runtime.close()
+
+    def test_request_snapshot_includes_fills(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        runtime.add_request("req_0")
+        runtime.set_l1_fill("req_0", "layer_0", 2)
+        runtime.set_l2_fill("req_0", "layer_0", 3)
+        runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
+        snap = runtime.request_snapshot("req_0")
+        assert snap["phase"] == "COMPRESSED"
+        assert snap["fills.layer_0"]["l1"] == 2
+        assert snap["fills.layer_0"]["l2"] == 3
+        assert snap["fills.layer_0"]["l3"] == 0
+
+    def test_request_snapshot_no_cadence_fields(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        runtime.add_request("req_0")
+        snap = runtime.request_snapshot("req_0")
+        assert "decode_step" not in snap
+        assert "outstanding_epoch" not in snap
+        assert "pending_sequences" not in snap
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +985,13 @@ def test_has_request():
     runtime.add_request("req_0")
     assert runtime.has_request("req_0")
     assert not runtime.has_request("req_nonexistent")
+
+
+def test_swapatt_phase_enum_values():
+    assert SwapAttentionPhase.PREFILLING.value >= 0
+    assert SwapAttentionPhase.READY.value >= 0
+    assert SwapAttentionPhase.COMPRESSED.value >= 0
+    assert SwapAttentionPhase.INVALID.value >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -498,13 +1029,6 @@ def test_forward_context_kwargs_no_conflict_with_none():
     assert fwd.additional_kwargs == {}
 
 
-def test_swapatt_phase_enum_values():
-    assert SwapAttentionPhase.PREFILLING.value >= 0
-    assert SwapAttentionPhase.READY.value >= 0
-    assert SwapAttentionPhase.COMPRESSED.value >= 0
-    assert SwapAttentionPhase.INVALID.value >= 0
-
-
 # ---------------------------------------------------------------------------
 # Request-level barrier tests
 # ---------------------------------------------------------------------------
@@ -535,7 +1059,9 @@ class TestReadyBarrier:
 
     def test_ready_mark_unknown_request_fails(self, runtime):
         runtime.begin_step(_final_prefill_batch(runtime, "known"))
-        with pytest.raises(RuntimeError, match="request is not in the current model step"):
+        with pytest.raises(
+            RuntimeError, match="request is not in the current model step"
+        ):
             runtime.mark_layer_ready("unknown", "layer.0")
 
     def test_ready_mark_unknown_layer_fails(self, runtime):
@@ -611,7 +1137,9 @@ class TestCompressedBarrier:
 
     def test_compressed_mark_unknown_request_fails(self, runtime):
         runtime.begin_step(_decode_batch(runtime, "known"))
-        with pytest.raises(RuntimeError, match="request is not in the current model step"):
+        with pytest.raises(
+            RuntimeError, match="request is not in the current model step"
+        ):
             runtime.mark_layer_compressed("unknown", "layer.0")
 
     def test_compressed_mark_unknown_layer_fails(self, runtime):
@@ -629,7 +1157,7 @@ class TestCompressedBarrier:
 
 
 # ---------------------------------------------------------------------------
-# L1 fill tests
+# Fill accessor tests
 # ---------------------------------------------------------------------------
 
 
@@ -640,22 +1168,10 @@ class TestL1Fill:
         rt = SwapAttentionRuntime(8, config)
         rt._layer_names = ["layer.0", "layer.1"]
         rt._layer_idx = {"layer.0": 0, "layer.1": 1}
-        rt._pools["tail_q_fill"] = torch.zeros(
-            2, 8, dtype=torch.int32, device="cpu"
-        )
-        rt._pools["l1_fill"] = torch.zeros(
-            2, 8, dtype=torch.int32, device="cpu"
-        )
+        rt._pools["l1_fill"] = torch.zeros(2, 8, dtype=torch.int32)
         l1 = rt._config.l1_budget
-        rt._pools["tail_q"] = torch.zeros(
-            2, 8, l1, 8, 64, dtype=torch.float32, device="cpu"
-        )
-        rt._pools["l1_k"] = torch.zeros(
-            2, 8, l1, 4, 64, dtype=torch.float32, device="cpu"
-        )
-        rt._pools["l1_v"] = torch.zeros(
-            2, 8, l1, 4, 64, dtype=torch.float32, device="cpu"
-        )
+        rt._pools["l1_k"] = torch.zeros(2, 8, l1, 4, 64, dtype=torch.float32)
+        rt._pools["l1_v"] = torch.zeros(2, 8, l1, 4, 64, dtype=torch.float32)
         return rt
 
     def test_l1_fill_is_bounded_and_cleared(self, small_runtime):
@@ -693,6 +1209,30 @@ class TestL1Fill:
         runtime.add_request("r")
         with pytest.raises(RuntimeError, match="l1_fill=-1 exceeds capacity"):
             runtime.set_l1_fill("r", "layer.0", -1)
+
+
+class TestL1Start:
+    def test_l1_start_is_bounded_and_cleared(self):
+        config = _make_config(policy="l1_only", l1_budget=4)
+        runtime = SwapAttentionRuntime(4, config)
+        runtime._layer_names = ["layer.0"]
+        runtime._layer_idx = {"layer.0": 0}
+        runtime._pools["l1_fill"] = torch.zeros(1, 4, dtype=torch.int32)
+        runtime._pools["l1_start"] = torch.zeros(1, 4, dtype=torch.int32)
+        runtime.add_request("r")
+        runtime.set_l1_start("r", "layer.0", 3)
+        assert runtime.get_l1_start("r", "layer.0") == 3
+        with pytest.raises(RuntimeError, match="l1_start=5 exceeds capacity=4"):
+            runtime.set_l1_start("r", "layer.0", 5)
+        with pytest.raises(RuntimeError, match="l1_start=-1 exceeds capacity"):
+            runtime.set_l1_start("r", "layer.0", -1)
+        runtime.remove_request("r")
+        runtime.add_request("r")
+        assert runtime.get_l1_start("r", "layer.0") == 0
+
+    def test_l1_start_missing_req_raises(self, runtime):
+        with pytest.raises(RuntimeError, match="missing request state"):
+            runtime.get_l1_start("missing", "layer.0")
 
 
 # ---------------------------------------------------------------------------
@@ -757,23 +1297,11 @@ class TestAbortStep:
 
 
 class TestFillValidation:
-    def test_tail_q_fill_bounds_enforced(self, runtime):
-        runtime.add_request("r")
-        runtime.set_tail_q_fill("r", "layer.0", 10)
-        assert runtime.get_tail_q_fill("r", "layer.0") == 10
-        with pytest.raises(RuntimeError, match="tail_q_fill=999 exceeds capacity"):
-            runtime.set_tail_q_fill("r", "layer.0", 999)
-
     def test_l2_fill_bounds_enforced(self):
         runtime = _make_runtime(max_num_reqs=4, policy="l1_l2")
-        runtime.initialize_pool(
-            ["layer.0", "layer.1"],
-            kv_heads=4,
-            head_dim=32,
-            q_heads=8,
-            dtype=torch.float32,
-            device=torch.device("cpu"),
-        )
+        runtime._layer_names = ["layer.0"]
+        runtime._layer_idx = {"layer.0": 0}
+        runtime._pools["l2_fill"] = torch.zeros(1, 4, dtype=torch.int32)
         runtime.add_request("r")
         runtime.set_l2_fill("r", "layer.0", 10)
         assert runtime.get_l2_fill("r", "layer.0") == 10
@@ -782,14 +1310,9 @@ class TestFillValidation:
 
     def test_l3_fill_bounds_enforced(self):
         runtime = _make_runtime(max_num_reqs=4, policy="full")
-        runtime.initialize_pool(
-            ["layer.0", "layer.1"],
-            kv_heads=4,
-            head_dim=32,
-            q_heads=8,
-            dtype=torch.float32,
-            device=torch.device("cpu"),
-        )
+        runtime._layer_names = ["layer.0"]
+        runtime._layer_idx = {"layer.0": 0}
+        runtime._pools["l3_fill"] = torch.zeros(1, 4, dtype=torch.int32)
         runtime.add_request("r")
         runtime.set_l3_fill("r", "layer.0", 10)
         assert runtime.get_l3_fill("r", "layer.0") == 10
@@ -798,741 +1321,204 @@ class TestFillValidation:
 
 
 # ---------------------------------------------------------------------------
-# Snapshot tests
+# CPU partial transfer bridge tests (Step 2)
 # ---------------------------------------------------------------------------
 
 
-class TestSnapshot:
-    def test_snapshot_structural_fields_are_always_available(self):
-        runtime = _make_runtime(max_num_reqs=8, policy="l1_l2")
-        runtime.initialize_pool(
-            ["layer_0", "layer_1"],
-            kv_heads=4,
-            head_dim=64,
-            q_heads=8,
-            dtype=torch.float32,
-            device=torch.device("cpu"),
-        )
-        runtime._layer_names = ["layer_0", "layer_1"]
-        runtime._layer_idx = {"layer_0": 0, "layer_1": 1}
-        runtime.add_request("req_0")
-        runtime.add_request("req_1")
-
-        snapshot = runtime.snapshot()
-        assert snapshot["pool_initialized"] is True
-        assert snapshot["active_layer_indices"] == [0, 1]
-        assert snapshot["gpu_compact_pool_bytes"] >= 0
-        assert snapshot["cpu_pinned_pool_bytes"] >= 0
-        assert snapshot["counters"] is None
-
-    def test_snapshot_counters_are_monotonic(self):
-        runtime = _make_runtime(max_num_reqs=8, policy="l1_only", metrics_enabled=True)
-        before = runtime.snapshot()["counters"]
-        assert before is not None
-        runtime.add_request("r")
-        runtime.remove_request("r")
-        after = runtime.snapshot()["counters"]
-        assert after["requests_added"] - before["requests_added"] == 1
-        assert after["requests_removed"] - before["requests_removed"] == 1
-
-    def test_snapshot_without_pool(self):
-        runtime = _make_runtime(max_num_reqs=4)
-        snapshot = runtime.snapshot()
-        assert snapshot["pool_initialized"] is False
-        assert snapshot["active_layer_indices"] == []
-        assert snapshot["gpu_compact_pool_bytes"] == 0
-
-    def test_request_snapshot_includes_fills(self):
-        runtime = _make_runtime(max_num_reqs=8, policy="full")
-        runtime.initialize_pool(
-            ["layer_0", "layer_1"],
-            kv_heads=4,
-            head_dim=64,
-            q_heads=8,
-            dtype=torch.float32,
-            device=torch.device("cpu"),
-        )
-        runtime._layer_names = ["layer_0", "layer_1"]
-        runtime._layer_idx = {"layer_0": 0, "layer_1": 1}
-        runtime.add_request("req_0")
-        runtime.set_l1_fill("req_0", "layer_0", 10)
-        runtime.set_l2_fill("req_0", "layer_0", 20)
-        runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
-
-        snap = runtime.request_snapshot("req_0")
-        assert snap["phase"] == "COMPRESSED"
-        assert snap["last_processed_tokens"] == 0
-        assert snap["fills.layer_0"]["l1"] == 10
-        assert snap["fills.layer_0"]["l2"] == 20
-
-    def test_last_processed_tokens_tracked_in_finish_step(self):
-        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
-        runtime._layer_names = ["L0", "L1"]
-        runtime._layer_idx = {"L0": 0, "L1": 1}
-        runtime.add_request("req_a")
-        runtime.add_request("req_b")
-        runtime.set_phase("req_a", SwapAttentionPhase.READY)
-        runtime.set_phase("req_b", SwapAttentionPhase.READY)
-
-        batch = SwapAttentionBatchContext(
-            req_ids=("req_a", "req_b"),
-            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
-            num_scheduled_tokens=np.full(2, 1, dtype=np.int32),
-            num_computed_tokens=np.array([50, 80], dtype=np.int32),
-            prefill_lens=np.full(2, 100, dtype=np.int32),
-            is_prefilling=np.full(2, False),
-            runtime=runtime,
-        )
-        runtime.begin_step(batch)
-        runtime.mark_layer_compressed("req_a", "L0")
-        runtime.mark_layer_compressed("req_a", "L1")
-        runtime.mark_layer_compressed("req_b", "L0")
-        runtime.mark_layer_compressed("req_b", "L1")
-        runtime.finish_step()
-
-        snap_a = runtime.request_snapshot("req_a")
-        assert snap_a["last_processed_tokens"] == 51
-        snap_b = runtime.request_snapshot("req_b")
-        assert snap_b["last_processed_tokens"] == 81
-
-    def test_pending_restart_detected_on_readd(self):
-        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
-        runtime.add_request("req_p")
-        runtime.remove_request("req_p", preempted=True)
-        before = runtime.snapshot()["counters"]["request_restarts"]
-        runtime.add_request("req_p")
-        after = runtime.snapshot()["counters"]["request_restarts"]
-        assert after - before == 1
-
-    def test_last_processed_tokens_cleared_on_remove(self):
-        runtime = _make_runtime(max_num_reqs=4, metrics_enabled=True)
-        runtime._layer_names = ["L0"]
-        runtime._layer_idx = {"L0": 0}
-        runtime.add_request("r")
-        runtime.set_phase("r", SwapAttentionPhase.READY)
-
-        batch = SwapAttentionBatchContext(
-            req_ids=("r",),
-            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-            num_scheduled_tokens=np.array([1], dtype=np.int32),
-            num_computed_tokens=np.array([10], dtype=np.int32),
-            prefill_lens=np.array([20], dtype=np.int32),
-            is_prefilling=np.array([False]),
-            runtime=runtime,
-        )
-        runtime.begin_step(batch)
-        runtime.mark_layer_compressed("r", "L0")
-        runtime.finish_step()
-
-        snap = runtime.request_snapshot("r")
-        assert snap["last_processed_tokens"] == 11
-
-        runtime.remove_request("r")
-        runtime.add_request("r")
-        snap2 = runtime.request_snapshot("r")
-        assert snap2["last_processed_tokens"] == 0
-
-
-# ---------------------------------------------------------------------------
-# Generation isolation tests
-# ---------------------------------------------------------------------------
-
-
-class TestGenerationIsolation:
-    def test_remove_invalidates_generation_before_slot_reuse(self):
-        runtime = _make_runtime(max_num_reqs=1, l3_backend="gpu_sync")
-        runtime._layer_names = ["L0"]
-        runtime._layer_idx = {"L0": 0}
-        runtime.add_request("old")
-        old = runtime.current_key("old", "L0")
-        runtime.remove_request("old")
-        assert not runtime.is_generation_current(old)
-
-        runtime.add_request("new")
-        new = runtime.current_key("new", "L0")
-        assert new.slot == old.slot
-        assert new.generation > old.generation
-        assert runtime.is_generation_current(new)
-
-    def test_stale_key_cannot_resolve_reused_request(self):
-        runtime = _make_runtime(max_num_reqs=1, l3_backend="gpu_sync")
-        runtime._layer_names = ["L0"]
-        runtime._layer_idx = {"L0": 0}
-        runtime.add_request("old")
-        old = runtime.current_key("old", "L0")
-        runtime.remove_request("old")
-        runtime.add_request("new")
-        with pytest.raises(RuntimeError, match="stale slot generation"):
-            runtime.require_current_key(old)
-
-
-# ---------------------------------------------------------------------------
-# Pool layout tests for all backends
-# ---------------------------------------------------------------------------
-
-
-class TestPoolLayout:
-    def test_gpu_sync_keeps_existing_l3_staging_pool(self):
-        runtime = _allocated_runtime(l3_backend="gpu_sync")
-        assert "l3_staging" in runtime._pools
-        assert "pending_gpu_k" not in runtime._pools
-
-    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
-    def test_cpu_backend_allocates_canonical_and_pending_pools(self, backend):
-        runtime = _allocated_runtime(l3_backend=backend)
-        expected = {
-            "cpu_l2_k", "cpu_l2_v", "cpu_l2_seq", "cpu_l2_sink",
-            "l3_k", "l3_v", "l3_seq", "pending_gpu_k", "pending_gpu_v",
-            "pending_cpu_k", "pending_cpu_v", "pending_seq", "query_staging",
-            "query_cpu", "l1_seq",
-        }
-        assert expected.issubset(runtime._pools)
-        assert "l3_staging" not in runtime._pools
-        assert runtime._pools["pending_gpu_k"].shape[2] == 10
-
-    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
-    def test_cpu_backend_scratches_stored_on_runtime(self, backend):
-        runtime = _allocated_runtime(l3_backend=backend)
-        assert runtime._l3_scratch is not None
-        assert runtime._l3_scratch.pool_k is not None
-
-    @pytest.mark.skipif(not torch.cuda.is_available(),
-                        reason="CUDA pinned memory required")
-    def test_cpu_pools_pinned_on_cuda(self):
-        runtime = _allocated_runtime(
-            l3_backend="cpu_async",
-            device=torch.device("cuda:0"),
-        )
-        assert runtime._pools["cpu_l2_k"].is_pinned()
-        assert runtime._pools["pending_cpu_k"].is_pinned()
-
-    def test_cpu_pools_on_cpu_device_not_pinned(self):
-        runtime = _allocated_runtime(
-            l3_backend="cpu_async",
-            device=torch.device("cpu"),
-        )
-        assert runtime._pools["cpu_l2_k"].device.type == "cpu"
-
-    def test_pinned_allocation_failure_aborts_pool_init(self):
-        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_async")
-        with patch.object(
-            torch, "zeros",
-            side_effect=RuntimeError("simulated pinned alloc failure"),
-        ):
-            with pytest.raises(RuntimeError, match="simulated pinned alloc failure"):
-                runtime.initialize_pool(
-                    ["layer_0"],
-                    kv_heads=2,
-                    head_dim=16,
-                    q_heads=4,
-                    dtype=torch.float16,
-                    device=torch.device("cpu"),
-                )
-            assert not runtime.is_allocated
-
-    def test_closed_rejects_new_request(self):
-        runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
-        runtime.close()
-        with pytest.raises(RuntimeError, match="closed"):
-            runtime.add_request("req_0")
-
-    def test_closed_rejects_pool_init(self):
-        runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_async")
-        runtime.close()
-        with pytest.raises(RuntimeError, match="closed"):
-            runtime.initialize_pool(
-                ["layer_0"],
-                kv_heads=2,
-                head_dim=16,
-                q_heads=4,
-                dtype=torch.float16,
-                device=torch.device("cpu"),
-            )
-
-    def test_close_idempotent(self):
-        runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
-        runtime.close()
-        runtime.close()
-
-
-# ---------------------------------------------------------------------------
-# Snapshot fields tests
-# ---------------------------------------------------------------------------
-
-
-class TestSnapshotFields:
-    def test_gpu_sync_snapshot_includes_backend(self):
-        runtime = _allocated_runtime(l3_backend="gpu_sync")
-        snap = runtime.snapshot()
-        assert snap["l3_backend"] == "gpu_sync"
-        assert "pending_capacity" in snap
-        assert "max_lag_steps" in snap
-        assert "gpu_pool_bytes" in snap
-
-    @pytest.mark.parametrize("backend", ["cpu_sync", "cpu_async"])
-    def test_cpu_backend_snapshot_includes_backend(self, backend):
-        runtime = _allocated_runtime(l3_backend=backend)
-        snap = runtime.snapshot()
-        assert snap["l3_backend"] == backend
-        assert snap["pending_capacity"] > 0
-        assert snap["gpu_pool_bytes"] >= 0
-        assert snap["cpu_pinned_pool_bytes"] >= 0
-        assert "pending_high_watermark" in snap
-        assert "outstanding_epoch_count" in snap
-        assert "pool_bytes" in snap
-
-
-# ---------------------------------------------------------------------------
-# CPU L3 epoch coordination test helpers
-# ---------------------------------------------------------------------------
-
-_LAYER = "layer_0"
-_L1 = 2
-_L2 = 4
-_L3 = 6
-
-
-def _allocated_cpu_runtime(
-    backend: str,
-    cadence: int,
-    capacity: int | None = None,
-    policy_gate: threading.Event | None = None,
-    metrics: bool = True,
-) -> SwapAttentionRuntime:
-    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-        CpuL3Worker,
-        apply_cpu_l3_policy,
+def _cuda_cold_state(rows: int, q_heads: int, head_dim: int) -> PartialAttentionState:
+    return PartialAttentionState(
+        output=torch.zeros(
+            rows, q_heads, head_dim, dtype=torch.float32, device="cuda"
+        ),
+        lse=torch.zeros(q_heads, rows, dtype=torch.float32, device="cuda"),
+        status=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        is_empty=True,
     )
-
-    cfg = _make_config(
-        policy="full",
-        l1_budget=_L1,
-        l2_budget=_L2,
-        l3_budget=_L3,
-        l3_backend=backend,
-        l3_max_lag_steps=cadence,
-        l3_pending_capacity=capacity or 0,
-    )
-    runtime = SwapAttentionRuntime(max_num_reqs=4, config=cfg, metrics_enabled=metrics)
-    runtime.initialize_pool(
-        [_LAYER],
-        kv_heads=2,
-        head_dim=16,
-        q_heads=4,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-
-    if backend == "cpu_async":
-        def _wrapped_policy(state, batch, scratch, num_kv_groups, scale, num_sink_tokens, commit_guard=None):
-            if policy_gate is not None:
-                policy_gate.wait()
-            return apply_cpu_l3_policy(
-                state, batch, scratch, num_kv_groups, scale, num_sink_tokens, commit_guard
-            )
-
-        worker = CpuL3Worker(
-            policy_fn=_wrapped_policy,
-            scratch=runtime._l3_scratch,
-            num_kv_groups=2,
-            scale=16 ** -0.5,
-            num_sink_tokens=cfg.num_sink_tokens,
-            generation_is_current=lambda key: runtime.is_generation_current(key),
-        )
-        runtime._worker = worker
-        worker.start()
-
-    return runtime
-
-
-def _bootstrap_cpu_state(runtime: SwapAttentionRuntime, req_id: str) -> None:
-    runtime.add_request(req_id)
-    runtime.set_phase(req_id, SwapAttentionPhase.COMPRESSED)
-    li = runtime._layer_idx[_LAYER]
-    slot, generation = runtime._req_id_to_slot[req_id]
-
-    runtime._pools["l2_fill"][li, slot] = _L2
-    runtime._pools["l3_fill"][li, slot] = 2
-
-    cpu_l2_k = runtime._pools["cpu_l2_k"]
-    cpu_l2_v = runtime._pools["cpu_l2_v"]
-    cpu_l2_seq = runtime._pools["cpu_l2_seq"]
-    cpu_l2_sink = runtime._pools["cpu_l2_sink"]
-    l2_k = runtime._pools["l2_k"]
-    l2_v = runtime._pools["l2_v"]
-    l3_k = runtime._pools["l3_k"]
-    l3_v = runtime._pools["l3_v"]
-    l3_seq = runtime._pools["l3_seq"]
-
-    for i in range(_L2):
-        cpu_l2_k[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
-        cpu_l2_v[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
-        l2_k[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
-        l2_v[li, slot, i] = torch.ones(2, 16) * (float(i) + 1.0)
-    cpu_l2_seq[li, slot, :4] = torch.tensor([0, 1, 5, 6], dtype=torch.int64)
-    cpu_l2_sink[li, slot, :4] = torch.tensor([True, True, False, False])
-
-    for i in range(2):
-        l3_k[li, slot, i] = torch.ones(2, 16) * 0.5
-        l3_v[li, slot, i] = torch.ones(2, 16) * 0.5
-    l3_seq[li, slot, 0] = 100
-    l3_seq[li, slot, 1] = 101
-
-    from vllm.v1.attention.backends.swap_attn.cpu_l3 import CpuL3Key
-    key = CpuL3Key(slot, generation, li)
-    runtime._get_or_create_epoch(key)
-
-
-def _query() -> torch.Tensor:
-    return torch.ones(4, 16)
-
-
-def _batch_context(
-    runtime: SwapAttentionRuntime, req_id: str
-) -> SwapAttentionBatchContext:
-    return SwapAttentionBatchContext(
-        req_ids=(req_id,),
-        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-        num_scheduled_tokens=np.array([1], dtype=np.int32),
-        num_computed_tokens=np.array([5], dtype=np.int32),
-        prefill_lens=np.array([5], dtype=np.int32),
-        is_prefilling=np.array([False]),
-        runtime=runtime,
-    )
-
-
-def _append_candidate(
-    runtime: SwapAttentionRuntime, req_id: str, sequence: int
-) -> None:
-    key = torch.ones(1, 2, 16) * 5.0
-    value = torch.ones(1, 2, 16) * 5.0
-    key = key.squeeze(0)
-    value = value.squeeze(0)
-    runtime.append_cpu_candidate(req_id, _LAYER, sequence, key, value)
-
-
-def _run_cpu_step(
-    runtime: SwapAttentionRuntime, req_id: str, sequence: int
-) -> int:
-    batch = _batch_context(runtime, req_id)
-    runtime.begin_step(batch)
-    step = runtime.begin_cpu_decode(req_id, _LAYER, None)
-    _append_candidate(runtime, req_id, sequence)
-    runtime.stage_cpu_epoch(req_id, _LAYER, step, _query())
-    runtime.finish_step()
-    return step
-
-
-_Q_HEADS = 4
-_KV_HEADS = 2
-_HEAD_DIM = 16
-
-
-def _allocated_cuda_runtime(
-    backend: str,
-    cadence: int,
-    capacity: int | None = None,
-    metrics: bool = False,
-) -> SwapAttentionRuntime:
-    from vllm.v1.attention.backends.swap_attn.cpu_l3 import (
-        CpuL3Worker,
-        apply_cpu_l3_policy,
-    )
-
-    device = torch.device("cuda:0")
-    cfg = _make_config(
-        policy="full",
-        l1_budget=_L1,
-        l2_budget=_L2,
-        l3_budget=_L3,
-        l3_backend=backend,
-        l3_max_lag_steps=cadence,
-        l3_pending_capacity=capacity or 0,
-    )
-    runtime = SwapAttentionRuntime(
-        max_num_reqs=4, config=cfg, metrics_enabled=metrics
-    )
-    runtime.initialize_pool(
-        [_LAYER],
-        kv_heads=_KV_HEADS,
-        head_dim=_HEAD_DIM,
-        q_heads=_Q_HEADS,
-        dtype=torch.float16,
-        device=device,
-    )
-
-    if backend == "cpu_async":
-        worker = CpuL3Worker(
-            policy_fn=apply_cpu_l3_policy,
-            scratch=runtime._l3_scratch,
-            num_kv_groups=_Q_HEADS // _KV_HEADS,
-            scale=_HEAD_DIM ** -0.5,
-            num_sink_tokens=cfg.num_sink_tokens,
-            generation_is_current=lambda key: runtime.is_generation_current(key),
-        )
-        runtime._worker = worker
-        worker.start()
-
-    return runtime
-
-
-def _stage_cuda_epoch(
-    runtime: SwapAttentionRuntime,
-    req_id: str,
-    sequence: int,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-) -> None:
-    batch = _batch_context(runtime, req_id)
-    runtime.begin_step(batch)
-    runtime.begin_cpu_decode(req_id, _LAYER, None)
-    runtime.append_cpu_candidate(req_id, _LAYER, sequence, key, value)
-    runtime.stage_cpu_epoch(req_id, _LAYER, 1, query)
-
-
-def _prepare_ready_publication(
-    runtime: SwapAttentionRuntime, l2_value: float = 7.0
-) -> None:
-    _bootstrap_cpu_state(runtime, "r")
-    batch = _batch_context(runtime, "r")
-    runtime.begin_step(batch)
-    step = runtime.begin_cpu_decode("r", _LAYER, None)
-    kt = torch.full(
-        (_KV_HEADS, _HEAD_DIM), l2_value,
-        device=runtime._pools["pending_gpu_k"].device,
-        dtype=runtime._pools["pending_gpu_k"].dtype,
-    )
-    vt = torch.full_like(kt, l2_value + 1.0)
-    runtime.append_cpu_candidate("r", _LAYER, 10, kt, vt)
-    q = torch.ones(
-        _Q_HEADS, _HEAD_DIM,
-        device=runtime._pools["query_staging"].device,
-        dtype=runtime._pools["query_staging"].dtype,
-    )
-    runtime.stage_cpu_epoch("r", _LAYER, step, q)
-    runtime.finish_step()
-
-
-def _run_two_cuda_epochs(runtime: SwapAttentionRuntime) -> None:
-    _bootstrap_cpu_state(runtime, "r")
-    for seq in range(10, 14):
-        batch = _batch_context(runtime, "r")
-        runtime.begin_step(batch)
-        step = runtime.begin_cpu_decode("r", _LAYER, None)
-        kt = torch.ones(
-            _KV_HEADS, _HEAD_DIM,
-            device=runtime._pools["pending_gpu_k"].device,
-            dtype=runtime._pools["pending_gpu_k"].dtype,
-        )
-        vt = kt.clone()
-        runtime.append_cpu_candidate("r", _LAYER, seq, kt, vt)
-        q = torch.ones(
-            _Q_HEADS, _HEAD_DIM,
-            device=runtime._pools["query_staging"].device,
-            dtype=runtime._pools["query_staging"].dtype,
-        )
-        runtime.stage_cpu_epoch("r", _LAYER, step, q)
-        runtime.finish_step()
-
-
-# ---------------------------------------------------------------------------
-# CUDA transfer tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-class TestCudaTransfers:
-    def test_cpu_epoch_round_trips_pinned_query_and_candidates(self):
-        runtime = _allocated_cuda_runtime("cpu_async", cadence=1)
+class TestCpuPartialBridge:
+    def test_empty_l3_fill_short_circuits_without_lease_or_transfer(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+            metrics_enabled=True,
+        )
         try:
-            _bootstrap_cpu_state(runtime, "r")
-            query = torch.arange(
-                _Q_HEADS * _HEAD_DIM, device="cuda", dtype=torch.float16
+            runtime.add_request("r")
+            query = torch.randn(2, 4, 16, dtype=torch.float16, device="cuda")
+            destination = _cuda_cold_state(2, 4, 16)
+            runtime.compute_cpu_l3_partial_into("r", "layer_0", query, destination)
+            assert destination.is_empty is True
+            assert destination.output.sum().item() == 0
+            assert torch.isinf(destination.lse).all().item()
+            counters = runtime.snapshot()["counters"]
+            assert counters["target_query_d2h_bytes"] == 0
+            assert counters["partial_result_h2d_bytes"] == 0
+            assert counters["cpu_partial_tasks"] == 0
+        finally:
+            runtime.close()
+        _assert_no_swapatt_threads()
+
+    def test_fake_executor_transfer_counters_and_storage(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+            metrics_enabled=True,
+        )
+        real_executor = runtime._cpu_executor
+        try:
+            runtime.add_request("r")
+            li, slot = 0, runtime._req_id_to_slot["r"][0]
+            runtime._pools["l3_fill"][li, slot] = 4
+            runtime._pools["l3_k"][li, slot, :4].fill_(2.0)
+            runtime._pools["l3_v"][li, slot, :4].fill_(3.0)
+
+            fake = _FakeExecutor()
+            runtime._cpu_executor = fake
+            query = torch.randn(2, 4, 16, dtype=torch.float16, device="cuda")
+            destination = _cuda_cold_state(2, 4, 16)
+            output_ptr = destination.output.data_ptr()
+            lse_ptr = destination.lse.data_ptr()
+            runtime.compute_cpu_l3_partial_into(
+                "r", "layer_0", query, destination
             )
-            query = query.reshape(_Q_HEADS, _HEAD_DIM)
-            key = torch.full(
-                (_KV_HEADS, _HEAD_DIM), 3.0, device="cuda", dtype=torch.float16
+            assert destination.is_empty is False
+            assert destination.output.data_ptr() == output_ptr
+            assert destination.lse.data_ptr() == lse_ptr
+            assert destination.output.unique().item() == fake.value
+            counters = runtime.snapshot()["counters"]
+            assert counters["target_query_d2h_bytes"] == (
+                query.numel() * query.element_size()
             )
-            value = torch.full_like(key, 5.0)
-            _stage_cuda_epoch(runtime, "r", 10, query, key, value)
-            task = runtime._staged_cpu_l3_tasks[0]
-            task.ready_event.synchronize()
-            torch.testing.assert_close(task.batch.query, query.cpu())
-            torch.testing.assert_close(task.batch.candidate_k[0], key.cpu())
-            torch.testing.assert_close(task.batch.candidate_v[0], value.cpu())
-        finally:
-            runtime.close()
-        _assert_no_worker_leak()
-
-    def test_publication_h2d_is_visible_on_current_stream(self):
-        runtime = _allocated_cuda_runtime("cpu_sync", cadence=1)
-        _prepare_ready_publication(runtime, l2_value=7.0)
-        current = torch.cuda.current_stream()
-        runtime.release_cpu_publication("r", _LAYER, 2, current)
-        observed = runtime.get_layer_state("r", _LAYER).l2_k.sum()
-        assert observed.item() > 0
-
-    def test_cpu_steady_state_transfer_counters_exclude_complete_l3(self):
-        runtime = _allocated_cuda_runtime(
-            "cpu_sync", cadence=1, metrics=True
-        )
-        _run_two_cuda_epochs(runtime)
-        counters = runtime.snapshot()["counters"]
-        assert counters["l3_h2d_bytes"] == 0
-        assert counters["l3_d2h_bytes"] == 0
-        assert counters["cpu_l3_query_d2h_bytes"] > 0
-        assert counters["cpu_l3_candidate_d2h_bytes"] > 0
-        assert counters["cpu_l3_publication_h2d_bytes"] > 0
-
-
-# ---------------------------------------------------------------------------
-# CPU L3 epoch coordination tests
-# ---------------------------------------------------------------------------
-
-
-class TestCpuL3FixedBoundary:
-    def test_cpu_sync_completes_early_but_releases_only_at_fixed_boundary(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
-        _bootstrap_cpu_state(runtime, "r")
-
-        assert _run_cpu_step(runtime, "r", sequence=10) == 1
-        assert _run_cpu_step(runtime, "r", sequence=11) == 2
-        assert runtime.request_snapshot("r")["outstanding_epoch"] == 0
-        before_release = runtime.get_layer_state("r", _LAYER).l2_k.clone()
-
-        assert _run_cpu_step(runtime, "r", sequence=12) == 3
-        torch.testing.assert_close(
-            runtime.get_layer_state("r", _LAYER).l2_k, before_release
-        )
-        assert _run_cpu_step(runtime, "r", sequence=13) == 4
-        snapshot = runtime.request_snapshot("r")
-        assert snapshot["last_applied_epoch"] == 0
-        assert not torch.equal(
-            runtime.get_layer_state("r", _LAYER).l2_k, before_release
-        )
-
-    def test_late_async_publication_drains_at_boundary(self):
-        policy_gate = threading.Event()
-        runtime = _allocated_cpu_runtime(
-            "cpu_async", cadence=2, policy_gate=policy_gate
-        )
-        try:
-            _bootstrap_cpu_state(runtime, "r")
-            assert _run_cpu_step(runtime, "r", sequence=10) == 1
-            assert _run_cpu_step(runtime, "r", sequence=11) == 2
-            assert _run_cpu_step(runtime, "r", sequence=12) == 3
-
-            def release_policy_gate():
-                time.sleep(0.05)
-                policy_gate.set()
-
-            release = threading.Thread(target=release_policy_gate, daemon=True)
-            release.start()
-            assert _run_cpu_step(runtime, "r", sequence=13) == 4
-            release.join(timeout=1.0)
-            assert runtime.snapshot()["counters"]["cpu_l3_sync_drains"] == 1
-            assert runtime.request_snapshot("r")["last_applied_epoch"] == 0
-        finally:
-            policy_gate.set()
-            runtime.close()
-        _assert_no_worker_leak()
-
-
-class TestCpuL3RingAndAbort:
-    def test_publication_consumes_only_acknowledged_sequences(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
-        _bootstrap_cpu_state(runtime, "r")
-        for sequence in range(10, 14):
-            _run_cpu_step(runtime, "r", sequence=sequence)
-        snapshot = runtime.request_snapshot("r")
-        assert snapshot["pending_sequences"] == [12, 13]
-
-    def test_injected_mid_epoch_overflow_fails_closed(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, capacity=6)
-        _bootstrap_cpu_state(runtime, "r")
-        epoch = runtime._cpu_l3_epochs[runtime.current_key("r", _LAYER)]
-        epoch.ring_size = 6
-        with pytest.raises(RuntimeError, match="pending ring overflow"):
-            _append_candidate(runtime, "r", sequence=10)
-
-    def test_candidate_sequence_discontinuity_fails_closed(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2)
-        _bootstrap_cpu_state(runtime, "r")
-        _append_candidate(runtime, "r", sequence=10)
-        with pytest.raises(RuntimeError, match="negative candidate sequence"):
-            _append_candidate(runtime, "r", sequence=-1)
-
-    def test_abort_restores_ring_metadata_and_discards_staged_task(self):
-        runtime = _allocated_cpu_runtime("cpu_async", cadence=1)
-        try:
-            _bootstrap_cpu_state(runtime, "r")
-            runtime.begin_step(_batch_context(runtime, "r"))
-            _append_candidate(runtime, "r", sequence=10)
-            runtime.stage_cpu_epoch("r", _LAYER, 1, _query())
-            runtime.abort_step()
-            snapshot = runtime.request_snapshot("r")
-            assert snapshot["pending_sequences"] == []
-            assert snapshot["outstanding_epoch"] is None
-            assert runtime.snapshot()["counters"]["cpu_l3_tasks_submitted"] == 0
-        finally:
-            runtime.close()
-        _assert_no_worker_leak()
-
-    def test_two_request_staging_preserves_fifo_order(self):
-        runtime = _allocated_cpu_runtime("cpu_async", cadence=1)
-        try:
-            _bootstrap_cpu_state(runtime, "r1")
-            _bootstrap_cpu_state(runtime, "r2")
-
-            batch_ctx = SwapAttentionBatchContext(
-                req_ids=("r1", "r2"),
-                query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
-                num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
-                num_computed_tokens=np.array([5, 5], dtype=np.int32),
-                prefill_lens=np.array([5, 5], dtype=np.int32),
-                is_prefilling=np.array([False, False]),
-                runtime=runtime,
+            assert counters["partial_result_h2d_bytes"] == (
+                (destination.output.numel() + destination.lse.numel()) * 4
             )
-            runtime.begin_step(batch_ctx)
-            assert runtime.begin_cpu_decode("r1", _LAYER, None) == 1
-            _append_candidate(runtime, "r1", sequence=10)
-            assert runtime.begin_cpu_decode("r2", _LAYER, None) == 1
-            _append_candidate(runtime, "r2", sequence=10)
-            runtime.stage_cpu_epoch("r1", _LAYER, 1, _query())
-            runtime.stage_cpu_epoch("r2", _LAYER, 1, _query())
-            runtime.finish_step()
+            assert counters["cpu_partial_tasks"] == 1
+            assert counters["cpu_partial_failures"] == 0
+            snapshot = runtime.snapshot()
+            assert snapshot["complete_l3_transfer_bytes"] == 0
+            assert snapshot["complete_l3_h2d_bytes"] == 0
+            assert snapshot["complete_l3_d2h_bytes"] == 0
+        finally:
+            runtime._cpu_executor = real_executor
+            runtime.close()
+        _assert_no_swapatt_threads()
 
-            snap1 = runtime.request_snapshot("r1")
-            snap2 = runtime.request_snapshot("r2")
-            assert snap1["outstanding_epoch"] == 0
-            assert snap2["outstanding_epoch"] == 0
-
-            assert _run_cpu_step(runtime, "r1", sequence=11) == 2
-            assert _run_cpu_step(runtime, "r2", sequence=11) == 2
-            assert runtime.request_snapshot("r1")["last_applied_epoch"] == 0
-            assert runtime.request_snapshot("r2")["last_applied_epoch"] == 0
+    def test_real_executor_produces_finite_state(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+            metrics_enabled=True,
+            q_heads=16,
+            kv_heads=8,
+            head_dim=128,
+        )
+        try:
+            runtime.add_request("r")
+            li, slot = 0, runtime._req_id_to_slot["r"][0]
+            runtime._pools["l3_fill"][li, slot] = 4
+            runtime._pools["l3_k"][li, slot, :4].fill_(2.0)
+            runtime._pools["l3_v"][li, slot, :4].fill_(3.0)
+            query = torch.ones(2, 16, 128, dtype=torch.float16, device="cuda")
+            destination = _cuda_cold_state(2, 16, 128)
+            runtime.compute_cpu_l3_partial_into("r", "layer_0", query, destination)
+            assert destination.is_empty is False
+            torch.testing.assert_close(
+                destination.output, torch.full_like(destination.output, 3.0)
+            )
+            assert torch.isfinite(destination.lse).all().item()
+            counters = runtime.snapshot()["counters"]
+            assert counters["cpu_partial_tasks"] == 1
         finally:
             runtime.close()
-        _assert_no_worker_leak()
+        _assert_no_swapatt_threads()
+
+    def test_remove_request_keeps_executor_alive(self):
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        executor = runtime._cpu_executor
+        runtime.add_request("r")
+        runtime.remove_request("r")
+        assert runtime._cpu_executor is executor
+        runtime.close()
+
+    def test_close_closes_executor_exactly_once_and_restores_threads(
+        self, monkeypatch
+    ):
+        calls: list[int] = []
+        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        runtime = _allocated_runtime(
+            l3_backend="cpu_sync",
+            device=torch.device("cuda"),
+            cpu_topology=_fake_topology(),
+        )
+        runtime.save_torch_threads(8)
+        executor = runtime._cpu_executor
+        close_spy = Mock(wraps=executor.close)
+        executor.close = close_spy
+        runtime.close()
+        runtime.close()
+        close_spy.assert_called_once()
+        assert calls == [8]
+        _assert_no_swapatt_threads()
 
 
 # ---------------------------------------------------------------------------
-# CPU metrics drain tests
+# Target workspace access tests
 # ---------------------------------------------------------------------------
 
 
-class TestCpuMetricsDrain:
-    def test_cpu_metrics_are_none_when_disabled(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, metrics=False)
-        runtime.increment_counter("cpu_l3_tasks_submitted")
-        assert runtime.snapshot()["counters"] is None
-        assert runtime.snapshot_and_drain_counter_deltas() is None
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA target workspace")
+class TestTargetWorkspace:
+    def test_acquire_release_target_states(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        states = runtime.acquire_target_states(2)
+        assert states.hot.output.shape == (2, 4, 16)
+        assert states.cold.lse.shape == (4, 2)
+        runtime.release_target_states()
+        with pytest.raises(RuntimeError, match="not leased"):
+            runtime.release_target_states()
+        runtime.close()
 
-    def test_counter_deltas_drain_once_when_enabled(self):
-        runtime = _allocated_cpu_runtime("cpu_sync", cadence=2, metrics=True)
-        runtime.increment_counter("cpu_l3_tasks_submitted", 3)
-        deltas = runtime.snapshot_and_drain_counter_deltas()
-        assert deltas["cpu_l3_tasks_submitted"] == 3
-        deltas2 = runtime.snapshot_and_drain_counter_deltas()
-        assert deltas2.get("cpu_l3_tasks_submitted", 0) == 0
+    def test_target_workspace_property(self):
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync", device=torch.device("cuda"),
+        )
+        assert runtime.target_workspace is runtime._target_workspace
+        runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# Closed-runtime tests
+# ---------------------------------------------------------------------------
+
+
+def test_closed_rejects_new_request():
+    runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
+    runtime.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        runtime.add_request("req_0")
+
+
+def test_close_idempotent():
+    runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
+    runtime.close()
+    runtime.close()
+
+
+def test_close_restores_saved_torch_threads(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(torch, "set_num_threads", calls.append)
+    runtime = _make_runtime(max_num_reqs=4, l3_backend="gpu_sync")
+    runtime.save_torch_threads(7)
+    runtime.close()
+    assert calls == [7]
