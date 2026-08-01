@@ -8,7 +8,10 @@ from pydantic import field_validator
 from vllm.config.utils import config
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.backends.swap_attn.config import VALID_L3_BACKENDS, VALID_POLICIES
+from vllm.v1.attention.backends.swap_attn.config import (
+    VALID_L3_BACKENDS,
+    VALID_POLICIES,
+)
 
 IndexerKVDType = Literal["bf16", "fp8", "mxfp4", "nvfp4"]
 
@@ -107,16 +110,12 @@ class AttentionConfig:
     -1 means num_hidden_layers."""
 
     swap_l3_backend: str = "gpu_sync"
-    """SwapAttention L3 backend. One of: gpu_sync, cpu_sync, cpu_async."""
+    """SwapAttention L3 backend. One of: gpu_sync, cpu_sync, gpu_async,
+    cpu_async. Async backends are reserved for later subprojects."""
 
-    swap_l3_cpu_threads: int = 1
-    """SwapAttention L3 CPU worker thread count."""
-
-    swap_l3_pending_capacity: int = 0
-    """SwapAttention L3 pending capacity (0 = auto: 2 * max_lag_steps + 2)."""
-
-    swap_l3_max_lag_steps: int = 4
-    """SwapAttention L3 max lag steps for pending capacity calculation."""
+    swap_l3_cpu_threads: int = 0
+    """SwapAttention L3 CPU worker thread count (0 = automatic topology
+    resolution)."""
 
     def compute_hash(self) -> str:
         """

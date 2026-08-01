@@ -26,6 +26,9 @@ from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils import random_uuid
 from vllm.utils.hashing import safe_hash
+from vllm.v1.attention.backends.swap_attn.model_contract import (
+    validate_qwen3_06b_contract,
+)
 
 from .attention import AttentionConfig
 from .cache import CacheConfig
@@ -2259,6 +2262,13 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             "Set VLLM_USE_V2_MODEL_RUNNER=1."
         )
 
+    if envs.VLLM_FLOAT32_MATMUL_PRECISION != "highest":
+        raise ValueError(
+            "SwapAttention backend requires "
+            "VLLM_FLOAT32_MATMUL_PRECISION=highest. "
+            f"Got {envs.VLLM_FLOAT32_MATMUL_PRECISION}"
+        )
+
     cc = current_platform.get_device_capability()
     if cc is None or cc < (7, 5):
         raise ValueError(
@@ -2278,6 +2288,40 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
                 "SwapAttention backend requires dtype=float16. "
                 f"Got {vllm_config.model_config.dtype}"
             )
+
+        expected = {
+            "num_hidden_layers": 28,
+            "hidden_size": 1024,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+        }
+        for field, value in expected.items():
+            actual = getattr(hf_config, field, None)
+            if actual != value:
+                raise ValueError(
+                    f"SwapAttention requires Qwen3-0.6B {field}={value}; "
+                    f"got {actual}"
+                )
+        if getattr(hf_config, "rope_scaling", None) is not None:
+            raise ValueError("SwapAttention requires rope_scaling=None")
+        if float(getattr(hf_config, "rope_theta", 0.0)) != 1_000_000.0:
+            raise ValueError("SwapAttention requires rope_theta=1000000")
+        if bool(getattr(hf_config, "attention_bias", False)):
+            raise ValueError("SwapAttention requires attention_bias=False")
+        if getattr(hf_config, "sliding_window", None) is not None:
+            raise ValueError(
+                "SwapAttention does not support sliding-window attention"
+            )
+        if vllm_config.model_config.is_multimodal_model:
+            raise ValueError(
+                "SwapAttention backend does not support multimodal models"
+            )
+
+    if vllm_config.lora_config is not None:
+        raise ValueError(
+            "SwapAttention backend is incompatible with LoRA."
+        )
 
     if vllm_config.parallel_config.tensor_parallel_size != 1:
         raise ValueError(
@@ -2305,6 +2349,18 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             "SwapAttention backend requires "
             "prefill_context_parallel_size=1. "
             f"Got {vllm_config.parallel_config.prefill_context_parallel_size}"
+        )
+
+    if vllm_config.scheduler_config.async_scheduling is not False:
+        raise ValueError(
+            "SwapAttention backend requires "
+            "scheduler_config.async_scheduling=False"
+        )
+
+    if vllm_config.max_concurrent_batches != 1:
+        raise ValueError(
+            "SwapAttention backend requires max_concurrent_batches=1. "
+            f"Got {vllm_config.max_concurrent_batches}"
         )
 
     if (
@@ -2345,6 +2401,7 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
         from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 
         SwapAttentionConfig.from_vllm_config(vllm_config)
+        validate_qwen3_06b_contract(vllm_config.model_config.model)
 
 
 _current_vllm_config: VllmConfig | None = None

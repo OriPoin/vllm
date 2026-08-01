@@ -19,8 +19,10 @@ CachePolicy = Literal[
 ]
 VALID_POLICIES = frozenset({"passthrough", "l1_only", "l1_l2", "l1_l2_sink", "full"})
 
-L3Backend = Literal["gpu_sync", "cpu_sync", "cpu_async"]
-VALID_L3_BACKENDS = frozenset({"gpu_sync", "cpu_sync", "cpu_async"})
+L3Backend = Literal["gpu_sync", "cpu_sync", "gpu_async", "cpu_async"]
+VALID_L3_BACKENDS = frozenset(
+    {"gpu_sync", "cpu_sync", "gpu_async", "cpu_async"}
+)
 
 _QWEN_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
@@ -62,14 +64,7 @@ class SwapAttentionConfig:
     start_layer: int = 3
     end_layer: int = -1
     l3_backend: L3Backend = "gpu_sync"
-    l3_cpu_threads: int = 1
-    l3_pending_capacity: int = 0
-    l3_max_lag_steps: int = 4
-
-    @property
-    def resolved_pending_capacity(self) -> int:
-        minimum = 2 * self.l3_max_lag_steps + 2
-        return self.l3_pending_capacity or minimum
+    l3_cpu_threads: int = 0
 
     @property
     def uses_cpu_l3(self) -> bool:
@@ -109,8 +104,8 @@ class SwapAttentionConfig:
             )
         if self.uses_sink and self.num_sink_tokens > self.l2_budget:
             raise ValueError(
-                f"num_sink_tokens ({self.num_sink_tokens}) "
-                f"cannot exceed l2_budget ({self.l2_budget})"
+                f"num_sink_tokens ({self.num_sink_tokens}) cannot exceed "
+                f"l2_budget ({self.l2_budget})"
             )
         if self.start_layer < -1:
             raise ValueError(f"start_layer must be >= -1, got {self.start_layer}")
@@ -123,21 +118,16 @@ class SwapAttentionConfig:
             raise ValueError(
                 f"L3 backend {self.l3_backend!r} requires policy=full"
             )
-        if self.l3_backend in {"cpu_sync", "cpu_async"} and self.l3_cpu_threads != 1:
+        if self.l3_cpu_threads < 0:
             raise ValueError(
-                f"l3_cpu_threads must equal 1 when using "
-                f"L3 backend {self.l3_backend!r}, got {self.l3_cpu_threads}"
+                "l3_cpu_threads must be >= 0, "
+                f"got {self.l3_cpu_threads}"
             )
-        if self.l3_backend == "cpu_async":
-            minimum = 2 * self.l3_max_lag_steps + 2
-            if self.l3_pending_capacity != 0 and self.l3_pending_capacity < minimum:
-                raise ValueError(
-                    f"pending capacity must be at least {minimum} "
-                    f"(2 * l3_max_lag_steps + 2), got {self.l3_pending_capacity}"
-                )
-        if self.l3_max_lag_steps <= 0:
+        if self.l3_backend in {"gpu_async", "cpu_async"}:
+            owner = "C" if self.l3_backend == "gpu_async" else "D"
             raise ValueError(
-                f"l3_max_lag_steps must be > 0, got {self.l3_max_lag_steps}"
+                f"L3 backend {self.l3_backend!r} is not implemented until "
+                f"Subproject {owner}"
             )
 
     @classmethod
@@ -153,8 +143,6 @@ class SwapAttentionConfig:
             end_layer=attn.swap_end_layer,
             l3_backend=attn.swap_l3_backend,
             l3_cpu_threads=attn.swap_l3_cpu_threads,
-            l3_pending_capacity=attn.swap_l3_pending_capacity,
-            l3_max_lag_steps=attn.swap_l3_max_lag_steps,
         )
         config.validate()
         return config
