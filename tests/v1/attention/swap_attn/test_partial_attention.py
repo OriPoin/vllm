@@ -914,12 +914,9 @@ def _make_target_runtime(backend: str, l1: int, l2: int, l3: int):
     return runtime
 
 
-def _fill_tier_known(
-    runtime, req_id, layer_name, l1_count, l2_count, l3_count, marker
-):
+def _fill_tier_known(runtime, req_id, layer_name, l1_count, l2_count, l3_count, marker):
     """Fill L1/L2/L3 (and the CPU L2 replica) with row-distinct values."""
     slot, li = runtime._resolve(req_id, layer_name)
-    kv_heads, head_dim = 8, 128
     for pool_name, count in (
         ("l1_k", l1_count),
         ("l2_k", l2_count),
@@ -961,13 +958,17 @@ def test_target_partial_attention_matches_union_oracle(backend):
             1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
         )
         value_block = torch.randn_like(key_block)
-        output_block = torch.zeros(
-            1, 16, 128, dtype=torch.float16, device="cuda"
-        )
+        output_block = torch.zeros(1, 16, 128, dtype=torch.float16, device="cuda")
 
         impl._target_partial_attention(
-            runtime, state, "r", layer_name,
-            query_block, key_block, value_block, output_block,
+            runtime,
+            state,
+            "r",
+            layer_name,
+            query_block,
+            key_block,
+            value_block,
+            output_block,
         )
         torch.cuda.synchronize()
 
@@ -1021,13 +1022,17 @@ def test_target_partial_attention_l3_empty(backend):
             1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
         )
         value_block = torch.randn_like(key_block)
-        output_block = torch.zeros(
-            1, 16, 128, dtype=torch.float16, device="cuda"
-        )
+        output_block = torch.zeros(1, 16, 128, dtype=torch.float16, device="cuda")
 
         impl._target_partial_attention(
-            runtime, state, "r", layer_name,
-            query_block, key_block, value_block, output_block,
+            runtime,
+            state,
+            "r",
+            layer_name,
+            query_block,
+            key_block,
+            value_block,
+            output_block,
         )
         torch.cuda.synchronize()
 
@@ -1079,13 +1084,17 @@ def test_target_partial_attention_l2_partially_filled(backend):
             1, 8, 128, generator=generator, device="cuda", dtype=torch.float16
         )
         value_block = torch.randn_like(key_block)
-        output_block = torch.zeros(
-            1, 16, 128, dtype=torch.float16, device="cuda"
-        )
+        output_block = torch.zeros(1, 16, 128, dtype=torch.float16, device="cuda")
 
         impl._target_partial_attention(
-            runtime, state, "r", layer_name,
-            query_block, key_block, value_block, output_block,
+            runtime,
+            state,
+            "r",
+            layer_name,
+            query_block,
+            key_block,
+            value_block,
+            output_block,
         )
         torch.cuda.synchronize()
 
@@ -1121,9 +1130,7 @@ def test_target_partial_attention_l2_partially_filled(backend):
 
 def test_impl_ast_rejects_legacy_attention_helpers():
     """AST gate: impl.py must not import or call legacy dense helpers."""
-    impl_path = Path(vllm.__file__).parent / (
-        "v1/attention/backends/swap_attn/impl.py"
-    )
+    impl_path = Path(vllm.__file__).parent / ("v1/attention/backends/swap_attn/impl.py")
     tree = ast.parse(impl_path.read_text(encoding="utf-8"))
     forbidden = {
         "dense_decode_attention",
@@ -1163,13 +1170,17 @@ def test_target_partial_attention_k4_rows(backend):
             4, 8, 128, generator=generator, device="cuda", dtype=torch.float16
         )
         value_block = torch.randn_like(key_block)
-        output_block = torch.zeros(
-            4, 16, 128, dtype=torch.float16, device="cuda"
-        )
+        output_block = torch.zeros(4, 16, 128, dtype=torch.float16, device="cuda")
 
         impl._target_partial_attention(
-            runtime, state, "r", layer_name,
-            query_block, key_block, value_block, output_block,
+            runtime,
+            state,
+            "r",
+            layer_name,
+            query_block,
+            key_block,
+            value_block,
+            output_block,
         )
         torch.cuda.synchronize()
         assert output_block.shape == (4, 16, 128)

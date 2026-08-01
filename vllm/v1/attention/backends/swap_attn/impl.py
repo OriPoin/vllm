@@ -59,9 +59,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             return layer_name is not None
 
         layer_idx = parse_qwen_layer_index(layer_name)
-        return layer_idx is not None and config.is_active_layer(
-            layer_idx, num_layers
-        )
+        return layer_idx is not None and config.is_active_layer(layer_idx, num_layers)
 
     # ------------------------------------------------------------------
     # Exact split target attention
@@ -88,9 +86,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
         states = runtime.acquire_target_states(query_block.shape[0])
         try:
             state.l2_span.fill = (
-                runtime.get_l2_fill(req_id, layer_name)
-                if runtime.config.uses_l2
-                else 0
+                runtime.get_l2_fill(req_id, layer_name) if runtime.config.uses_l2 else 0
             )
             state.l1_span.fill = runtime.get_l1_fill(req_id, layer_name)
             state.l1_span.start = runtime.get_l1_start(req_id, layer_name)
@@ -124,9 +120,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             )
 
             l3_fill = (
-                runtime.get_l3_fill(req_id, layer_name)
-                if runtime.config.uses_l3
-                else 0
+                runtime.get_l3_fill(req_id, layer_name) if runtime.config.uses_l3 else 0
             )
             if l3_fill == 0:
                 empty_partial_state_(states.cold)
@@ -198,9 +192,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
         def _gpu_range(start: int, count: int, k_dest, v_dest) -> None:
             if count <= 0:
                 return
-            copy_paged_range_to_gpu(
-                kv_cache, block_table, start, count, k_dest, v_dest
-            )
+            copy_paged_range_to_gpu(kv_cache, block_table, start, count, k_dest, v_dest)
 
         if cpu_l3:
             scratch = runtime._retention_scratch
@@ -211,26 +203,28 @@ class SwapAttentionImpl(TritonAttentionImpl):
             l3_v = runtime._pools["l3_v"][layer_idx, slot]
             for i in range(l2_count):
                 copy_paged_range_to_gpu(
-                    kv_cache, block_table, i, 1,
-                    alias[0:1], alias[1:2],
+                    kv_cache,
+                    block_table,
+                    i,
+                    1,
+                    alias[0:1],
+                    alias[1:2],
                 )
                 torch.cuda.synchronize()
                 canonical_l2_k[i].copy_(scratch[0, :kv_heads, :head_dim])
                 canonical_l2_v[i].copy_(scratch[1, :kv_heads, :head_dim])
             if l2_count > 0:
-                state.l2_span.keys[:l2_count].copy_(
-                    canonical_l2_k[:l2_count]
-                )
-                state.l2_span.values[:l2_count].copy_(
-                    canonical_l2_v[:l2_count]
-                )
-                runtime.increment_counter(
-                    "l2_replica_h2d_bytes", l2_count * row_bytes
-                )
+                state.l2_span.keys[:l2_count].copy_(canonical_l2_k[:l2_count])
+                state.l2_span.values[:l2_count].copy_(canonical_l2_v[:l2_count])
+                runtime.increment_counter("l2_replica_h2d_bytes", l2_count * row_bytes)
             for i in range(l3_count):
                 copy_paged_range_to_gpu(
-                    kv_cache, block_table, l2_count + i, 1,
-                    alias[0:1], alias[1:2],
+                    kv_cache,
+                    block_table,
+                    l2_count + i,
+                    1,
+                    alias[0:1],
+                    alias[1:2],
                 )
                 torch.cuda.synchronize()
                 l3_k[i].copy_(scratch[0, :kv_heads, :head_dim])
@@ -240,48 +234,43 @@ class SwapAttentionImpl(TritonAttentionImpl):
             _gpu_range(0, l2_count, state.l2_span.keys, state.l2_span.values)
             if l3_count > 0:
                 _gpu_range(
-                    l2_count, l3_count,
+                    l2_count,
+                    l3_count,
                     runtime._pools["l3_k"][layer_idx, slot],
                     runtime._pools["l3_v"][layer_idx, slot],
                 )
         _gpu_range(
-            num_history - l1_count, l1_count,
-            state.l1_span.keys, state.l1_span.values,
+            num_history - l1_count,
+            l1_count,
+            state.l1_span.keys,
+            state.l1_span.values,
         )
 
         l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
         if l1_count > 0:
             l1_seq[:l1_count].copy_(
-                torch.arange(
-                    num_history - l1_count, num_history, dtype=torch.int64
-                )
+                torch.arange(num_history - l1_count, num_history, dtype=torch.int64)
             )
         if l1_count < l1_seq.shape[0]:
             l1_seq[l1_count:] = 0
         if config.uses_l2:
             l2_seq = runtime._pools["l2_seq"][layer_idx, slot]
             if l2_count > 0:
-                l2_seq[:l2_count].copy_(
-                    torch.arange(l2_count, dtype=torch.int64)
-                )
+                l2_seq[:l2_count].copy_(torch.arange(l2_count, dtype=torch.int64))
             if l2_count < l2_seq.shape[0]:
                 l2_seq[l2_count:] = 0
         if config.uses_l3:
             l3_seq = runtime._pools["l3_seq"][layer_idx, slot]
             if l3_count > 0:
                 l3_seq[:l3_count].copy_(
-                    torch.arange(
-                        l2_count, l2_count + l3_count, dtype=torch.int64
-                    )
+                    torch.arange(l2_count, l2_count + l3_count, dtype=torch.int64)
                 )
             if l3_count < l3_seq.shape[0]:
                 l3_seq[l3_count:] = 0
         if cpu_l3:
             cpu_l2_seq = runtime._pools["cpu_l2_seq"][layer_idx, slot]
             if l2_count > 0:
-                cpu_l2_seq[:l2_count].copy_(
-                    torch.arange(l2_count, dtype=torch.int64)
-                )
+                cpu_l2_seq[:l2_count].copy_(torch.arange(l2_count, dtype=torch.int64))
             if l2_count < cpu_l2_seq.shape[0]:
                 cpu_l2_seq[l2_count:] = 0
 
@@ -368,25 +357,13 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if dest == "l2":
                 canonical_l2_k = runtime._pools["cpu_l2_k"][layer_idx, slot]
                 canonical_l2_v = runtime._pools["cpu_l2_v"][layer_idx, slot]
-                canonical_l2_k[l2_fill].copy_(
-                    scratch[0, :kv_heads, :head_dim]
-                )
-                canonical_l2_v[l2_fill].copy_(
-                    scratch[1, :kv_heads, :head_dim]
-                )
-                state.l2_span.keys[l2_fill].copy_(
-                    canonical_l2_k[l2_fill]
-                )
-                state.l2_span.values[l2_fill].copy_(
-                    canonical_l2_v[l2_fill]
-                )
+                canonical_l2_k[l2_fill].copy_(scratch[0, :kv_heads, :head_dim])
+                canonical_l2_v[l2_fill].copy_(scratch[1, :kv_heads, :head_dim])
+                state.l2_span.keys[l2_fill].copy_(canonical_l2_k[l2_fill])
+                state.l2_span.values[l2_fill].copy_(canonical_l2_v[l2_fill])
                 runtime.increment_counter("l2_replica_h2d_bytes", row_bytes)
-                runtime._pools["cpu_l2_seq"][layer_idx, slot][
-                    l2_fill
-                ] = displaced_seq
-                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = (
-                    displaced_seq
-                )
+                runtime._pools["cpu_l2_seq"][layer_idx, slot][l2_fill] = displaced_seq
+                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = displaced_seq
                 runtime.set_l2_fill(req_id, layer_name, l2_fill + 1)
             else:
                 l3_k = runtime._pools["l3_k"][layer_idx, slot]
@@ -394,18 +371,12 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 l3_k[l3_fill].copy_(scratch[0, :kv_heads, :head_dim])
                 l3_v[l3_fill].copy_(scratch[1, :kv_heads, :head_dim])
                 runtime.increment_counter("l3_ingest_d2h_bytes", row_bytes)
-                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = (
-                    displaced_seq
-                )
+                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = displaced_seq
                 runtime.set_l3_fill(req_id, layer_name, l3_fill + 1)
         else:
             if dest == "l2":
-                _gpu_row_dest(
-                    state.l2_span.keys, state.l2_span.values, l2_fill
-                )
-                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = (
-                    displaced_seq
-                )
+                _gpu_row_dest(state.l2_span.keys, state.l2_span.values, l2_fill)
+                runtime._pools["l2_seq"][layer_idx, slot][l2_fill] = displaced_seq
                 runtime.set_l2_fill(req_id, layer_name, l2_fill + 1)
             else:
                 _gpu_row_dest(
@@ -413,17 +384,13 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     runtime._pools["l3_v"][layer_idx, slot],
                     l3_fill,
                 )
-                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = (
-                    displaced_seq
-                )
+                runtime._pools["l3_seq"][layer_idx, slot][l3_fill] = displaced_seq
                 runtime.set_l3_fill(req_id, layer_name, l3_fill + 1)
 
         state.l1_span.keys[oldest_physical].copy_(key_row)
         state.l1_span.values[oldest_physical].copy_(value_row)
         l1_seq[oldest_physical] = token_sequence
-        runtime.set_l1_start(
-            req_id, layer_name, (l1_start + 1) % l1_budget
-        )
+        runtime.set_l1_start(req_id, layer_name, (l1_start + 1) % l1_budget)
 
     def _compact_decode(
         self,
@@ -633,9 +600,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
 
         if all_direct:
             result = output
-            runtime.increment_counter(
-                "target_split_attn_layer_calls", len(req_ids)
-            )
+            runtime.increment_counter("target_split_attn_layer_calls", len(req_ids))
         else:
             result = super().forward(
                 layer,
@@ -648,9 +613,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 output_scale,
                 output_block_scale,
             )
-            runtime.increment_counter(
-                "native_full_attn_layer_calls", len(req_ids)
-            )
+            runtime.increment_counter("native_full_attn_layer_calls", len(req_ids))
             if direct_spans:
                 runtime.increment_counter(
                     "target_split_attn_layer_calls", len(direct_spans)
@@ -696,6 +659,4 @@ class SwapAttentionImpl(TritonAttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ):
-        return super().do_kv_cache_update(
-            layer, key, value, kv_cache, slot_mapping
-        )
+        return super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)

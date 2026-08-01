@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for SwapAttention dynamic batch behavior with the exact sync path."""
 
+import contextlib
 import threading
-
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -118,9 +118,7 @@ def _run_decode_step(
     key = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
     value = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
     output = torch.zeros(total, Q_HEADS, HEAD_DIM, device="cuda").half()
-    kv_cache = torch.zeros(
-        10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16
-    ).cuda()
+    kv_cache = torch.zeros(10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16).cuda()
 
     q_start_list = [0]
     for n in num_scheduled:
@@ -159,10 +157,8 @@ def _run_decode_step(
             attn_metadata=attn_metadata,
             output=output,
         )
-    try:
+    with contextlib.suppress(RuntimeError):
         runtime.finish_step()
-    except RuntimeError:
-        pass
     return output
 
 
@@ -180,9 +176,7 @@ def _sentinel_parent(sentinel_value):
         output_block_scale=None,
     ):
         output.fill_(
-            torch.as_tensor(
-                sentinel_value, dtype=output.dtype, device=output.device
-            )
+            torch.as_tensor(sentinel_value, dtype=output.dtype, device=output.device)
         )
         return output
 
@@ -194,10 +188,8 @@ def _clear_forward_context():
     if hasattr(set_forward_context, "_forward_context"):
         set_forward_context._forward_context = None
     yield
-    try:
+    with contextlib.suppress(Exception):
         set_forward_context._forward_context = None
-    except Exception:
-        pass
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -253,9 +245,7 @@ class TestDecodeFirstSorting:
         key = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
         value = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
         output = torch.zeros(total, Q_HEADS, HEAD_DIM, device="cuda").half()
-        kv_cache = torch.zeros(
-            10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16
-        ).cuda()
+        kv_cache = torch.zeros(10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16).cuda()
 
         batch_ctx = SwapAttentionBatchContext(
             req_ids=("req_decode", "req_prefill"),
@@ -282,9 +272,7 @@ class TestDecodeFirstSorting:
 
         from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
 
-        monkeypatch.setattr(
-            TritonAttentionImpl, "forward", _sentinel_parent(6.0)
-        )
+        monkeypatch.setattr(TritonAttentionImpl, "forward", _sentinel_parent(6.0))
         runtime.begin_step(batch_ctx)
         with override_forward_context(fwd_ctx):
             impl.forward(
@@ -348,14 +336,8 @@ class TestContinuousBatching:
 def _close_created_runtimes():
     yield
     for runtime in list(_CREATED_RUNTIMES):
-        try:
+        with contextlib.suppress(Exception):
             runtime.close()
-        except Exception:
-            pass
     _CREATED_RUNTIMES.clear()
-    alive = [
-        t
-        for t in threading.enumerate()
-        if t.name.startswith("swapatt-cpu-l3-")
-    ]
+    alive = [t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")]
     assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"

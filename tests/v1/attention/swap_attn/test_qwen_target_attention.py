@@ -18,6 +18,7 @@ from captured post-RoPE Q/K/V, and the tensors passed to
 output so the test fails if attention is ever invoked before RoPE.
 """
 
+import contextlib
 import gc
 import os
 from pathlib import Path
@@ -82,12 +83,12 @@ def resolve_model_path() -> Path:
     Set ``SWAPATT_REQUIRED_TARGET=1`` to convert a missing-model skip into
     a hard failure.
     """
-    path = Path(
-        os.environ.get("SWAPATT_MODEL_PATH", str(DEFAULT_MODEL_PATH))
-    ).expanduser().resolve()
-    missing = [
-        name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()
-    ]
+    path = (
+        Path(os.environ.get("SWAPATT_MODEL_PATH", str(DEFAULT_MODEL_PATH)))
+        .expanduser()
+        .resolve()
+    )
+    missing = [name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()]
     if missing and os.environ.get("SWAPATT_REQUIRED_TARGET") == "1":
         pytest.fail(f"required Qwen3 model files missing: {missing}")
     if missing:
@@ -105,12 +106,8 @@ def _check_hardware_prerequisites() -> None:
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) < (7, 5):
         if required:
-            pytest.fail(
-                f"expected compute capability >= 7.5, got {major}.{minor}"
-            )
-        pytest.skip(
-            f"expected compute capability >= 7.5, got {major}.{minor}"
-        )
+            pytest.fail(f"expected compute capability >= 7.5, got {major}.{minor}")
+        pytest.skip(f"expected compute capability >= 7.5, got {major}.{minor}")
 
 
 def _make_vllm_config(model_path: Path) -> VllmConfig:
@@ -201,9 +198,7 @@ def _make_runtime() -> SwapAttentionRuntime:
     return runtime
 
 
-def _batch_context(runtime, num_scheduled, num_computed, prefill_lens,
-                   is_prefilling):
-    total = int(np.sum(num_scheduled))
+def _batch_context(runtime, num_scheduled, num_computed, prefill_lens, is_prefilling):
     q_start_list = [0]
     for n in num_scheduled:
         q_start_list.append(q_start_list[-1] + int(n))
@@ -218,8 +213,16 @@ def _batch_context(runtime, num_scheduled, num_computed, prefill_lens,
     )
 
 
-def _run_layer_forward(vllm_config, layer, runtime, batch_ctx, positions,
-                       hidden_states, kv_cache, slot_mapping):
+def _run_layer_forward(
+    vllm_config,
+    layer,
+    runtime,
+    batch_ctx,
+    positions,
+    hidden_states,
+    kv_cache,
+    slot_mapping,
+):
     device = hidden_states.device
     builder_cls = layer.attn.attn_backend.get_builder_cls()
     kv_cache_spec = layer.attn.get_kv_cache_spec(vllm_config)
@@ -229,17 +232,14 @@ def _run_layer_forward(vllm_config, layer, runtime, batch_ctx, positions,
         seq_len = int(batch_ctx.prefill_lens[0])
         batch_spec = BatchSpec(seq_lens=[seq_len], query_lens=[seq_len])
     else:
-        seq_len = (
-            int(batch_ctx.num_computed_tokens[0])
-            + int(batch_ctx.num_scheduled_tokens[0])
+        seq_len = int(batch_ctx.num_computed_tokens[0]) + int(
+            batch_ctx.num_scheduled_tokens[0]
         )
         batch_spec = BatchSpec(seq_lens=[seq_len], query_lens=[1])
     common = create_common_attn_metadata(
         batch_spec, BLOCK_SIZE, device, arange_block_indices=True
     )
-    attn_metadata = builder.build(
-        common_prefix_len=0, common_attn_metadata=common
-    )
+    attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
 
     fwd_ctx = create_forward_context(
         attn_metadata={LAYER_NAME: attn_metadata},
@@ -258,39 +258,27 @@ def _synthetic_layer(layer: Qwen3Attention, generator) -> None:
     with torch.no_grad():
         layer.qkv_proj.weight = torch.nn.Parameter(
             (
-                torch.randn(
-                    4096, HIDDEN_SIZE, generator=generator, device="cuda"
-                )
+                torch.randn(4096, HIDDEN_SIZE, generator=generator, device="cuda")
                 * 0.02
             ).half()
         )
         layer.o_proj.weight = torch.nn.Parameter(
             (
-                torch.randn(
-                    HIDDEN_SIZE, 2048, generator=generator, device="cuda"
-                )
+                torch.randn(HIDDEN_SIZE, 2048, generator=generator, device="cuda")
                 * 0.02
             ).half()
         )
         layer.q_norm.weight = torch.nn.Parameter(
-            (
-                torch.randn(HEAD_DIM, generator=generator, device="cuda")
-                + 1.0
-            ).half()
+            (torch.randn(HEAD_DIM, generator=generator, device="cuda") + 1.0).half()
         )
         layer.k_norm.weight = torch.nn.Parameter(
-            (
-                torch.randn(HEAD_DIM, generator=generator, device="cuda")
-                + 1.0
-            ).half()
+            (torch.randn(HEAD_DIM, generator=generator, device="cuda") + 1.0).half()
         )
 
 
 def _clear_forward_context():
-    try:
+    with contextlib.suppress(Exception):
         set_forward_context._forward_context = None
-    except Exception:
-        pass
 
 
 @pytest.fixture(autouse=True)
@@ -310,8 +298,7 @@ def _highest_fp32_precision():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestQwen3ExactTargetAttention:
-    def test_real_qwen_layer_exact_split_matches_fp32_oracle(self,
-                                                             monkeypatch):
+    def test_real_qwen_layer_exact_split_matches_fp32_oracle(self, monkeypatch):
         _check_hardware_prerequisites()
         monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
         monkeypatch.setenv("VLLM_FLOAT32_MATMUL_PRECISION", "highest")
@@ -328,9 +315,10 @@ class TestQwen3ExactTargetAttention:
         )
         runtime = None
         layer = None
-        with patch(
-            "vllm.distributed.parallel_state.get_tp_group", lambda: fake_tp
-        ), set_current_vllm_config(vllm_config):
+        with (
+            patch("vllm.distributed.parallel_state.get_tp_group", lambda: fake_tp),
+            set_current_vllm_config(vllm_config),
+        ):
             layer = Qwen3Attention(
                 hidden_size=hf.hidden_size,
                 num_heads=hf.num_attention_heads,
@@ -366,9 +354,7 @@ class TestQwen3ExactTargetAttention:
         try:
             # ---- Native prefill of HISTORY tokens ----
             hidden_states = (
-                torch.randn(
-                    HISTORY, HIDDEN_SIZE, generator=generator, device=device
-                )
+                torch.randn(HISTORY, HIDDEN_SIZE, generator=generator, device=device)
                 * 0.02
             ).half()
             positions = torch.arange(HISTORY, device=device)
@@ -401,14 +387,28 @@ class TestQwen3ExactTargetAttention:
             captured = {}
             orig_target = layer.attn.impl._target_partial_attention
 
-            def recorder(runtime_, state, req_id, layer_name, query_block,
-                         key_block, value_block, output_block):
+            def recorder(
+                runtime_,
+                state,
+                req_id,
+                layer_name,
+                query_block,
+                key_block,
+                value_block,
+                output_block,
+            ):
                 captured["query_block"] = query_block.detach().clone()
                 captured["key_block"] = key_block.detach().clone()
                 captured["value_block"] = value_block.detach().clone()
                 return orig_target(
-                    runtime_, state, req_id, layer_name, query_block,
-                    key_block, value_block, output_block,
+                    runtime_,
+                    state,
+                    req_id,
+                    layer_name,
+                    query_block,
+                    key_block,
+                    value_block,
+                    output_block,
                 )
 
             layer.attn.impl._target_partial_attention = recorder
@@ -427,9 +427,7 @@ class TestQwen3ExactTargetAttention:
 
             # ---- First direct target input: exact-coverage bootstrap ----
             decode_hidden = (
-                torch.randn(1, HIDDEN_SIZE, generator=generator,
-                            device=device)
-                * 0.02
+                torch.randn(1, HIDDEN_SIZE, generator=generator, device=device) * 0.02
             ).half()
             decode_positions = torch.tensor([HISTORY], device=device)
             decode_batch = _batch_context(
@@ -475,12 +473,16 @@ class TestQwen3ExactTargetAttention:
             # ---- Independent FP32 oracle from captured post-RoPE Q/K/V ----
             key_cache, value_cache = kv_cache.unbind(1)
             history_blocks = HISTORY // BLOCK_SIZE
-            hist_k = key_cache[:history_blocks].reshape(
-                HISTORY, NUM_KV_HEADS, HEAD_DIM
-            ).float()
-            hist_v = value_cache[:history_blocks].reshape(
-                HISTORY, NUM_KV_HEADS, HEAD_DIM
-            ).float()
+            hist_k = (
+                key_cache[:history_blocks]
+                .reshape(HISTORY, NUM_KV_HEADS, HEAD_DIM)
+                .float()
+            )
+            hist_v = (
+                value_cache[:history_blocks]
+                .reshape(HISTORY, NUM_KV_HEADS, HEAD_DIM)
+                .float()
+            )
             cur_k = captured["key_block"].float()
             cur_v = captured["value_block"].float()
             keys = torch.cat([hist_k, cur_k], dim=0)
@@ -489,13 +491,9 @@ class TestQwen3ExactTargetAttention:
             keys_r = keys.repeat_interleave(groups, dim=1)
             values_r = values.repeat_interleave(groups, dim=1)
             query = captured["query_block"].float()
-            logits = (
-                torch.einsum("qhd,thd->qht", query, keys_r) * SCALE
-            )
+            logits = torch.einsum("qhd,thd->qht", query, keys_r) * SCALE
             weights = torch.softmax(logits, dim=-1)
-            attn_oracle = torch.einsum(
-                "qht,thd->qhd", weights, values_r
-            )
+            attn_oracle = torch.einsum("qht,thd->qhd", weights, values_r)
             with torch.no_grad():
                 expected = torch.einsum(
                     "qd,do->qo",
@@ -503,9 +501,7 @@ class TestQwen3ExactTargetAttention:
                     layer.o_proj.weight.float().t(),
                 ).to(torch.float16)
             assert expected.shape == (1, HIDDEN_SIZE)
-            torch.testing.assert_close(
-                decode_out, expected, rtol=3e-3, atol=3e-3
-            )
+            torch.testing.assert_close(decode_out, expected, rtol=3e-3, atol=3e-3)
         finally:
             if runtime is not None:
                 runtime.close()

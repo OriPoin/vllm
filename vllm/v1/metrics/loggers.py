@@ -1170,7 +1170,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.counter_swap_attn_complete_l3_transfer_bytes: dict[int, Counter] = {}
             self.counter_swap_attn_cpu_partial_tasks: dict[int, Counter] = {}
             self.counter_swap_attn_cpu_partial_failures: dict[int, Counter] = {}
-            self.counter_swap_attn_target_split_attn_layer_calls: dict[int, Counter] = {}
+            self.counter_swap_attn_target_split_attn_layer_calls: dict[
+                int, Counter
+            ] = {}
 
             _cpu_counter_names = [
                 ("l3_ingest_d2h_bytes", "L3 ingest D2H bytes"),
@@ -1193,9 +1195,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 )
                 attr_name = f"counter_swap_attn_{short_name}"
                 existing = getattr(self, attr_name)
-                existing.update(create_metric_per_engine(
-                    counter, per_engine_labelvalues
-                ))
+                existing.update(
+                    create_metric_per_engine(counter, per_engine_labelvalues)
+                )
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
@@ -1302,29 +1304,46 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     if group_kind in self.gauge_swap_attn_live_null_blocks:
                         self.gauge_swap_attn_live_null_blocks[group_kind][
                             engine_idx
-                        ].set(
-                            sa.live_null_blocks_by_group.get(group_kind, 0)
-                        )
+                        ].set(sa.live_null_blocks_by_group.get(group_kind, 0))
                     if group_kind in self.gauge_swap_attn_live_non_null_blocks:
                         self.gauge_swap_attn_live_non_null_blocks[group_kind][
                             engine_idx
-                        ].set(
-                            sa.live_non_null_blocks_by_group.get(group_kind, 0)
-                        )
+                        ].set(sa.live_non_null_blocks_by_group.get(group_kind, 0))
 
                 # CPU partial / transfer pipeline counters
                 _cpu_counter_fields = [
                     ("l3_ingest_d2h_bytes", "counter_swap_attn_l3_ingest_d2h_bytes"),
-                    ("l1_eviction_d2h_bytes", "counter_swap_attn_l1_eviction_d2h_bytes"),
+                    (
+                        "l1_eviction_d2h_bytes",
+                        "counter_swap_attn_l1_eviction_d2h_bytes",
+                    ),
                     ("l2_replica_h2d_bytes", "counter_swap_attn_l2_replica_h2d_bytes"),
-                    ("target_query_d2h_bytes", "counter_swap_attn_target_query_d2h_bytes"),
-                    ("partial_result_h2d_bytes", "counter_swap_attn_partial_result_h2d_bytes"),
-                    ("complete_l3_h2d_bytes", "counter_swap_attn_complete_l3_h2d_bytes"),
-                    ("complete_l3_d2h_bytes", "counter_swap_attn_complete_l3_d2h_bytes"),
-                    ("complete_l3_transfer_bytes", "counter_swap_attn_complete_l3_transfer_bytes"),
+                    (
+                        "target_query_d2h_bytes",
+                        "counter_swap_attn_target_query_d2h_bytes",
+                    ),
+                    (
+                        "partial_result_h2d_bytes",
+                        "counter_swap_attn_partial_result_h2d_bytes",
+                    ),
+                    (
+                        "complete_l3_h2d_bytes",
+                        "counter_swap_attn_complete_l3_h2d_bytes",
+                    ),
+                    (
+                        "complete_l3_d2h_bytes",
+                        "counter_swap_attn_complete_l3_d2h_bytes",
+                    ),
+                    (
+                        "complete_l3_transfer_bytes",
+                        "counter_swap_attn_complete_l3_transfer_bytes",
+                    ),
                     ("cpu_partial_tasks", "counter_swap_attn_cpu_partial_tasks"),
                     ("cpu_partial_failures", "counter_swap_attn_cpu_partial_failures"),
-                    ("target_split_attn_layer_calls", "counter_swap_attn_target_split_attn_layer_calls"),
+                    (
+                        "target_split_attn_layer_calls",
+                        "counter_swap_attn_target_split_attn_layer_calls",
+                    ),
                 ]
                 for field_name, counter_attr in _cpu_counter_fields:
                     counters = getattr(self, counter_attr, {})

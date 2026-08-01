@@ -20,9 +20,7 @@ CachePolicy = Literal[
 VALID_POLICIES = frozenset({"passthrough", "l1_only", "l1_l2", "l1_l2_sink", "full"})
 
 L3Backend = Literal["gpu_sync", "cpu_sync", "gpu_async", "cpu_async"]
-VALID_L3_BACKENDS = frozenset(
-    {"gpu_sync", "cpu_sync", "gpu_async", "cpu_async"}
-)
+VALID_L3_BACKENDS = frozenset({"gpu_sync", "cpu_sync", "gpu_async", "cpu_async"})
 
 _QWEN_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
@@ -115,14 +113,9 @@ class SwapAttentionConfig:
                 f"Valid backends: {sorted(VALID_L3_BACKENDS)}"
             )
         if self.l3_backend in {"cpu_sync", "cpu_async"} and not self.uses_l3:
-            raise ValueError(
-                f"L3 backend {self.l3_backend!r} requires policy=full"
-            )
+            raise ValueError(f"L3 backend {self.l3_backend!r} requires policy=full")
         if self.l3_cpu_threads < 0:
-            raise ValueError(
-                "l3_cpu_threads must be >= 0, "
-                f"got {self.l3_cpu_threads}"
-            )
+            raise ValueError(f"l3_cpu_threads must be >= 0, got {self.l3_cpu_threads}")
         if self.l3_backend in {"gpu_async", "cpu_async"}:
             owner = "C" if self.l3_backend == "gpu_async" else "D"
             raise ValueError(

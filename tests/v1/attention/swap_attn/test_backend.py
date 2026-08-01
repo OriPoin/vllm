@@ -187,9 +187,7 @@ class TestMetadataBuilder:
             TritonAttentionMetadataBuilder,
         )
 
-        assert issubclass(
-            SwapAttentionMetadataBuilder, TritonAttentionMetadataBuilder
-        )
+        assert issubclass(SwapAttentionMetadataBuilder, TritonAttentionMetadataBuilder)
 
 
 class TestSwapAttentionImpl:
@@ -204,8 +202,16 @@ class TestSwapAttentionImpl:
         called_with = {}
 
         def mock_forward(
-            self_, layer, query, key, value, kv_cache, attn_metadata,
-            output, output_scale=None, output_block_scale=None,
+            self_,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=None,
+            output_block_scale=None,
         ):
             called_with["called"] = True
             return output
@@ -234,7 +240,12 @@ class TestSwapAttentionImpl:
         called_with = {}
 
         def mock_do_kv_cache_update(
-            self_, layer, key, value, kv_cache, slot_mapping,
+            self_,
+            layer,
+            key,
+            value,
+            kv_cache,
+            slot_mapping,
         ):
             called_with["called"] = True
 
@@ -295,9 +306,7 @@ class TestParseQwenLayerIndex:
         )
 
         assert (
-            parse_qwen_layer_index(
-                "language_model.model.layers.23.self_attn.attn"
-            )
+            parse_qwen_layer_index("language_model.model.layers.23.self_attn.attn")
             == 23
         )
 
@@ -306,9 +315,7 @@ class TestParseQwenLayerIndex:
             parse_qwen_layer_index,
         )
 
-        assert (
-            parse_qwen_layer_index("model.layers.42.self_attn.attn") == 42
-        )
+        assert parse_qwen_layer_index("model.layers.42.self_attn.attn") == 42
 
     def test_parse_non_decoder_name(self):
         from vllm.v1.attention.backends.swap_attn.config import (
@@ -325,9 +332,7 @@ class TestSelectActiveLayerNames:
             select_active_layer_names,
         )
 
-        names = [
-            f"model.layers.{idx}.self_attn.attn" for idx in reversed(range(28))
-        ]
+        names = [f"model.layers.{idx}.self_attn.attn" for idx in reversed(range(28))]
         selected = select_active_layer_names(names, SwapAttentionConfig(), 28)
         assert selected == [
             f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
@@ -373,9 +378,7 @@ class TestSelectActiveLayerNames:
         )
 
         config = SwapAttentionConfig(start_layer=100, end_layer=-1)
-        names = [
-            f"model.layers.{idx}.self_attn.attn" for idx in range(28)
-        ]
+        names = [f"model.layers.{idx}.self_attn.attn" for idx in range(28)]
         selected = select_active_layer_names(names, config, 28)
         assert selected == []
 
@@ -399,6 +402,5 @@ class TestSpecOverrideOrdering:
         )
 
         assert override_idx < sliding_window_idx, (
-            "spec_override must appear before sliding_window check for "
-            "proper ordering"
+            "spec_override must appear before sliding_window check for proper ordering"
         )

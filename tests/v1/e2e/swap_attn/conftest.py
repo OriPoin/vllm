@@ -53,9 +53,11 @@ def resolve_model_path() -> Path:
     Set ``SWAPATT_REQUIRED_TARGET=1`` to convert a missing-model skip into
     a hard failure.
     """
-    path = Path(
-        os.environ.get("SWAPATT_MODEL_PATH", str(DEFAULT_MODEL_PATH))
-    ).expanduser().resolve()
+    path = (
+        Path(os.environ.get("SWAPATT_MODEL_PATH", str(DEFAULT_MODEL_PATH)))
+        .expanduser()
+        .resolve()
+    )
     missing = [name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()]
     if missing and os.environ.get("SWAPATT_REQUIRED_TARGET") == "1":
         pytest.fail(f"required SwapAttention model files missing: {missing}")
@@ -86,12 +88,8 @@ def _check_hardware_prerequisites() -> None:
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) != (7, 5):
         if required:
-            pytest.fail(
-                f"expected compute capability 7.5, got {major}.{minor}"
-            )
-        pytest.skip(
-            f"expected compute capability 7.5, got {major}.{minor}"
-        )
+            pytest.fail(f"expected compute capability 7.5, got {major}.{minor}")
+        pytest.skip(f"expected compute capability 7.5, got {major}.{minor}")
 
     fp16_supported = major >= 6
     if not fp16_supported:
@@ -100,9 +98,7 @@ def _check_hardware_prerequisites() -> None:
         pytest.skip("FP16 not supported on this device")
 
 
-def _make_engine_kwargs(
-    model_path: Path, max_num_seqs: int = 8
-) -> dict:
+def _make_engine_kwargs(model_path: Path, max_num_seqs: int = 8) -> dict:
     """Return engine init kwargs shared by every E2E factory."""
     return {
         "model": str(model_path),
@@ -137,19 +133,13 @@ def swap_attention_config(policy: str = "full") -> dict[str, object]:
         "backend": "SWAP_ATT",
         "swap_policy": policy,
         "swap_l3_backend": selected_l3_backend(policy),
-        "swap_l3_cpu_threads": int(
-            os.environ.get("SWAPATT_L3_CPU_THREADS", "0")
-        ),
+        "swap_l3_cpu_threads": int(os.environ.get("SWAPATT_L3_CPU_THREADS", "0")),
     }
 
 
 def backend_golden_path() -> Path:
     backend = selected_l3_backend("full")
-    filename = (
-        "qwen3_0_6b.json"
-        if backend == "gpu_sync"
-        else "qwen3_0_6b_cpu.json"
-    )
+    filename = "qwen3_0_6b.json" if backend == "gpu_sync" else "qwen3_0_6b_cpu.json"
     return Path(__file__).parent / "golden" / filename
 
 
@@ -301,9 +291,7 @@ def scenario_recorder(request):
         yield None
         return
 
-    scenario_id = hashlib.sha256(
-        request.node.nodeid.encode()
-    ).hexdigest()[:16]
+    scenario_id = hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:16]
 
     recorder = ScenarioRecorder(key, scenario_id, request.node.nodeid)
     yield recorder

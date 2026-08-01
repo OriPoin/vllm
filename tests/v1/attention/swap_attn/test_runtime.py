@@ -11,21 +11,17 @@ import pytest
 import torch
 
 from vllm.forward_context import (
-    ForwardContext,
     create_forward_context,
-    set_forward_context,
 )
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
-    CpuTopology,
     CpuPartialAttentionPool,
+    CpuTopology,
 )
 from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
     KvSpan,
-    MAX_TARGET_ROWS,
     PartialAttentionState,
-    empty_partial_state_,
 )
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
@@ -153,7 +149,10 @@ class _FakeExecutor:
         self._held = SimpleNamespace(
             rows=rows,
             query=torch.zeros(
-                rows, self.q_heads, self.head_dim, dtype=torch.float16,
+                rows,
+                self.q_heads,
+                self.head_dim,
+                dtype=torch.float16,
                 pin_memory=True,
             ),
             state=SimpleNamespace(output=None, lse=None),
@@ -166,8 +165,10 @@ class _FakeExecutor:
     def compute_into(self, lease, keys, values, fill, num_kv_groups, scale) -> None:
         rows = lease.rows
         lease.state.output = torch.full(
-            (rows, self.q_heads, self.head_dim), self.value,
-            dtype=torch.float32, pin_memory=True,
+            (rows, self.q_heads, self.head_dim),
+            self.value,
+            dtype=torch.float32,
+            pin_memory=True,
         )
         lease.state.lse = torch.full(
             (self.q_heads, rows), 1.0, dtype=torch.float32, pin_memory=True
@@ -178,9 +179,7 @@ class _FakeExecutor:
 
 
 def _assert_no_swapatt_threads():
-    alive = [
-        t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")
-    ]
+    alive = [t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")]
     assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"
 
 
@@ -315,7 +314,8 @@ def test_remove_nonexistent_does_not_crash():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
 def test_layer_state_precreated_descriptors():
     runtime = _allocated_runtime(
-        l3_backend="gpu_sync", device=torch.device("cuda"),
+        l3_backend="gpu_sync",
+        device=torch.device("cuda"),
     )
     runtime.add_request("req_0")
     state = runtime.get_layer_state("req_0", "layer_0")
@@ -350,7 +350,8 @@ def test_disabled_tier_spans_alias_l1_with_fill_zero():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool required")
 def test_descriptor_phase_tracks_request_phase():
     runtime = _allocated_runtime(
-        l3_backend="gpu_sync", device=torch.device("cuda"),
+        l3_backend="gpu_sync",
+        device=torch.device("cuda"),
     )
     runtime.add_request("req_0")
     state = runtime.get_layer_state("req_0", "layer_0")
@@ -491,9 +492,7 @@ class TestPoolSizing:
             + sizing.seq_metadata_bytes
         )
         assert sizing.gpu_compact_pool_bytes == (
-            sizing.l1_tier_bytes
-            + sizing.l2_tier_bytes
-            + sizing.l3_tier_bytes
+            sizing.l1_tier_bytes + sizing.l2_tier_bytes + sizing.l3_tier_bytes
         )
 
     def test_cpu_sync_moves_l3_to_pinned_and_adds_cpu_l2(self):
@@ -536,7 +535,10 @@ class TestPoolSizing:
 
     def test_exact_byte_arithmetic(self):
         config = _make_config(
-            policy="full", l1_budget=4, l2_budget=8, l3_budget=12,
+            policy="full",
+            l1_budget=4,
+            l2_budget=8,
+            l3_budget=12,
             l3_backend="gpu_sync",
         )
         sizing = calculate_swapatt_pool_sizing(
@@ -565,8 +567,12 @@ class TestPoolSizing:
 class TestPoolInitialization:
     def test_allocates_correct_shapes(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
-            max_num_reqs=4, l1_budget=4, l2_budget=8, l3_budget=12,
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
+            max_num_reqs=4,
+            l1_budget=4,
+            l2_budget=8,
+            l3_budget=12,
         )
         assert runtime._pools["l1_k"].shape == (1, 4, 4, 2, 16)
         assert runtime._pools["l1_v"].shape == (1, 4, 4, 2, 16)
@@ -584,7 +590,8 @@ class TestPoolInitialization:
 
     def test_l1_only_policy_no_l2_l3_pool(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", policy="l1_only",
+            l3_backend="gpu_sync",
+            policy="l1_only",
             device=torch.device("cuda"),
         )
         assert "l1_k" in runtime._pools
@@ -608,7 +615,8 @@ class TestPoolInitialization:
 
     def test_pool_bytes_have_no_staging_bridge(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         pool_bytes = runtime.snapshot()["pool_bytes"]
         assert "l3_staging" not in pool_bytes
@@ -642,15 +650,14 @@ class TestPoolInitialization:
 
     def test_memory_matches_sizing(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         snap = runtime.snapshot()
         assert snap["gpu_compact_pool_bytes"] == (
             runtime._sizing.gpu_compact_pool_bytes
         )
-        assert snap["cpu_pinned_pool_bytes"] == (
-            runtime._sizing.cpu_pinned_pool_bytes
-        )
+        assert snap["cpu_pinned_pool_bytes"] == (runtime._sizing.cpu_pinned_pool_bytes)
         assert snap["target_workspace_bytes"] == (
             runtime._sizing.target_workspace_bytes
         )
@@ -687,21 +694,24 @@ class TestPoolInitialization:
 
     def test_initialize_pool_failure_cleans_up(self, monkeypatch):
         runtime = _make_runtime(max_num_reqs=4, policy="full")
-        with patch.object(
-            torch, "zeros",
-            side_effect=RuntimeError("simulated tier alloc failure"),
+        with (
+            patch.object(
+                torch,
+                "zeros",
+                side_effect=RuntimeError("simulated tier alloc failure"),
+            ),
+            pytest.raises(RuntimeError, match="simulated tier alloc failure"),
         ):
-            with pytest.raises(RuntimeError, match="simulated tier alloc failure"):
-                runtime.initialize_pool(
-                    contract=_fake_contract(),
-                    active_layers=["layer_0"],
-                    q_heads=4,
-                    kv_heads=2,
-                    head_dim=16,
-                    dtype=torch.float16,
-                    device=torch.device("cuda"),
-                    cpu_topology=None,
-                )
+            runtime.initialize_pool(
+                contract=_fake_contract(),
+                active_layers=["layer_0"],
+                q_heads=4,
+                kv_heads=2,
+                head_dim=16,
+                dtype=torch.float16,
+                device=torch.device("cuda"),
+                cpu_topology=None,
+            )
         assert not runtime.is_allocated
         assert runtime._cpu_executor is None
 
@@ -728,15 +738,17 @@ class TestInitializationOrder:
             return real_workspace_fn(*args, **kwargs)
 
         monkeypatch.setattr(
-            runtime_module, "allocate_target_attention_workspace",
+            runtime_module,
+            "allocate_target_attention_workspace",
             tracking_workspace,
         )
 
         def tracking_warmup(workspace):
             order.append("warmup")
 
-        monkeypatch.setattr(runtime_module, "warm_target_attention_kernels",
-                            tracking_warmup)
+        monkeypatch.setattr(
+            runtime_module, "warm_target_attention_kernels", tracking_warmup
+        )
         runtime = _allocated_runtime(
             l3_backend="cpu_sync",
             device=torch.device("cuda"),
@@ -776,8 +788,9 @@ class TestInitializationOrder:
         def failing_warmup(workspace):
             raise RuntimeError("warmup failed")
 
-        monkeypatch.setattr(runtime_module, "warm_target_attention_kernels",
-                            failing_warmup)
+        monkeypatch.setattr(
+            runtime_module, "warm_target_attention_kernels", failing_warmup
+        )
         runtime = _make_runtime(max_num_reqs=4, policy="full", l3_backend="cpu_sync")
         with pytest.raises(RuntimeError, match="warmup failed"):
             runtime.initialize_pool(
@@ -802,9 +815,7 @@ class TestInitializationOrder:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool placement")
 def test_gpu_sync_l3_is_canonical_on_gpu():
-    runtime = _allocated_runtime(
-        l3_backend="gpu_sync", device=torch.device("cuda")
-    )
+    runtime = _allocated_runtime(l3_backend="gpu_sync", device=torch.device("cuda"))
     assert runtime._pools["l3_k"].device.type == "cuda"
     assert runtime._pools["l3_v"].device.type == "cuda"
 
@@ -812,7 +823,8 @@ def test_gpu_sync_l3_is_canonical_on_gpu():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned CPU pool")
 def test_cpu_sync_l3_is_pinned_and_has_no_complete_transfer_workspace():
     runtime = _allocated_runtime(
-        l3_backend="cpu_sync", device=torch.device("cuda"),
+        l3_backend="cpu_sync",
+        device=torch.device("cuda"),
         cpu_topology=_fake_topology(),
     )
     assert runtime._pools["l3_k"].device.type == "cpu"
@@ -826,9 +838,7 @@ def test_cpu_sync_l3_is_pinned_and_has_no_complete_transfer_workspace():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA target workspace")
 def test_snapshot_has_no_cadence_state():
-    runtime = _allocated_runtime(
-        l3_backend="gpu_sync", device=torch.device("cuda")
-    )
+    runtime = _allocated_runtime(l3_backend="gpu_sync", device=torch.device("cuda"))
     snapshot = runtime.snapshot()
     assert "pending_capacity" not in snapshot
     assert "max_lag_steps" not in snapshot
@@ -847,7 +857,8 @@ def test_snapshot_has_no_cadence_state():
 class TestSnapshot:
     def test_snapshot_structural_fields(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
             max_num_reqs=4,
         )
         runtime.add_request("req_0")
@@ -864,7 +875,8 @@ class TestSnapshot:
 
     def test_snapshot_contract_fields(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         snapshot = runtime.snapshot()
         assert snapshot["model_path"] == "/fake/Model/Qwen3-0.6B"
@@ -879,14 +891,13 @@ class TestSnapshot:
             active_layers=["model.layers.4.self_attn.attn"],
         )
         snapshot = runtime.snapshot()
-        expected = [
-            f"model.layers.{i}.self_attn.attn" for i in range(28) if i != 4
-        ]
+        expected = [f"model.layers.{i}.self_attn.attn" for i in range(28) if i != 4]
         assert snapshot["inactive_layer_names"] == expected
 
     def test_snapshot_topology_fields_without_executor(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         snapshot = runtime.snapshot()
         assert snapshot["resolved_cpu_threads"] is None
@@ -914,7 +925,8 @@ class TestSnapshot:
 
     def test_snapshot_counters_are_monotonic(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
             metrics_enabled=True,
         )
         before = runtime.snapshot()["counters"]
@@ -956,7 +968,8 @@ class TestSnapshot:
 
     def test_request_snapshot_includes_fills(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         runtime.add_request("req_0")
         runtime.set_l1_fill("req_0", "layer_0", 2)
@@ -970,7 +983,8 @@ class TestSnapshot:
 
     def test_request_snapshot_no_cadence_fields(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         runtime.add_request("req_0")
         snap = runtime.request_snapshot("req_0")
@@ -1343,9 +1357,7 @@ class TestFillValidation:
 
 def _cuda_cold_state(rows: int, q_heads: int, head_dim: int) -> PartialAttentionState:
     return PartialAttentionState(
-        output=torch.zeros(
-            rows, q_heads, head_dim, dtype=torch.float32, device="cuda"
-        ),
+        output=torch.zeros(rows, q_heads, head_dim, dtype=torch.float32, device="cuda"),
         lse=torch.zeros(q_heads, rows, dtype=torch.float32, device="cuda"),
         status=torch.zeros(1, dtype=torch.int32, device="cuda"),
         is_empty=True,
@@ -1398,9 +1410,7 @@ class TestCpuPartialBridge:
             destination = _cuda_cold_state(2, 4, 16)
             output_ptr = destination.output.data_ptr()
             lse_ptr = destination.lse.data_ptr()
-            runtime.compute_cpu_l3_partial_into(
-                "r", "layer_0", query, destination
-            )
+            runtime.compute_cpu_l3_partial_into("r", "layer_0", query, destination)
             assert destination.is_empty is False
             assert destination.output.data_ptr() == output_ptr
             assert destination.lse.data_ptr() == lse_ptr
@@ -1465,9 +1475,7 @@ class TestCpuPartialBridge:
         assert runtime._cpu_executor is executor
         runtime.close()
 
-    def test_close_closes_executor_exactly_once_and_restores_threads(
-        self, monkeypatch
-    ):
+    def test_close_closes_executor_exactly_once_and_restores_threads(self, monkeypatch):
         calls: list[int] = []
         monkeypatch.setattr(torch, "set_num_threads", calls.append)
         runtime = _allocated_runtime(
@@ -1495,7 +1503,8 @@ class TestCpuPartialBridge:
 class TestTargetWorkspace:
     def test_acquire_release_target_states(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         states = runtime.acquire_target_states(2)
         assert states.hot.output.shape == (2, 4, 16)
@@ -1507,7 +1516,8 @@ class TestTargetWorkspace:
 
     def test_target_workspace_property(self):
         runtime = _allocated_runtime(
-            l3_backend="gpu_sync", device=torch.device("cuda"),
+            l3_backend="gpu_sync",
+            device=torch.device("cuda"),
         )
         assert runtime.target_workspace is runtime._target_workspace
         runtime.close()

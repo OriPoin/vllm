@@ -38,13 +38,27 @@ from vllm.v1.attention.backends.swap_attn.partial_attention import (
 
 logger = init_logger(__name__)
 
-_TIER_POOL_NAMES = frozenset({
-    "l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v",
-    "cpu_l2_k", "cpu_l2_v",
-    "l1_fill", "l1_start", "l1_seq",
-    "l2_fill", "l2_seq", "l3_fill", "l3_seq",
-    "cpu_l2_seq", "cpu_l2_sink",
-})
+_TIER_POOL_NAMES = frozenset(
+    {
+        "l1_k",
+        "l1_v",
+        "l2_k",
+        "l2_v",
+        "l3_k",
+        "l3_v",
+        "cpu_l2_k",
+        "cpu_l2_v",
+        "l1_fill",
+        "l1_start",
+        "l1_seq",
+        "l2_fill",
+        "l2_seq",
+        "l3_fill",
+        "l3_seq",
+        "cpu_l2_seq",
+        "cpu_l2_sink",
+    }
+)
 
 
 class SwapAttentionPhase(Enum):
@@ -152,18 +166,14 @@ class SwapAttentionPoolSizing:
         )
 
 
-def _workspace_bytes_for(
-    max_target_rows: int, q_heads: int, head_dim: int
-) -> int:
+def _workspace_bytes_for(max_target_rows: int, q_heads: int, head_dim: int) -> int:
     total = 0
     for rows in range(1, max_target_rows + 1):
         total += 5 * (rows * q_heads * head_dim * 4 + q_heads * rows * 4 + 4)
     return total
 
 
-def _transfer_lease_bytes_for(
-    max_target_rows: int, q_heads: int, head_dim: int
-) -> int:
+def _transfer_lease_bytes_for(max_target_rows: int, q_heads: int, head_dim: int) -> int:
     """Bytes of the fixed CPU partial-pool lease buffers.
 
     The pool shares one max-size FP16 query and one max-size FP32 output
@@ -192,7 +202,6 @@ def calculate_swapatt_pool_sizing(
     n = active_layer_count
     cap = request_capacity
     token_kv = kv_heads * head_dim * elem
-    l1 = config.l1_budget
     l2 = config.l2_budget if config.uses_l2 else 0
     l3 = config.l3_budget if config.uses_l3 else 0
 
@@ -200,9 +209,7 @@ def calculate_swapatt_pool_sizing(
     l2_tier = n * cap * l2 * token_kv * 2
     l3_tier = n * cap * l3 * token_kv * 2
     cpu_l2_replica = (
-        n * cap * config.l2_budget * token_kv * 2
-        if config.uses_cpu_l3
-        else 0
+        n * cap * config.l2_budget * token_kv * 2 if config.uses_cpu_l3 else 0
     )
     seq_metadata = n * cap * (config.l1_budget * 8 + 4 + 4)
     if config.uses_l2:
@@ -325,35 +332,21 @@ class SwapAttentionRuntime:
             new_pools: dict[str, torch.Tensor] = {}
             new_pools["l1_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
             new_pools["l1_start"] = torch.zeros(nlayers, cap, dtype=torch.int32)
-            new_pools["l1_seq"] = torch.zeros(
-                nlayers, cap, l1, dtype=torch.int64
-            )
+            new_pools["l1_seq"] = torch.zeros(nlayers, cap, l1, dtype=torch.int64)
             l1_shape = (nlayers, cap, l1, kv_heads, head_dim)
             new_pools["l1_k"] = torch.zeros(l1_shape, dtype=dtype, device=device)
             new_pools["l1_v"] = torch.zeros(l1_shape, dtype=dtype, device=device)
 
             if self._config.uses_l2:
-                new_pools["l2_fill"] = torch.zeros(
-                    nlayers, cap, dtype=torch.int32
-                )
-                new_pools["l2_seq"] = torch.zeros(
-                    nlayers, cap, l2, dtype=torch.int64
-                )
+                new_pools["l2_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
+                new_pools["l2_seq"] = torch.zeros(nlayers, cap, l2, dtype=torch.int64)
                 l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
-                new_pools["l2_k"] = torch.zeros(
-                    l2_shape, dtype=dtype, device=device
-                )
-                new_pools["l2_v"] = torch.zeros(
-                    l2_shape, dtype=dtype, device=device
-                )
+                new_pools["l2_k"] = torch.zeros(l2_shape, dtype=dtype, device=device)
+                new_pools["l2_v"] = torch.zeros(l2_shape, dtype=dtype, device=device)
 
             if self._config.uses_l3:
-                new_pools["l3_fill"] = torch.zeros(
-                    nlayers, cap, dtype=torch.int32
-                )
-                new_pools["l3_seq"] = torch.zeros(
-                    nlayers, cap, l3, dtype=torch.int64
-                )
+                new_pools["l3_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
+                new_pools["l3_seq"] = torch.zeros(nlayers, cap, l3, dtype=torch.int64)
                 l3_shape = (nlayers, cap, l3, kv_heads, head_dim)
                 if self._config.l3_backend == "gpu_sync":
                     new_pools["l3_k"] = torch.zeros(
@@ -379,12 +372,8 @@ class SwapAttentionRuntime:
                         f"{self._config.l3_backend} requires a cpu_topology"
                     )
                 cpu_l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
-                new_pools["cpu_l2_k"] = executor.allocate_pinned(
-                    cpu_l2_shape, dtype
-                )
-                new_pools["cpu_l2_v"] = executor.allocate_pinned(
-                    cpu_l2_shape, dtype
-                )
+                new_pools["cpu_l2_k"] = executor.allocate_pinned(cpu_l2_shape, dtype)
+                new_pools["cpu_l2_v"] = executor.allocate_pinned(cpu_l2_shape, dtype)
                 new_pools["cpu_l2_seq"] = torch.zeros(
                     nlayers, cap, l2, dtype=torch.int64
                 )
@@ -447,10 +436,6 @@ class SwapAttentionRuntime:
             self.close()
             raise
 
-        total_bytes = sum(
-            tensor.numel() * tensor.element_size()
-            for tensor in self._pools.values()
-        )
         logger.info(
             "SwapAttention runtime pool: %d layers, %d slots, %.1f MiB GPU, "
             "%.1f MiB pinned CPU",
@@ -524,9 +509,7 @@ class SwapAttentionRuntime:
         if self._closed:
             raise RuntimeError("SwapAttention runtime is closed")
         if req_id in self._req_id_to_slot:
-            raise RuntimeError(
-                f"SwapAttention: req_id={req_id} already added"
-            )
+            raise RuntimeError(f"SwapAttention: req_id={req_id} already added")
         if not self._free_slots:
             raise RuntimeError(
                 f"SwapAttention runtime: no free slots (max {self._max_num_reqs})"
@@ -544,9 +527,7 @@ class SwapAttentionRuntime:
             self._peak_active_slots = active
         self.increment_counter("requests_added")
 
-    def remove_request(
-        self, req_id: str, *, preempted: bool = False
-    ) -> None:
+    def remove_request(self, req_id: str, *, preempted: bool = False) -> None:
         self._pending_restarts.pop(req_id, None)
         if preempted:
             self._remember_pending_restart(req_id)
@@ -564,8 +545,14 @@ class SwapAttentionRuntime:
         if "cpu_l2_sink" in self._pools:
             self._pools["cpu_l2_sink"][:, slot] = False
         for key in (
-            "l1_k", "l1_v", "l2_k", "l2_v", "l3_k", "l3_v",
-            "cpu_l2_k", "cpu_l2_v",
+            "l1_k",
+            "l1_v",
+            "l2_k",
+            "l2_v",
+            "l3_k",
+            "l3_v",
+            "cpu_l2_k",
+            "cpu_l2_v",
         ):
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
@@ -613,14 +600,10 @@ class SwapAttentionRuntime:
     def save_torch_threads(self, count: int) -> None:
         self._saved_torch_threads = count
 
-    def get_layer_state(
-        self, req_id: str, layer_name: str
-    ) -> SwapAttentionLayerState:
+    def get_layer_state(self, req_id: str, layer_name: str) -> SwapAttentionLayerState:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
+            raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         if layer_name not in self._layer_idx:
             raise RuntimeError(
                 f"SwapAttention: layer {layer_name} not in active layers"
@@ -643,9 +626,7 @@ class SwapAttentionRuntime:
         slot, _generation = entry
         return slot, layer_idx
 
-    def state_error(
-        self, req_id: str, layer_name: str, detail: str
-    ) -> RuntimeError:
+    def state_error(self, req_id: str, layer_name: str, detail: str) -> RuntimeError:
         entry = self._req_id_to_slot.get(req_id)
         phase = "UNKNOWN"
         if entry is not None:
@@ -681,9 +662,7 @@ class SwapAttentionRuntime:
         return int(self._pools["l1_fill"][layer_idx, slot].item())
 
     def set_l1_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        self._set_fill(
-            "l1_fill", req_id, layer_name, fill, self._config.l1_budget
-        )
+        self._set_fill("l1_fill", req_id, layer_name, fill, self._config.l1_budget)
 
     def get_l1_start(self, req_id: str, layer_name: str) -> int:
         slot, layer_idx = self._resolve(req_id, layer_name)
@@ -703,18 +682,14 @@ class SwapAttentionRuntime:
         return int(self._pools["l2_fill"][layer_idx, slot].item())
 
     def set_l2_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        self._set_fill(
-            "l2_fill", req_id, layer_name, fill, self._config.l2_budget
-        )
+        self._set_fill("l2_fill", req_id, layer_name, fill, self._config.l2_budget)
 
     def get_l3_fill(self, req_id: str, layer_name: str) -> int:
         slot, layer_idx = self._resolve(req_id, layer_name)
         return int(self._pools["l3_fill"][layer_idx, slot].item())
 
     def set_l3_fill(self, req_id: str, layer_name: str, fill: int) -> None:
-        self._set_fill(
-            "l3_fill", req_id, layer_name, fill, self._config.l3_budget
-        )
+        self._set_fill("l3_fill", req_id, layer_name, fill, self._config.l3_budget)
 
     # ------------------------------------------------------------------
     # Phase accessors
@@ -723,9 +698,7 @@ class SwapAttentionRuntime:
     def set_phase(self, req_id: str, phase: SwapAttentionPhase) -> None:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
+            raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         slot, _gen = entry
         self._phases[slot] = phase.value
         self._sync_layer_phases(slot)
@@ -733,9 +706,7 @@ class SwapAttentionRuntime:
     def get_phase(self, req_id: str) -> SwapAttentionPhase:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
+            raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         slot, _gen = entry
         phase_val = int(self._phases[slot].item())
         return SwapAttentionPhase(phase_val)
@@ -750,9 +721,7 @@ class SwapAttentionRuntime:
         while len(self._pending_restarts) > self._max_num_reqs:
             del self._pending_restarts[next(iter(self._pending_restarts))]
 
-    def increment_counter(
-        self, name: str, value: int = 1
-    ) -> None:
+    def increment_counter(self, name: str, value: int = 1) -> None:
         if not self._metrics_enabled:
             return
         current = getattr(self._counters, name, None)
@@ -796,7 +765,7 @@ class SwapAttentionRuntime:
         h2d_prev = last.complete_l3_h2d_bytes
         d2h_prev = last.complete_l3_d2h_bytes
         transfer = (h2d_total - h2d_prev) + (d2h_total - d2h_prev)
-        setattr(last, "complete_l3_transfer_bytes", h2d_total + d2h_total)
+        last.complete_l3_transfer_bytes = h2d_total + d2h_total
         if transfer != 0:
             deltas["complete_l3_transfer_bytes"] = transfer
         return deltas
@@ -810,13 +779,9 @@ class SwapAttentionRuntime:
         if has_prefill and has_decode:
             self.increment_counter("mixed_prefill_decode_steps")
 
-    def _require_current_step_request(
-        self, req_id: str, layer_name: str
-    ) -> None:
+    def _require_current_step_request(self, req_id: str, layer_name: str) -> None:
         if self._batch_ctx is None:
-            raise self.state_error(
-                req_id, layer_name, "layer mark without begin_step"
-            )
+            raise self.state_error(req_id, layer_name, "layer mark without begin_step")
         if req_id not in self._batch_ctx.req_ids:
             raise self.state_error(
                 req_id,
@@ -845,9 +810,7 @@ class SwapAttentionRuntime:
             raise self.state_error(
                 req_id, layer_name, "final prefill requires PREFILLING"
             )
-        self._record_layer_mark(
-            self._step_layer_ready, req_id, layer_name, slot
-        )
+        self._record_layer_mark(self._step_layer_ready, req_id, layer_name, slot)
 
     def mark_layer_compressed(self, req_id: str, layer_name: str) -> None:
         self._require_current_step_request(req_id, layer_name)
@@ -859,9 +822,7 @@ class SwapAttentionRuntime:
                 f"policy={self._config.policy} phase={phase.name}; "
                 "bootstrap requires READY"
             )
-        self._record_layer_mark(
-            self._step_layer_compressed, req_id, layer_name, slot
-        )
+        self._record_layer_mark(self._step_layer_compressed, req_id, layer_name, slot)
 
     def _marked_in_every_layer(self, marks: dict[str, set[int]]) -> set[int]:
         if not self._layer_names:
@@ -880,19 +841,13 @@ class SwapAttentionRuntime:
             raise RuntimeError("SwapAttention: finish_step without begin_step")
 
         ready_slots = self._marked_in_every_layer(self._step_layer_ready)
-        compressed_slots = self._marked_in_every_layer(
-            self._step_layer_compressed
-        )
-        partial_ready = (
-            self._marked_in_any_layer(self._step_layer_ready) - ready_slots
-        )
+        compressed_slots = self._marked_in_every_layer(self._step_layer_compressed)
+        partial_ready = self._marked_in_any_layer(self._step_layer_ready) - ready_slots
         partial_compressed = (
-            self._marked_in_any_layer(self._step_layer_compressed)
-            - compressed_slots
+            self._marked_in_any_layer(self._step_layer_compressed) - compressed_slots
         )
         slot_to_req = {
-            slot: req_id
-            for req_id, (slot, _generation) in self._req_id_to_slot.items()
+            slot: req_id for req_id, (slot, _generation) in self._req_id_to_slot.items()
         }
 
         expected_ready: set[int] = set()
@@ -964,9 +919,7 @@ class SwapAttentionRuntime:
             self._phases[slot] = SwapAttentionPhase.COMPRESSED.value
             self._sync_layer_phases(slot)
 
-        compressed_req_ids = [
-            slot_to_req[slot] for slot in sorted(compressed_slots)
-        ]
+        compressed_req_ids = [slot_to_req[slot] for slot in sorted(compressed_slots)]
 
         for i, req_id in enumerate(self._batch_ctx.req_ids):
             entry = self._req_id_to_slot.get(req_id)
@@ -1006,16 +959,12 @@ class SwapAttentionRuntime:
 
     def acquire_target_states(self, rows: int) -> TargetAttentionStates:
         if self._target_workspace is None:
-            raise RuntimeError(
-                "SwapAttention: target workspace not initialized"
-            )
+            raise RuntimeError("SwapAttention: target workspace not initialized")
         return self._target_workspace.states(rows)
 
     def release_target_states(self) -> None:
         if self._target_workspace is None:
-            raise RuntimeError(
-                "SwapAttention: target workspace not initialized"
-            )
+            raise RuntimeError("SwapAttention: target workspace not initialized")
         self._target_workspace.release()
 
     # ------------------------------------------------------------------
@@ -1037,9 +986,7 @@ class SwapAttentionRuntime:
         if self._closed:
             raise RuntimeError("SwapAttention runtime is closed")
         if self._cpu_executor is None:
-            raise RuntimeError(
-                "SwapAttention: CPU partial executor is not initialized"
-            )
+            raise RuntimeError("SwapAttention: CPU partial executor is not initialized")
         slot, layer_idx = self._resolve(req_id, layer_name)
         l3_fill = int(self._pools["l3_fill"][layer_idx, slot].item())
         if l3_fill == 0:
@@ -1069,9 +1016,7 @@ class SwapAttentionRuntime:
 
             destination.output.copy_(lease.state.output)
             destination.lse.copy_(lease.state.lse)
-            nbytes = (
-                destination.output.numel() + destination.lse.numel()
-            ) * 4
+            nbytes = (destination.output.numel() + destination.lse.numel()) * 4
             self.increment_counter("partial_result_h2d_bytes", nbytes)
             torch.cuda.synchronize(destination.output.device)
             destination.is_empty = False
@@ -1166,9 +1111,7 @@ class SwapAttentionRuntime:
                 num_layers = int(value)
         active_indices = {
             index
-            for index in (
-                parse_qwen_layer_index(name) for name in self._layer_names
-            )
+            for index in (parse_qwen_layer_index(name) for name in self._layer_names)
             if index is not None
         }
         suffix = "self_attn.attn"
@@ -1199,14 +1142,10 @@ class SwapAttentionRuntime:
                 contract.config_sha256 if contract is not None else None
             ),
             "resolved_model_config": (
-                dict(contract.resolved_config)
-                if contract is not None
-                else None
+                dict(contract.resolved_config) if contract is not None else None
             ),
             "projection_shapes": (
-                dict(contract.projection_shapes)
-                if contract is not None
-                else None
+                dict(contract.projection_shapes) if contract is not None else None
             ),
             "active_layer_names": list(self._layer_names),
             "inactive_layer_names": self._inactive_layer_names(),
@@ -1230,9 +1169,7 @@ class SwapAttentionRuntime:
             "gpu_pci_bus_id": (
                 topology.gpu_pci_bus_id if topology is not None else None
             ),
-            "gpu_numa_node": (
-                topology.gpu_numa_node if topology is not None else None
-            ),
+            "gpu_numa_node": (topology.gpu_numa_node if topology is not None else None),
             "cpu_affinity_pinned": (
                 topology.affinity_pinned if topology is not None else None
             ),
@@ -1260,13 +1197,9 @@ class SwapAttentionRuntime:
                     "requests_removed": counters.requests_removed,
                     "compressions_completed": counters.compressions_completed,
                     "request_restarts": counters.request_restarts,
-                    "mixed_prefill_decode_steps": (
-                        counters.mixed_prefill_decode_steps
-                    ),
+                    "mixed_prefill_decode_steps": (counters.mixed_prefill_decode_steps),
                     "bootstrap_layer_calls": counters.bootstrap_layer_calls,
-                    "compact_decode_layer_calls": (
-                        counters.compact_decode_layer_calls
-                    ),
+                    "compact_decode_layer_calls": (counters.compact_decode_layer_calls),
                     "native_full_attn_layer_calls": (
                         counters.native_full_attn_layer_calls
                     ),
@@ -1274,14 +1207,11 @@ class SwapAttentionRuntime:
                     "l1_eviction_d2h_bytes": counters.l1_eviction_d2h_bytes,
                     "l2_replica_h2d_bytes": counters.l2_replica_h2d_bytes,
                     "target_query_d2h_bytes": counters.target_query_d2h_bytes,
-                    "partial_result_h2d_bytes": (
-                        counters.partial_result_h2d_bytes
-                    ),
+                    "partial_result_h2d_bytes": (counters.partial_result_h2d_bytes),
                     "complete_l3_h2d_bytes": counters.complete_l3_h2d_bytes,
                     "complete_l3_d2h_bytes": counters.complete_l3_d2h_bytes,
                     "complete_l3_transfer_bytes": (
-                        counters.complete_l3_h2d_bytes
-                        + counters.complete_l3_d2h_bytes
+                        counters.complete_l3_h2d_bytes + counters.complete_l3_d2h_bytes
                     ),
                     "cpu_partial_tasks": counters.cpu_partial_tasks,
                     "cpu_partial_failures": counters.cpu_partial_failures,
@@ -1294,14 +1224,10 @@ class SwapAttentionRuntime:
             ),
         }
 
-    def request_snapshot(
-        self, req_id: str
-    ) -> dict[str, object]:
+    def request_snapshot(self, req_id: str) -> dict[str, object]:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
-            raise RuntimeError(
-                f"SwapAttention: no state for req_id={req_id}"
-            )
+            raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         slot, _gen = entry
         phase = SwapAttentionPhase(int(self._phases[slot].item())).name
         snapshot: dict[str, object] = {

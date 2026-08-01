@@ -240,8 +240,6 @@ def _make_runner_with_swapatt(
             name, backend_name="SWAP_ATT", is_swap_att=True
         )
 
-    real_contract_check = mrv2.validate_qwen3_06b_contract
-
     def fake_contract_check(model_path):
         if order is not None:
             order.append("contract")
@@ -280,14 +278,10 @@ class TestSwapAttPoolInit:
             select_active_layer_names,
         )
 
-        names = [
-            f"model.layers.{idx}.self_attn.attn" for idx in range(28)
-        ]
+        names = [f"model.layers.{idx}.self_attn.attn" for idx in range(28)]
         config = SwapAttentionConfig()
         active = select_active_layer_names(names, config, 28)
-        assert active == [
-            f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
-        ]
+        assert active == [f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)]
         assert len(active) == 24
 
     def test_native_triton_swapatt_runtime_is_none(self):
@@ -350,7 +344,6 @@ class TestSwapAttPoolInit:
     def test_init_swapatt_pool_zero_active_layers_raises(self, monkeypatch):
         """When a compressed policy resolves zero active layers, raise
         RuntimeError."""
-        from vllm.v1.worker.gpu import model_runner as mrv2
 
         runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
         runner.vllm_config.attention_config.swap_start_layer = 100
@@ -363,9 +356,9 @@ class TestSwapAttPoolInit:
     def test_init_swapatt_pool_skips_non_attn_layers(self, monkeypatch):
         """Non-attention names like embed_tokens are parsed to None and skipped."""
         runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
-        runner.compilation_config.static_forward_context[
-            "model.embed_tokens"
-        ] = SimpleNamespace()
+        runner.compilation_config.static_forward_context["model.embed_tokens"] = (
+            SimpleNamespace()
+        )
         runner._init_swapatt_pool()
 
         assert runner._swapatt_pool_initialized is True
@@ -374,7 +367,6 @@ class TestSwapAttPoolInit:
     def test_init_swapatt_pool_non_swapatt_spec_filtered(self, monkeypatch):
         """Layers with non-SwapAttentionSpec are filtered out, causing zero-active
         error for non-passthrough policies."""
-        from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 
         runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
 
@@ -403,8 +395,6 @@ class TestLayerResolution:
             runner._init_swapatt_pool()
 
     def test_duplicate_names_raise(self, monkeypatch):
-        from vllm.v1.worker.gpu import model_runner as mrv2
-
         runner = _make_runner_with_swapatt("gpu_sync", monkeypatch)
         ctx = runner.compilation_config.static_forward_context
         ctx["model.layers.4.self_attn.attn.duplicate"] = ctx[
@@ -423,9 +413,7 @@ class TestLayerResolution:
         ctx = {k: ctx[k] for k in reversed(list(ctx.keys()))}
         runner.compilation_config.static_forward_context = ctx
         layers, q_heads, kv_heads, head_dim = runner._resolve_swapatt_layers()
-        assert layers == [
-            f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)
-        ]
+        assert layers == [f"model.layers.{idx}.self_attn.attn" for idx in range(4, 28)]
         assert (q_heads, kv_heads, head_dim) == (8, 2, 64)
 
     def test_mismatched_layer_shape_raises(self, monkeypatch):
@@ -453,7 +441,9 @@ class TestLayerResolution:
         runner.device = torch.device("cpu")
         runner.vllm_config = vllm_config
         runner.max_num_reqs = 8
-        runner.swapatt_runtime = SwapAttentionRuntime(8, SwapAttentionConfig.from_vllm_config(vllm_config))
+        runner.swapatt_runtime = SwapAttentionRuntime(
+            8, SwapAttentionConfig.from_vllm_config(vllm_config)
+        )
         runner._swapatt_pool_initialized = False
         runner.compilation_config = vllm_config.compilation_config
 
@@ -490,7 +480,8 @@ class TestPoolInitLifecycle:
         monkeypatch.setattr(mrv2.GPUModelRunner, "_resolve_swapatt_layers", resolve)
         monkeypatch.setattr(mrv2, "calculate_swapatt_pool_sizing", sizing)
         monkeypatch.setattr(
-            runner, "_validate_swapatt_memory_feasibility",
+            runner,
+            "_validate_swapatt_memory_feasibility",
             lambda sizing_: order.append("memory"),
         )
 
@@ -549,9 +540,7 @@ class TestPoolInitLifecycle:
         monkeypatch.setattr(
             mrv2,
             "validate_qwen3_06b_contract",
-            fail_or_pass(
-                "contract", lambda model_path: _fake_contract()
-            ),
+            fail_or_pass("contract", lambda model_path: _fake_contract()),
         )
         monkeypatch.setattr(
             mrv2.GPUModelRunner,
@@ -592,12 +581,12 @@ class TestPoolInitLifecycle:
 class TestMemoryFeasibility:
     def test_gpu_deficit_raised_before_any_allocation(self, monkeypatch):
         runner = _make_runner_with_swapatt(
-            "gpu_sync", monkeypatch, device=torch.device("cuda"),
+            "gpu_sync",
+            monkeypatch,
+            device=torch.device("cuda"),
             init_pool=False,
         )
-        monkeypatch.setattr(
-            torch.cuda, "mem_get_info", lambda device=None: (1000, 0)
-        )
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1000, 0))
 
         def unexpected_alloc(*args, **kwargs):
             raise AssertionError("allocator must not run before the memory gate")
@@ -611,9 +600,7 @@ class TestMemoryFeasibility:
     def test_host_deficit_raised_before_any_allocation(self, monkeypatch):
         import psutil
 
-        runner = _make_runner_with_swapatt(
-            "cpu_sync", monkeypatch, init_pool=False
-        )
+        runner = _make_runner_with_swapatt("cpu_sync", monkeypatch, init_pool=False)
 
         def tiny_memory():
             return SimpleNamespace(available=16)
@@ -715,8 +702,11 @@ class TestValidateSwapAttNewRequest:
             8, SwapAttentionConfig.from_vllm_config(vllm_config)
         )
         runner.req_states = SimpleNamespace(
-            add_request=lambda req_id=None, prompt_len=None, all_token_ids=None,
-            num_computed_tokens=None, max_tokens=None: None,
+            add_request=lambda req_id=None,
+            prompt_len=None,
+            all_token_ids=None,
+            num_computed_tokens=None,
+            max_tokens=None: None,
             req_id_to_index={"req_new": 0},
             apply_staged_writes=lambda: None,
             remove_request=lambda req_id: 0,
@@ -772,22 +762,16 @@ class TestValidateSwapAttNewRequest:
         runner = self._make_runner()
         new_req = self._base_req(sampling_params=None)
         with pytest.raises(ValueError, match="greedy output"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
         assert not runner.swapatt_runtime.has_request("req_new")
 
     def test_rejects_temperature_nonzero(self):
         from vllm import SamplingParams
 
         runner = self._make_runner()
-        new_req = self._base_req(
-            sampling_params=SamplingParams(temperature=0.7, n=1)
-        )
+        new_req = self._base_req(sampling_params=SamplingParams(temperature=0.7, n=1))
         with pytest.raises(ValueError, match="greedy output"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_rejects_n_greater_than_one(self):
         from vllm import SamplingParams
@@ -795,13 +779,9 @@ class TestValidateSwapAttNewRequest:
         runner = self._make_runner()
         # SamplingParams forbids n>1 with greedy temperature 0.0, so use a
         # non-greedy temperature that still violates the SwapAttention gate.
-        new_req = self._base_req(
-            sampling_params=SamplingParams(temperature=0.7, n=2)
-        )
+        new_req = self._base_req(sampling_params=SamplingParams(temperature=0.7, n=2))
         with pytest.raises(ValueError, match="greedy output"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_rejects_structured_output(self):
         runner = self._make_runner()
@@ -819,34 +799,26 @@ class TestValidateSwapAttNewRequest:
             prompt_embeds=None,
         )
         with pytest.raises(ValueError, match="structured output"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_rejects_lora_request(self):
         runner = self._make_runner()
         lora = MagicMock()
         new_req = self._base_req(lora_request=lora)
         with pytest.raises(ValueError, match="LoRA"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_rejects_mm_features(self):
         runner = self._make_runner()
         new_req = self._base_req(mm_features=[MagicMock()])
         with pytest.raises(ValueError, match="multimodal"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_rejects_prompt_embeds(self):
         runner = self._make_runner()
         new_req = self._base_req(prompt_embeds=torch.zeros(1, 4))
         with pytest.raises(ValueError, match="token-ID"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
 
     def test_streaming_continuation_raises_before_state_removal(self):
         """A request that already exists must fail closed; SwapAttention
@@ -858,7 +830,6 @@ class TestValidateSwapAttNewRequest:
         runner.swapatt_runtime._layer_idx = {"L0": 0}
 
         called_remove = False
-        orig_remove = runner._remove_request
 
         def tracking_remove(req_id):
             nonlocal called_remove
@@ -869,9 +840,7 @@ class TestValidateSwapAttNewRequest:
 
         new_req = self._base_req(req_id="req_stream")
         with pytest.raises(RuntimeError, match="streaming continuation"):
-            runner.add_requests(
-                SimpleNamespace(scheduled_new_reqs=[new_req])
-            )
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[new_req]))
         assert not called_remove
         assert runner.swapatt_runtime.has_request("req_stream")
 
@@ -941,6 +910,7 @@ def _phase(name: str):
     from vllm.v1.attention.backends.swap_attn.runtime import (
         SwapAttentionPhase,
     )
+
     return getattr(SwapAttentionPhase, name)
 
 
@@ -1050,9 +1020,8 @@ class TestCapacitySnapshot:
             KVCacheConfig,
             KVCacheGroupSpec,
             KVCacheTensor,
+            KVQuantMode,
         )
-
-        from vllm.v1.kv_cache_interface import KVQuantMode
 
         spec = SwapAttentionSpec(
             block_size=16,
@@ -1119,16 +1088,28 @@ class TestCapacitySnapshot:
             "l1_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
             "l1_start": torch.zeros(nlayers, cap, dtype=torch.int32),
             "l1_seq": torch.zeros(nlayers, cap, l1, dtype=torch.int64),
-            "l1_k": torch.zeros(nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
-            "l1_v": torch.zeros(nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l1_k": torch.zeros(
+                nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
+            "l1_v": torch.zeros(
+                nlayers, cap, l1, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
             "l2_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
             "l2_seq": torch.zeros(nlayers, cap, l2, dtype=torch.int64),
-            "l2_k": torch.zeros(nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
-            "l2_v": torch.zeros(nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l2_k": torch.zeros(
+                nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
+            "l2_v": torch.zeros(
+                nlayers, cap, l2, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
             "l3_fill": torch.zeros(nlayers, cap, dtype=torch.int32),
             "l3_seq": torch.zeros(nlayers, cap, l3, dtype=torch.int64),
-            "l3_k": torch.zeros(nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
-            "l3_v": torch.zeros(nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"),
+            "l3_k": torch.zeros(
+                nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
+            "l3_v": torch.zeros(
+                nlayers, cap, l3, kv_heads, head_dim, dtype=torch.float16, device="cuda"
+            ),
         }
         from vllm.v1.attention.backends.swap_attn.partial_attention import (
             KvSpan,
@@ -1201,7 +1182,11 @@ class TestCapacitySnapshot:
         runner.model_memory_usage = 500000
         runner.swapatt_runtime = None
 
-        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+        from vllm.v1.kv_cache_interface import (
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            KVCacheTensor,
+        )
 
         spec = SimpleNamespace(block_size=16, page_size_bytes=16 * 2 * 64 * 2)
         group = KVCacheGroupSpec(layer_names=["L0"], kv_cache_spec=spec)

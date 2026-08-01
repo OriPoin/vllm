@@ -2272,8 +2272,7 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
     cc = current_platform.get_device_capability()
     if cc is None or cc < (7, 5):
         raise ValueError(
-            "SwapAttention backend requires compute capability >= 7.5 "
-            "(SM75+)."
+            "SwapAttention backend requires compute capability >= 7.5 (SM75+)."
         )
 
     if vllm_config.model_config is not None:
@@ -2300,8 +2299,7 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             actual = getattr(hf_config, field, None)
             if actual != value:
                 raise ValueError(
-                    f"SwapAttention requires Qwen3-0.6B {field}={value}; "
-                    f"got {actual}"
+                    f"SwapAttention requires Qwen3-0.6B {field}={value}; got {actual}"
                 )
         # Transformers >= 5.x carries RoPE in ``rope_parameters`` (``rope_scaling``
         # is a deprecated property that aliases it); older versions use the
@@ -2325,24 +2323,17 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             )
         if float(rope_theta or 0.0) != 1_000_000.0:
             raise ValueError(
-                "SwapAttention requires rope_theta=1000000; "
-                f"got {rope_theta}"
+                f"SwapAttention requires rope_theta=1000000; got {rope_theta}"
             )
         if bool(getattr(hf_config, "attention_bias", False)):
             raise ValueError("SwapAttention requires attention_bias=False")
         if getattr(hf_config, "sliding_window", None) is not None:
-            raise ValueError(
-                "SwapAttention does not support sliding-window attention"
-            )
+            raise ValueError("SwapAttention does not support sliding-window attention")
         if vllm_config.model_config.is_multimodal_model:
-            raise ValueError(
-                "SwapAttention backend does not support multimodal models"
-            )
+            raise ValueError("SwapAttention backend does not support multimodal models")
 
     if vllm_config.lora_config is not None:
-        raise ValueError(
-            "SwapAttention backend is incompatible with LoRA."
-        )
+        raise ValueError("SwapAttention backend is incompatible with LoRA.")
 
     if vllm_config.parallel_config.tensor_parallel_size != 1:
         raise ValueError(
@@ -2374,8 +2365,7 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
 
     if vllm_config.scheduler_config.async_scheduling is not False:
         raise ValueError(
-            "SwapAttention backend requires "
-            "scheduler_config.async_scheduling=False"
+            "SwapAttention backend requires scheduler_config.async_scheduling=False"
         )
 
     if vllm_config.max_concurrent_batches != 1:
@@ -2402,14 +2392,11 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
 
     if vllm_config.speculative_config is not None:
         raise ValueError(
-            "SwapAttention backend is incompatible with "
-            "speculative decoding."
+            "SwapAttention backend is incompatible with speculative decoding."
         )
 
     if vllm_config.kv_transfer_config is not None:
-        raise ValueError(
-            "SwapAttention backend is incompatible with KV connectors."
-        )
+        raise ValueError("SwapAttention backend is incompatible with KV connectors.")
 
     kv_dtype = vllm_config.cache_config.cache_dtype
     if kv_dtype not in ("auto", "float16"):

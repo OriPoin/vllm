@@ -124,8 +124,7 @@ def validate_qwen3_06b_contract(
     weights_path = path / "model.safetensors"
     if not config_path.is_file() or not weights_path.is_file():
         raise ValueError(
-            "SwapAttention requires local Qwen3-0.6B config.json and "
-            "model.safetensors"
+            "SwapAttention requires local Qwen3-0.6B config.json and model.safetensors"
         )
     config_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
     if config_sha != EXPECTED_CONFIG_SHA256:

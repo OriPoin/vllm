@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for SwapAttention L3 exact-coverage bootstrap and commit."""
 
+import contextlib
 import threading
-
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -138,10 +138,8 @@ def _clear_forward_context():
     if hasattr(set_forward_context, "_forward_context"):
         set_forward_context._forward_context = None
     yield
-    try:
+    with contextlib.suppress(Exception):
         set_forward_context._forward_context = None
-    except Exception:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -152,9 +150,7 @@ def _clear_forward_context():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestL3Bootstrap:
     @pytest.mark.parametrize("l3_backend", ["gpu_sync", "cpu_sync"])
-    def test_bootstrap_512_rows_fills_l2_exactly_and_l3_partially(
-        self, l3_backend
-    ):
+    def test_bootstrap_512_rows_fills_l2_exactly_and_l3_partially(self, l3_backend):
         """Bootstrap 512 rows: L2 exactly full (256), L3 gets 128 rows."""
         runtime = _allocated_runtime(l3_backend=l3_backend)
         runtime.add_request("r")
@@ -167,8 +163,14 @@ class TestL3Bootstrap:
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "r", LAYER_NAME,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "r",
+            LAYER_NAME,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
 
@@ -184,9 +186,9 @@ class TestL3Bootstrap:
             pos = 256 + row
             torch.testing.assert_close(
                 l3[li, slot, row].float().cpu(),
-                kv_cache[
-                    block_ids[pos // BLOCK_SIZE], 0, pos % BLOCK_SIZE
-                ].float().cpu(),
+                kv_cache[block_ids[pos // BLOCK_SIZE], 0, pos % BLOCK_SIZE]
+                .float()
+                .cpu(),
                 atol=1e-3,
                 rtol=1e-3,
             )
@@ -205,8 +207,14 @@ class TestL3Bootstrap:
         kv_cache, block_ids = _make_paged_history(num_history)
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "r", LAYER_NAME,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "r",
+            LAYER_NAME,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
 
@@ -231,9 +239,7 @@ class TestL3Bootstrap:
         # The displaced row (absolute 384, the oldest L1 row) now lives at
         # the end of L3.
         l3_k = runtime._pools["l3_k"][li, slot]
-        torch.testing.assert_close(
-            l3_k[128].float().cpu(), expected.float().cpu()
-        )
+        torch.testing.assert_close(l3_k[128].float().cpu(), expected.float().cpu())
 
     def test_cpu_commit_moves_only_displaced_row_through_scratch(self):
         """CPU sync commit crosses the fixed scratch exactly once (one
@@ -248,8 +254,14 @@ class TestL3Bootstrap:
         kv_cache, block_ids = _make_paged_history(num_history)
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "r", LAYER_NAME,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "r",
+            LAYER_NAME,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
 
@@ -260,9 +272,7 @@ class TestL3Bootstrap:
 
         def tracking_copy(ring_k, ring_v, scratch_k, scratch_v, physical_row):
             calls.append(int(physical_row))
-            return real_copy(
-                ring_k, ring_v, scratch_k, scratch_v, physical_row
-            )
+            return real_copy(ring_k, ring_v, scratch_k, scratch_v, physical_row)
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
@@ -294,12 +304,18 @@ class TestL3Bootstrap:
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
         with pytest.raises(
-            RuntimeError, match="bounded retention is not implemented until "
-            "Subproject B"
+            RuntimeError,
+            match="bounded retention is not implemented until Subproject B",
         ):
             impl._bootstrap_sync_exact_coverage(
-                runtime, state, "r", LAYER_NAME,
-                kv_cache, block_table, num_history, BLOCK_SIZE,
+                runtime,
+                state,
+                "r",
+                LAYER_NAME,
+                kv_cache,
+                block_table,
+                num_history,
+                BLOCK_SIZE,
             )
         torch.cuda.synchronize()
         assert runtime.get_l1_fill("r", LAYER_NAME) == 0
@@ -314,9 +330,7 @@ class TestL3Bootstrap:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestL3DecodePath:
-    def test_full_policy_decode_uses_exact_split_and_updates_tiers(
-        self, monkeypatch
-    ):
+    def test_full_policy_decode_uses_exact_split_and_updates_tiers(self, monkeypatch):
         from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
 
         def sentinel_parent(
@@ -336,15 +350,11 @@ class TestL3DecodePath:
 
         monkeypatch.setattr(TritonAttentionImpl, "forward", sentinel_parent)
 
-        runtime = _allocated_runtime(
-            l1_budget=4, l2_budget=8, l3_budget=12
-        )
+        runtime = _allocated_runtime(l1_budget=4, l2_budget=8, l3_budget=12)
         runtime.add_request("req_0")
         runtime.set_phase("req_0", SwapAttentionPhase.READY)
         impl = _make_impl()
-        impl._swapatt_config = _make_config(
-            l1_budget=4, l2_budget=8, l3_budget=12
-        )
+        impl._swapatt_config = _make_config(l1_budget=4, l2_budget=8, l3_budget=12)
 
         num_history = 20
         kv_cache, block_ids = _make_paged_history(num_history)
@@ -401,14 +411,8 @@ class TestL3DecodePath:
 def _close_created_runtimes():
     yield
     for runtime in list(_CREATED_RUNTIMES):
-        try:
+        with contextlib.suppress(Exception):
             runtime.close()
-        except Exception:
-            pass
     _CREATED_RUNTIMES.clear()
-    alive = [
-        t
-        for t in threading.enumerate()
-        if t.name.startswith("swapatt-cpu-l3-")
-    ]
+    alive = [t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")]
     assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"

@@ -111,9 +111,9 @@ class TestValidator:
         model_path = Path(__file__).resolve().parents[5] / "Model" / "Qwen3-0.6B"
         weights_path = model_path / "model.safetensors"
         config_path = model_path / "config.json"
-        if (
-            not weights_path.is_file() or not config_path.is_file()
-        ) and os.environ.get("SWAPATT_REQUIRED_TARGET") != "1":
+        if (not weights_path.is_file() or not config_path.is_file()) and os.environ.get(
+            "SWAPATT_REQUIRED_TARGET"
+        ) != "1":
             pytest.skip("SwapAttention model unavailable")
 
         assert config_path.is_file(), "config.json missing"

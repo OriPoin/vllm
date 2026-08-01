@@ -49,6 +49,24 @@ from vllm.tasks import SupportedTask
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.swap_attn.config import (
+    SwapAttentionConfig,
+    parse_qwen_layer_index,
+    select_active_layer_names,
+)
+from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+    resolve_cpu_topology,
+)
+from vllm.v1.attention.backends.swap_attn.model_contract import (
+    validate_qwen3_06b_contract,
+)
+from vllm.v1.attention.backends.swap_attn.runtime import (
+    SwapAttentionBatchContext,
+    SwapAttentionPoolSizing,
+    SwapAttentionRuntime,
+    calculate_swapatt_pool_sizing,
+)
 from vllm.v1.core.sched.output import GrammarOutput, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -114,25 +132,6 @@ from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import KVBlockZeroer
-
-from vllm.v1.attention.backends.swap_attn.config import (
-    SwapAttentionConfig,
-    parse_qwen_layer_index,
-    select_active_layer_names,
-)
-from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
-    resolve_cpu_topology,
-)
-from vllm.v1.attention.backends.swap_attn.model_contract import (
-    validate_qwen3_06b_contract,
-)
-from vllm.v1.attention.backends.swap_attn.runtime import (
-    SwapAttentionBatchContext,
-    SwapAttentionPoolSizing,
-    SwapAttentionRuntime,
-    calculate_swapatt_pool_sizing,
-)
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 logger = init_logger(__name__)
 
@@ -683,10 +682,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self) -> None:
-        if (
-            self.swapatt_runtime is not None
-            and not self._swapatt_pool_initialized
-        ):
+        if self.swapatt_runtime is not None and not self._swapatt_pool_initialized:
             self._init_swapatt_pool()
 
         hidden_states, sample_hidden_states = self._dummy_run(
@@ -715,12 +711,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
 
         try:
-            contract = validate_qwen3_06b_contract(
-                self.vllm_config.model_config.model
-            )
-            active_layers, q_heads, kv_heads, head_dim = (
-                self._resolve_swapatt_layers()
-            )
+            contract = validate_qwen3_06b_contract(self.vllm_config.model_config.model)
+            active_layers, q_heads, kv_heads, head_dim = self._resolve_swapatt_layers()
             sizing = calculate_swapatt_pool_sizing(
                 config=swap_config,
                 active_layer_count=len(active_layers),
@@ -733,9 +725,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._validate_swapatt_memory_feasibility(sizing)
             topology = None
             if swap_config.uses_cpu_l3:
-                topology = resolve_cpu_topology(
-                    self.device, swap_config.l3_cpu_threads
-                )
+                topology = resolve_cpu_topology(self.device, swap_config.l3_cpu_threads)
                 saved_threads = torch.get_num_threads()
                 self.swapatt_runtime.save_torch_threads(saved_threads)
                 torch.set_num_threads(1)
@@ -765,9 +755,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
 
         swap_config = SwapAttentionConfig.from_vllm_config(self.vllm_config)
-        layer_names = list(
-            self.compilation_config.static_forward_context.keys()
-        )
+        layer_names = list(self.compilation_config.static_forward_context.keys())
         num_hidden_layers = self.vllm_config.model_config.get_num_layers(
             self.vllm_config.parallel_config
         )
@@ -815,9 +803,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 f"missing={sorted(missing)}, extra={sorted(extra)}"
             )
 
-        first_layer = self.compilation_config.static_forward_context[
-            active_layers[0]
-        ]
+        first_layer = self.compilation_config.static_forward_context[active_layers[0]]
         q_heads = first_layer.num_heads
         kv_heads = first_layer.num_kv_heads
         head_dim = first_layer.head_size
@@ -850,21 +836,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 total_bytes, free_bytes = torch.cuda.mem_get_info(self.device)
             except Exception as exc:
                 raise RuntimeError(
-                    "SwapAttention: failed to query GPU memory: "
-                    f"{exc}"
+                    f"SwapAttention: failed to query GPU memory: {exc}"
                 ) from exc
             utilization = getattr(
                 self.vllm_config.cache_config,
                 "gpu_memory_utilization",
                 0.9,
             )
-            allowance = int(total_bytes * utilization) - (
-                total_bytes - free_bytes
-            )
-            gpu_need = (
-                sizing.gpu_compact_pool_bytes
-                + sizing.target_workspace_bytes
-            )
+            allowance = int(total_bytes * utilization) - (total_bytes - free_bytes)
+            gpu_need = sizing.gpu_compact_pool_bytes + sizing.target_workspace_bytes
             if gpu_need > allowance:
                 deficits.append(
                     f"GPU needs {gpu_need} bytes but only {allowance} "
@@ -1005,9 +985,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
-    def _validate_swapatt_new_request(
-        self, new_req_data: NewRequestData
-    ) -> None:
+    def _validate_swapatt_new_request(self, new_req_data: NewRequestData) -> None:
         """Reject SwapAttention-incompatible new requests before any state
         removal, slot allocation, sampler insertion, or staged write."""
         # Kernel warmup requests (vllm/v1/worker/gpu/warmup.py) exercise all
@@ -1096,9 +1074,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
             overwrite_block_ids = (
-                block_ids_to_overwrite[i]
-                if i < len(block_ids_to_overwrite)
-                else None
+                block_ids_to_overwrite[i] if i < len(block_ids_to_overwrite) else None
             )
             if overwrite_block_ids is not None:
                 self.block_tables.append_block_ids(
@@ -1854,13 +1830,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         groups: list[dict[str, object]] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            groups.append({
-                "kind": get_kv_cache_spec_kind(group.kv_cache_spec).value,
-                "spec_class": group.kv_cache_spec.__class__.__name__,
-                "block_size": group.kv_cache_spec.block_size,
-                "page_size_bytes": group.kv_cache_spec.page_size_bytes,
-                "layer_count": len(group.layer_names),
-            })
+            groups.append(
+                {
+                    "kind": get_kv_cache_spec_kind(group.kv_cache_spec).value,
+                    "spec_class": group.kv_cache_spec.__class__.__name__,
+                    "block_size": group.kv_cache_spec.block_size,
+                    "page_size_bytes": group.kv_cache_spec.page_size_bytes,
+                    "layer_count": len(group.layer_names),
+                }
+            )
         return groups
 
     def get_swap_attention_capacity_snapshot(
@@ -1874,21 +1852,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return {
             "model_memory_bytes": int(self.model_memory_usage),
             "paged_kv_tensor_bytes": int(
-                sum(
-                    tensor.size
-                    for tensor in self.kv_cache_config.kv_cache_tensors
-                )
+                sum(tensor.size for tensor in self.kv_cache_config.kv_cache_tensors)
             ),
             "paged_kv_blocks": int(self.kv_cache_config.num_blocks),
             "compact_gpu_bytes": int(
-                runtime["gpu_compact_pool_bytes"]
-                if runtime is not None
-                else 0
+                runtime["gpu_compact_pool_bytes"] if runtime is not None else 0
             ),
             "compact_cpu_pinned_bytes": int(
-                runtime["cpu_pinned_pool_bytes"]
-                if runtime is not None
-                else 0
+                runtime["cpu_pinned_pool_bytes"] if runtime is not None else 0
             ),
             "torch_allocated_bytes": int(
                 torch.cuda.memory_allocated(self.device)

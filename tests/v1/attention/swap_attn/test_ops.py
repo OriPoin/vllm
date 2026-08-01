@@ -109,7 +109,9 @@ def test_copy_paged_range_gqa_shape():
 def test_copy_paged_range_leaves_other_dest_rows_untouched():
     kv_cache = _make_paged_cache(4).cuda()
     block_table = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device="cuda")
-    dest_k = torch.full((8, KV_HEADS, HEAD_DIM), 7.0, dtype=torch.float16, device="cuda")
+    dest_k = torch.full(
+        (8, KV_HEADS, HEAD_DIM), 7.0, dtype=torch.float16, device="cuda"
+    )
     dest_v = torch.full_like(dest_k, 9.0)
     copy_paged_range_to_gpu(kv_cache, block_table, 0, 4, dest_k, dest_v)
     ref_k, ref_v = _reference_gather(kv_cache, block_table, 0, 4)

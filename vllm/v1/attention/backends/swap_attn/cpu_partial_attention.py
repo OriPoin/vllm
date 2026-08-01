@@ -71,32 +71,23 @@ def resolve_cpu_topology(
     The resolver initially reports ``affinity_pinned=False``; the pool updates
     its topology with the aggregate worker pinning result after startup.
     """
-    device = torch.device(device) if not isinstance(device, torch.device) \
-        else device
+    device = torch.device(device) if not isinstance(device, torch.device) else device
     warnings: list[str] = []
     fallback_kind: Literal["none", "physical_core", "logical_cpu"] = "none"
 
-    if (
-        gpu_pci_bus_id is None
-        and gpu_numa_node is None
-        and device.type == "cuda"
-    ):
+    if gpu_pci_bus_id is None and gpu_numa_node is None and device.type == "cuda":
         try:
             bus_ids = current_platform.get_all_gpu_pci_bus_ids()
             gpu_pci_bus_id = bus_ids.get(device.index or 0)
         except Exception as exc:
             warnings.append(f"failed to resolve GPU PCI bus ID: {exc}")
         try:
-            gpu_numa_node = current_platform.get_device_numa_node(
-                device.index or 0
-            )
+            gpu_numa_node = current_platform.get_device_numa_node(device.index or 0)
         except Exception as exc:
             warnings.append(f"failed to resolve GPU NUMA node: {exc}")
 
     if requested_threads < 0:
-        raise ValueError(
-            f"requested_threads must be >= 0, got {requested_threads}"
-        )
+        raise ValueError(f"requested_threads must be >= 0, got {requested_threads}")
 
     cpus = get_allowed_cpu_list()
     if not cpus:
@@ -105,14 +96,11 @@ def resolve_cpu_topology(
     if any(cpu.physical_core < 0 for cpu in cpus):
         fallback_kind = "logical_cpu"
         warnings.append(
-            "CPU physical-core mapping unavailable; selecting logical CPUs "
-            "directly"
+            "CPU physical-core mapping unavailable; selecting logical CPUs directly"
         )
         node_cpus = [cpu.id for cpu in cpus]
         if gpu_numa_node is not None:
-            node_cpus = [
-                cpu.id for cpu in cpus if cpu.numa_node == gpu_numa_node
-            ]
+            node_cpus = [cpu.id for cpu in cpus if cpu.numa_node == gpu_numa_node]
             if not node_cpus:
                 warnings.append(
                     f"no allowed CPUs on GPU NUMA node {gpu_numa_node}; "
@@ -121,8 +109,7 @@ def resolve_cpu_topology(
                 node_cpus = [cpu.id for cpu in cpus]
         else:
             warnings.append(
-                "GPU NUMA node unknown; selecting logical CPUs across all "
-                "NUMA nodes"
+                "GPU NUMA node unknown; selecting logical CPUs across all NUMA nodes"
             )
         candidates = sorted(node_cpus)
     else:
@@ -239,7 +226,7 @@ def _zero_storage_bytes(
         high = min(stop, offset + nbytes)
         if low < high:
             flat = tensor.view(torch.uint8).reshape(-1)
-            flat[low - offset:high - offset].zero_()
+            flat[low - offset : high - offset].zero_()
         offset += nbytes
         if offset >= stop:
             break
@@ -276,9 +263,7 @@ class CpuPartialAttentionPool:
         if n_workers < 1:
             raise ValueError("resolved CPU list must not be empty")
         if topology.resolved_threads != n_workers:
-            raise ValueError(
-                "resolved_threads must match resolved_cpu_ids length"
-            )
+            raise ValueError("resolved_threads must match resolved_cpu_ids length")
         if q_heads < 1 or kv_heads < 1 or head_dim < 1:
             raise ValueError("q_heads, kv_heads, and head_dim must be >= 1")
 
@@ -353,9 +338,7 @@ class CpuPartialAttentionPool:
         return self._topology
 
     @staticmethod
-    def _static_partition(
-        work_count: int, n_workers: int
-    ) -> tuple[range, ...]:
+    def _static_partition(work_count: int, n_workers: int) -> tuple[range, ...]:
         base, remainder = divmod(work_count, n_workers)
         ranges: list[range] = []
         start = 0
@@ -382,13 +365,10 @@ class CpuPartialAttentionPool:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
             if rows < 1 or rows > self._max_rows:
-                raise ValueError(
-                    f"rows must be in [1, {self._max_rows}], got {rows}"
-                )
+                raise ValueError(f"rows must be in [1, {self._max_rows}], got {rows}")
             if self._held_lease is not None:
                 raise RuntimeError(
-                    "workspace already leased: "
-                    f"rows={self._held_lease.rows}"
+                    f"workspace already leased: rows={self._held_lease.rows}"
                 )
             lease = self._leases[rows]
             self._held_lease = lease
@@ -480,9 +460,7 @@ class CpuPartialAttentionPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
-            total = sum(
-                tensor.untyped_storage().nbytes() for tensor in tensors
-            )
+            total = sum(tensor.untyped_storage().nbytes() for tensor in tensors)
             pages_total = (total + _PAGE_SIZE - 1) // _PAGE_SIZE
             base, remainder = divmod(pages_total, self._n_workers)
             ranges: list[tuple[int, int]] = []
@@ -582,9 +560,7 @@ class CpuPartialAttentionPool:
             self._cond.notify_all()
         while True:
             with self._cond:
-                while (
-                    job.generation == job.done_generation and not self._closed
-                ):
+                while job.generation == job.done_generation and not self._closed:
                     self._cond.wait()
                 if self._closed:
                     return

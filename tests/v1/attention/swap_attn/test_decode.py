@@ -8,9 +8,9 @@ exclusion against active paged history, exact-coverage bootstrap, circular L1
 ordering, sync tier commit displacement, and the compact-only native skip.
 """
 
-from unittest.mock import MagicMock
-
+import contextlib
 import threading
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -219,10 +219,8 @@ def _run_forward(
             attn_metadata=attn_metadata,
             output=output,
         )
-    try:
+    with contextlib.suppress(RuntimeError):
         runtime.finish_step()
-    except RuntimeError:
-        pass
 
 
 @pytest.fixture(autouse=True)
@@ -230,10 +228,8 @@ def _clear_forward_context():
     if hasattr(set_forward_context, "_forward_context"):
         set_forward_context._forward_context = None
     yield
-    try:
+    with contextlib.suppress(Exception):
         set_forward_context._forward_context = None
-    except Exception:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -251,14 +247,10 @@ class TestDisjointSegments:
         impl = _make_impl(l3_backend=l3_backend)
         return runtime, state, impl
 
-    def test_compact_output_counts_only_tiers_and_current_row(
-        self, monkeypatch
-    ):
+    def test_compact_output_counts_only_tiers_and_current_row(self, monkeypatch):
         """Active paged history values must never leak into compact output."""
         # Budgets leave L1 room for the commit of the current row.
-        runtime = _allocated_runtime(
-            l1_budget=8, l2_budget=16, l3_budget=24
-        )
+        runtime = _allocated_runtime(l1_budget=8, l2_budget=16, l3_budget=24)
         runtime.add_request("req_0")
         runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("req_0", LAYER_NAME)
@@ -348,9 +340,7 @@ class TestDisjointSegments:
         logits = torch.einsum("qhd,thd->qht", query.float(), uk) * SCALE
         weights = torch.softmax(logits, dim=-1)
         oracle = torch.einsum("qht,thd->qhd", weights, uv)[0]
-        torch.testing.assert_close(
-            output[0], oracle.half(), atol=2e-3, rtol=2e-3
-        )
+        torch.testing.assert_close(output[0], oracle.half(), atol=2e-3, rtol=2e-3)
 
     def test_inactive_layer_keeps_parent_sentinel(self, monkeypatch):
         inactive_name = "model.layers.2.self_attn.attn"
@@ -425,8 +415,14 @@ class TestDisjointSegments:
         value = torch.randn(1, KV_HEADS, HEAD_DIM, device="cuda").half()
         output = torch.zeros(1, Q_HEADS, HEAD_DIM, device="cuda").half()
         impl._target_partial_attention(
-            runtime, state, "req_0", layer,
-            query, key, value, output,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            query,
+            key,
+            value,
+            output,
         )
         torch.cuda.synchronize()
         after = (
@@ -438,9 +434,7 @@ class TestDisjointSegments:
         assert after == before
 
     @pytest.mark.parametrize("l3_backend", ["gpu_sync", "cpu_sync"])
-    def test_commit_displaces_oldest_l1_into_l3_when_l2_full(
-        self, l3_backend
-    ):
+    def test_commit_displaces_oldest_l1_into_l3_when_l2_full(self, l3_backend):
         """Bootstrap 512 rows (l1=128, l2=256, l3=512), then commit one row."""
         runtime = _allocated_runtime(
             l3_backend=l3_backend,
@@ -454,14 +448,18 @@ class TestDisjointSegments:
         impl = _make_impl(l3_backend=l3_backend)
 
         num_history = 512
-        kv_cache, block_ids = _make_kv_cache_and_blocks(
-            200, num_history
-        )
+        kv_cache, block_ids = _make_kv_cache_and_blocks(200, num_history)
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "req_0", layer,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
         assert runtime.get_l1_fill("req_0", layer) == 128
@@ -522,21 +520,23 @@ class TestDisjointSegments:
         output = torch.zeros(1, Q_HEADS, HEAD_DIM, device="cuda").half()
 
         impl._target_partial_attention(
-            runtime, state, "req_0", layer,
-            query, key, value, output,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            query,
+            key,
+            value,
+            output,
         )
         torch.cuda.synchronize()
 
         # Oracle over absolute-ordered L1 + current block.
         def repeat_gqa(x, groups):
-            mapping = (
-                torch.arange(x.shape[1] * groups, device=x.device) // groups
-            )
+            mapping = torch.arange(x.shape[1] * groups, device=x.device) // groups
             return x.index_select(1, mapping)
 
-        logical_k = torch.stack(
-            [l1_k[(2 + r) % 4] for r in range(4)]
-        ).float()
+        logical_k = torch.stack([l1_k[(2 + r) % 4] for r in range(4)]).float()
         logical_v = torch.stack(
             [runtime._pools["l1_v"][li, slot][(2 + r) % 4] for r in range(4)]
         ).float()
@@ -549,9 +549,7 @@ class TestDisjointSegments:
         logits = torch.einsum("hd,thd->ht", query[0].float(), union_k) * SCALE
         weights = torch.softmax(logits, dim=-1)
         oracle = torch.einsum("ht,thd->hd", weights, union_v)
-        torch.testing.assert_close(
-            output[0], oracle.half(), atol=2e-3, rtol=2e-3
-        )
+        torch.testing.assert_close(output[0], oracle.half(), atol=2e-3, rtol=2e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -581,8 +579,14 @@ class TestBootstrapExactCoverage:
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "req_0", layer,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
 
@@ -611,9 +615,7 @@ class TestBootstrapExactCoverage:
             pass  # row identity is covered by sequence uniqueness + copy tests
 
     def test_bootstrap_897_rows_fails_bounded_retention(self):
-        runtime = _allocated_runtime(
-            l1_budget=128, l2_budget=256, l3_budget=512
-        )
+        runtime = _allocated_runtime(l1_budget=128, l2_budget=256, l3_budget=512)
         runtime.add_request("req_0")
         runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("req_0", layer := LAYER_NAME)
@@ -623,11 +625,19 @@ class TestBootstrapExactCoverage:
         kv_cache, block_ids = _make_kv_cache_and_blocks(300, num_history)
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
-        with pytest.raises(RuntimeError, match="bounded retention is not "
-                             "implemented until Subproject B"):
+        with pytest.raises(
+            RuntimeError,
+            match="bounded retention is not implemented until Subproject B",
+        ):
             impl._bootstrap_sync_exact_coverage(
-                runtime, state, "req_0", layer,
-                kv_cache, block_table, num_history, BLOCK_SIZE,
+                runtime,
+                state,
+                "req_0",
+                layer,
+                kv_cache,
+                block_table,
+                num_history,
+                BLOCK_SIZE,
             )
         torch.cuda.synchronize()
         assert runtime.get_l1_fill("req_0", layer) == 0
@@ -637,9 +647,7 @@ class TestBootstrapExactCoverage:
 
     def test_bootstrap_never_uses_scoring_or_gather(self, monkeypatch):
         """torch.cat and torch.topk must never run during bootstrap."""
-        runtime = _allocated_runtime(
-            l1_budget=128, l2_budget=256, l3_budget=512
-        )
+        runtime = _allocated_runtime(l1_budget=128, l2_budget=256, l3_budget=512)
         runtime.add_request("req_0")
         runtime.set_phase("req_0", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("req_0", layer := LAYER_NAME)
@@ -654,8 +662,14 @@ class TestBootstrapExactCoverage:
         monkeypatch.setattr(torch, "cat", boom)
         monkeypatch.setattr(torch, "topk", boom)
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "req_0", layer,
-            kv_cache, block_table, 256, BLOCK_SIZE,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            kv_cache,
+            block_table,
+            256,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
         assert runtime.get_l1_fill("req_0", layer) == 128
@@ -687,9 +701,7 @@ class TestBootstrapExactCoverage:
 
         def tracking_copy(kv_cache, block_table, start, count, dest_k, dest_v):
             calls.append((int(start), int(count)))
-            return real_copy(
-                kv_cache, block_table, start, count, dest_k, dest_v
-            )
+            return real_copy(kv_cache, block_table, start, count, dest_k, dest_v)
 
         monkeypatch_setattr = pytest.MonkeyPatch()
         monkeypatch_setattr.setattr(
@@ -697,8 +709,14 @@ class TestBootstrapExactCoverage:
         )
         try:
             impl._bootstrap_sync_exact_coverage(
-                runtime, state, "req_0", layer,
-                kv_cache, block_table, num_history, BLOCK_SIZE,
+                runtime,
+                state,
+                "req_0",
+                layer,
+                kv_cache,
+                block_table,
+                num_history,
+                BLOCK_SIZE,
             )
             torch.cuda.synchronize()
         finally:
@@ -711,7 +729,6 @@ class TestBootstrapExactCoverage:
         assert len(multi_row) == 1 and multi_row[0] == (16, 4)
 
         slot, li = runtime._resolve("req_0", layer)
-        canonical_l2 = runtime._pools["cpu_l2_k"][li, slot]
         canonical_l3 = runtime._pools["l3_k"][li, slot]
         # Canonical L3 is pinned CPU and equals the paged rows.
         for pos in range(8, 16):
@@ -739,8 +756,14 @@ class TestBootstrapExactCoverage:
         block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
 
         impl._bootstrap_sync_exact_coverage(
-            runtime, state, "req_0", layer,
-            kv_cache, block_table, num_history, BLOCK_SIZE,
+            runtime,
+            state,
+            "req_0",
+            layer,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
         )
         torch.cuda.synchronize()
 
@@ -886,9 +909,7 @@ class TestCompactOnlySkipsNative:
             kv_cache[block_id, 0, offset] = key[0]
             kv_cache[block_id, 1, offset] = value[0]
 
-        monkeypatch.setattr(
-            SwapAttentionImpl, "do_kv_cache_update", tracking_kv_update
-        )
+        monkeypatch.setattr(SwapAttentionImpl, "do_kv_cache_update", tracking_kv_update)
 
         slot, li = runtime._resolve("req_0", layer := LAYER_NAME)
         for pool_name, count in (("l1_k", 4), ("l2_k", 8)):
@@ -926,9 +947,7 @@ class TestCompactOnlySkipsNative:
         attn_metadata.use_cascade = False
 
         vllm_config = MagicMock()
-        vllm_config.compilation_config.static_forward_context = {
-            layer: outer
-        }
+        vllm_config.compilation_config.static_forward_context = {layer: outer}
         q_start_list = [0, 1]
         batch_ctx = SwapAttentionBatchContext(
             req_ids=("req_0",),
@@ -963,14 +982,8 @@ class TestCompactOnlySkipsNative:
 def _close_created_runtimes():
     yield
     for runtime in list(_CREATED_RUNTIMES):
-        try:
+        with contextlib.suppress(Exception):
             runtime.close()
-        except Exception:
-            pass
     _CREATED_RUNTIMES.clear()
-    alive = [
-        t
-        for t in threading.enumerate()
-        if t.name.startswith("swapatt-cpu-l3-")
-    ]
+    alive = [t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")]
     assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"

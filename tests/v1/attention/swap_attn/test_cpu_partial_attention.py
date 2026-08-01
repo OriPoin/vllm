@@ -48,7 +48,8 @@ def _head_oracle(query, keys, values, groups, scale):
                     torch.dot(
                         query[row, q_head].float(),
                         keys[token, kv_head].float(),
-                    ) * scale
+                    )
+                    * scale
                 )
             stacked = torch.stack(logits)
             weights = torch.softmax(stacked, dim=0)
@@ -79,9 +80,7 @@ def test_cpu_partial_matches_independent_fp32_oracle(rows, l3_fill):
         lse,
         range(rows * 16),
     )
-    expected_output, expected_lse = _head_oracle(
-        query, keys, values, 2, 128**-0.5
-    )
+    expected_output, expected_lse = _head_oracle(query, keys, values, 2, 128**-0.5)
     torch.testing.assert_close(output, expected_output, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(lse, expected_lse, atol=1e-5, rtol=1e-5)
 
@@ -96,13 +95,27 @@ def test_static_shards_equal_single_range():
     shard_o = torch.empty_like(single_o)
     shard_lse = torch.empty_like(single_lse)
     cpu_partial_attention(
-        query, keys, values, keys.shape[0], 2, 128**-0.5,
-        single_o, single_lse, range(64),
+        query,
+        keys,
+        values,
+        keys.shape[0],
+        2,
+        128**-0.5,
+        single_o,
+        single_lse,
+        range(64),
     )
     for start, end in ((0, 11), (11, 31), (31, 50), (50, 64)):
         cpu_partial_attention(
-            query, keys, values, keys.shape[0], 2, 128**-0.5,
-            shard_o, shard_lse, range(start, end),
+            query,
+            keys,
+            values,
+            keys.shape[0],
+            2,
+            128**-0.5,
+            shard_o,
+            shard_lse,
+            range(start, end),
         )
     assert torch.equal(shard_o, single_o)
     assert torch.equal(shard_lse, single_lse)
@@ -135,8 +148,16 @@ def test_cpu_partial_zero_fill_native_sentinel():
     output = torch.full((1, 16, 128), 7.0, dtype=torch.float32)
     lse = torch.full((16, 1), 7.0, dtype=torch.float32)
     _NATIVE_OP(
-        query, keys, values, output, lse,
-        0, 128**-0.5, 2, 0, 16,
+        query,
+        keys,
+        values,
+        output,
+        lse,
+        0,
+        128**-0.5,
+        2,
+        0,
+        16,
     )
     assert torch.equal(output, torch.zeros_like(output))
     assert torch.isneginf(lse).all()
@@ -150,8 +171,15 @@ def test_cpu_partial_threaded_disjoint_ranges():
     single_o = torch.empty(4, 16, 128, dtype=torch.float32)
     single_lse = torch.empty(16, 4, dtype=torch.float32)
     cpu_partial_attention(
-        query, keys, values, keys.shape[0], 2, 128**-0.5,
-        single_o, single_lse, range(64),
+        query,
+        keys,
+        values,
+        keys.shape[0],
+        2,
+        128**-0.5,
+        single_o,
+        single_lse,
+        range(64),
     )
     shard_o = torch.empty_like(single_o)
     shard_lse = torch.empty_like(single_lse)
@@ -204,17 +232,12 @@ def test_cpu_partial_producer_avoids_allocating_ops():
                 and func.value.id == "torch"
             )
             if torch_called:
-                raise AssertionError(
-                    f"cpu_partial_attention() calls torch.{func.attr}"
-                )
+                raise AssertionError(f"cpu_partial_attention() calls torch.{func.attr}")
 
 
 def test_cpu_partial_native_kernel_avoids_forbidden_constructs():
     root = Path(__file__).resolve().parents[4]
-    kernel = (
-        root / "csrc/libtorch_stable/attention/"
-        "swapatt_cpu_partial_attention.cpp"
-    )
+    kernel = root / "csrc/libtorch_stable/attention/swapatt_cpu_partial_attention.cpp"
     text = kernel.read_text(encoding="utf-8")
     banned = (
         "std::vector",
@@ -252,9 +275,7 @@ def _cpus():
 
 
 def test_auto_selects_one_sibling_per_gpu_local_core(monkeypatch):
-    monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     topology = resolve_cpu_topology(
         torch.device("cuda:0"),
         requested_threads=0,
@@ -268,9 +289,7 @@ def test_auto_selects_one_sibling_per_gpu_local_core(monkeypatch):
 
 
 def test_explicit_count_rejects_remote_or_smt_overflow(monkeypatch):
-    monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     with pytest.raises(ValueError, match="eligible physical-core count 2"):
         resolve_cpu_topology(
             torch.device("cuda:0"),
@@ -281,9 +300,7 @@ def test_explicit_count_rejects_remote_or_smt_overflow(monkeypatch):
 
 
 def test_missing_gpu_numa_uses_physical_core_fallback(monkeypatch):
-    monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     topology = resolve_cpu_topology(
         torch.device("cuda:0"),
         requested_threads=0,
@@ -296,9 +313,7 @@ def test_missing_gpu_numa_uses_physical_core_fallback(monkeypatch):
 
 
 def test_explicit_count_selects_lowest_local_siblings(monkeypatch):
-    monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     topology = resolve_cpu_topology(
         torch.device("cuda:0"),
         requested_threads=2,
@@ -311,16 +326,13 @@ def test_explicit_count_selects_lowest_local_siblings(monkeypatch):
 
 
 def test_platform_resolution_used_when_not_injected(monkeypatch):
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
-    monkeypatch.setattr(
-        current_platform, "get_all_gpu_pci_bus_ids",
+        current_platform,
+        "get_all_gpu_pci_bus_ids",
         lambda: {0: "0000:41:00.0"},
     )
-    monkeypatch.setattr(
-        current_platform, "get_device_numa_node", lambda device_id=0: 1
-    )
+    monkeypatch.setattr(current_platform, "get_device_numa_node", lambda device_id=0: 1)
     topology = resolve_cpu_topology(torch.device("cuda:0"), requested_threads=0)
     assert topology.gpu_pci_bus_id == "0000:41:00.0"
     assert topology.gpu_numa_node == 1
@@ -349,9 +361,7 @@ def test_unusable_physical_core_info_uses_logical_cpu_fallback(monkeypatch):
 
 
 def test_negative_requested_threads_rejected(monkeypatch):
-    monkeypatch.setattr(
-        f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus
-    )
+    monkeypatch.setattr(f"{cpa_module.__name__}.get_allowed_cpu_list", _cpus)
     with pytest.raises(ValueError, match="requested_threads"):
         resolve_cpu_topology(
             torch.device("cuda:0"),
@@ -374,12 +384,12 @@ def test_cpu_topology_is_frozen():
 _PAGE_SIZE = 4096
 
 
-def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS,
-          affinity_calls=None):
+def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS, affinity_calls=None):
     if affinity_calls is None:
         affinity_calls = []
     monkeypatch.setattr(
-        os, "sched_setaffinity",
+        os,
+        "sched_setaffinity",
         lambda pid, cpus: affinity_calls.append(
             (threading.current_thread().name, tuple(cpus))
         ),
@@ -395,7 +405,10 @@ def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS,
         fallback_kind="none",
     )
     return CpuPartialAttentionPool(
-        topology, max_target_rows=max_rows, q_heads=16, kv_heads=8,
+        topology,
+        max_target_rows=max_rows,
+        q_heads=16,
+        kv_heads=8,
         head_dim=128,
     )
 
@@ -403,7 +416,8 @@ def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS,
 def test_pool_assigns_one_static_shard_per_worker(monkeypatch):
     affinity_calls = []
     monkeypatch.setattr(
-        os, "sched_setaffinity",
+        os,
+        "sched_setaffinity",
         lambda pid, cpus: affinity_calls.append((pid, tuple(cpus))),
     )
     topology = CpuTopology(
@@ -417,19 +431,20 @@ def test_pool_assigns_one_static_shard_per_worker(monkeypatch):
         fallback_kind="none",
     )
     pool = CpuPartialAttentionPool(
-        topology, max_target_rows=MAX_TARGET_ROWS, q_heads=16,
-        kv_heads=8, head_dim=128,
+        topology,
+        max_target_rows=MAX_TARGET_ROWS,
+        q_heads=16,
+        kv_heads=8,
+        head_dim=128,
     )
     try:
         ranges = pool.partition_work(80)
-        assert ranges == (range(0, 20), range(20, 40),
-                          range(40, 60), range(60, 80))
+        assert ranges == (range(0, 20), range(20, 40), range(40, 60), range(60, 80))
         assert {call[1] for call in affinity_calls} == {(2,), (3,), (4,), (5,)}
     finally:
         pool.close()
         pool.close()
-    assert not any(t.name.startswith("swapatt-cpu-l3-")
-                   for t in threading.enumerate())
+    assert not any(t.name.startswith("swapatt-cpu-l3-") for t in threading.enumerate())
 
 
 def test_pool_allocate_pinned_runs_on_worker_zero_after_affinity(monkeypatch):
@@ -451,7 +466,8 @@ def test_pool_allocate_pinned_runs_on_worker_zero_after_affinity(monkeypatch):
         assert alloc_events == ["swapatt-cpu-l3-0"]
         assert ("swapatt-cpu-l3-0", (2,)) in affinity_events
         worker_zero_affinity = next(
-            i for i, (name, _cpus) in enumerate(affinity_events)
+            i
+            for i, (name, _cpus) in enumerate(affinity_events)
             if name == "swapatt-cpu-l3-0"
         )
         assert worker_zero_affinity < len(affinity_events)
@@ -473,12 +489,12 @@ def test_pool_first_touch_zeroes_on_worker_threads_page_aligned(monkeypatch):
         monkeypatch.setattr(torch.Tensor, "zero_", recording_zero)
         pool.first_touch([tensor])
         assert zero_calls
-        assert all(name.startswith("swapatt-cpu-l3-")
-                   for name in zero_calls)
+        assert all(name.startswith("swapatt-cpu-l3-") for name in zero_calls)
         assert torch.count_nonzero(tensor) == 0
         total = tensor.untyped_storage().nbytes()
-        ranges = [(pool._jobs[i].touch_start, pool._jobs[i].touch_stop)
-                  for i in range(4)]
+        ranges = [
+            (pool._jobs[i].touch_start, pool._jobs[i].touch_stop) for i in range(4)
+        ]
         assert ranges[0][0] == 0
         assert all(start % _PAGE_SIZE == 0 for start, _ in ranges)
         for i in range(1, 4):
@@ -498,15 +514,11 @@ def test_pool_compute_matches_independent_oracle(monkeypatch):
         values = torch.randn(32, 8, 128, generator=generator).half()
         lease.query.copy_(query)
         pool.compute_into(lease, keys, values, 32, 2, 128**-0.5)
-        expected_output, expected_lse = _head_oracle(
-            query, keys, values, 2, 128**-0.5
-        )
+        expected_output, expected_lse = _head_oracle(query, keys, values, 2, 128**-0.5)
         torch.testing.assert_close(
             lease.state.output, expected_output, atol=1e-5, rtol=1e-5
         )
-        torch.testing.assert_close(
-            lease.state.lse, expected_lse, atol=1e-5, rtol=1e-5
-        )
+        torch.testing.assert_close(lease.state.lse, expected_lse, atol=1e-5, rtol=1e-5)
         assert lease.state.is_empty is False
         assert lease.state.status.item() == 0
         assert isinstance(lease, CpuPartialAttentionLease)
@@ -560,8 +572,7 @@ def test_pool_poisons_generation_on_worker_failure(monkeypatch):
     finally:
         pool.close()
         pool.close()
-    assert not any(t.name.startswith("swapatt-cpu-l3-")
-                   for t in threading.enumerate())
+    assert not any(t.name.startswith("swapatt-cpu-l3-") for t in threading.enumerate())
 
 
 def test_pool_closed_raises_on_lease_alloc_touch_and_compute(monkeypatch):
@@ -579,6 +590,8 @@ def test_pool_closed_raises_on_lease_alloc_touch_and_compute(monkeypatch):
             lease,
             torch.zeros(4, 8, 128, dtype=torch.float16),
             torch.zeros(4, 8, 128, dtype=torch.float16),
-            4, 2, 128**-0.5,
+            4,
+            2,
+            128**-0.5,
         )
     pool.close()

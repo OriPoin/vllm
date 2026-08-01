@@ -110,7 +110,11 @@ def _make_passable_config(monkeypatch, **overrides):
 class TestCachePolicy:
     def test_all_five_policies_are_valid(self):
         assert {
-            "passthrough", "l1_only", "l1_l2", "l1_l2_sink", "full",
+            "passthrough",
+            "l1_only",
+            "l1_l2",
+            "l1_l2_sink",
+            "full",
         } == VALID_POLICIES
 
     def test_policy_default_is_full(self):
@@ -132,7 +136,10 @@ def test_l3_backend_defaults_are_final():
     assert not hasattr(attn, "swap_l3_pending_capacity")
     assert not hasattr(attn, "swap_l3_max_lag_steps")
     assert {
-        "gpu_sync", "cpu_sync", "gpu_async", "cpu_async",
+        "gpu_sync",
+        "cpu_sync",
+        "gpu_async",
+        "cpu_async",
     } == VALID_L3_BACKENDS
 
 
@@ -153,9 +160,7 @@ def test_cpu_thread_count_rejects_negative_values(threads):
 
 
 def test_sink_count_cannot_exceed_l2_budget():
-    config = SwapAttentionConfig(
-        policy="full", l2_budget=4, num_sink_tokens=5
-    )
+    config = SwapAttentionConfig(policy="full", l2_budget=4, num_sink_tokens=5)
     with pytest.raises(ValueError, match="cannot exceed l2_budget"):
         config.validate()
 
@@ -220,16 +225,12 @@ class TestSwapAttentionConfigValidate:
             cfg.validate()
 
     def test_rejects_sink_exceeds_l2_budget(self):
-        cfg = SwapAttentionConfig(
-            policy="full", l2_budget=32, num_sink_tokens=33
-        )
+        cfg = SwapAttentionConfig(policy="full", l2_budget=32, num_sink_tokens=33)
         with pytest.raises(ValueError, match="cannot exceed l2_budget"):
             cfg.validate()
 
     def test_sink_check_skipped_for_passthrough(self):
-        cfg = SwapAttentionConfig(
-            policy="passthrough", l2_budget=4, num_sink_tokens=10
-        )
+        cfg = SwapAttentionConfig(policy="passthrough", l2_budget=4, num_sink_tokens=10)
         cfg.validate()
 
     def test_rejects_negative_start_layer(self):

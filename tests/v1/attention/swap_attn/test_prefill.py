@@ -7,8 +7,8 @@ output, the runtime allocates no compact query history, and the final prefill
 chunk still marks the request READY for the phase barrier.
 """
 
+import contextlib
 import threading
-
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -116,9 +116,7 @@ def _run_prefill_forward(
     key = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
     value = torch.randn(total, KV_HEADS, HEAD_DIM, device="cuda").half()
     output = torch.zeros(total, Q_HEADS, HEAD_DIM, device="cuda").half()
-    kv_cache = torch.zeros(
-        10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16
-    ).cuda()
+    kv_cache = torch.zeros(10, 2, 4, KV_HEADS, HEAD_DIM, dtype=torch.float16).cuda()
 
     q_start_list = [0]
     for n in num_scheduled:
@@ -166,17 +164,13 @@ def _clear_forward_context():
     if hasattr(set_forward_context, "_forward_context"):
         set_forward_context._forward_context = None
     yield
-    try:
+    with contextlib.suppress(Exception):
         set_forward_context._forward_context = None
-    except Exception:
-        pass
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestNativePrefill:
-    def test_prefill_keeps_native_output_and_allocates_no_tail_q(
-        self, monkeypatch
-    ):
+    def test_prefill_keeps_native_output_and_allocates_no_tail_q(self, monkeypatch):
         runtime = _allocated_runtime()
         runtime.add_request("req_0")
 
@@ -211,9 +205,7 @@ class TestNativePrefill:
         assert "tail_q_fill" not in runtime._pools
         assert runtime.get_phase("req_0") is SwapAttentionPhase.READY
 
-    def test_final_prefill_chunk_marks_ready_only_at_completion(
-        self, monkeypatch
-    ):
+    def test_final_prefill_chunk_marks_ready_only_at_completion(self, monkeypatch):
         runtime = _allocated_runtime()
         runtime.add_request("req_0")
 
@@ -297,14 +289,8 @@ class TestNativePrefill:
 def _close_created_runtimes():
     yield
     for runtime in list(_CREATED_RUNTIMES):
-        try:
+        with contextlib.suppress(Exception):
             runtime.close()
-        except Exception:
-            pass
     _CREATED_RUNTIMES.clear()
-    alive = [
-        t
-        for t in threading.enumerate()
-        if t.name.startswith("swapatt-cpu-l3-")
-    ]
+    alive = [t for t in threading.enumerate() if t.name.startswith("swapatt-cpu-l3-")]
     assert len(alive) == 0, f"swapatt-cpu-l3 thread leaked: {alive}"

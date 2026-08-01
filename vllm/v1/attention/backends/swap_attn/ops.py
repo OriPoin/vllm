@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 
 @triton.jit
@@ -28,10 +28,7 @@ def _copy_paged_range_kernel(
     kv_stride = kv_heads * head_dim
     block_stride = 2 * block_size * kv_heads * head_dim
     base = (
-        block_id * block_stride
-        + block_offset * kv_stride
-        + kv_head * head_dim
-        + dims
+        block_id * block_stride + block_offset * kv_stride + kv_head * head_dim + dims
     )
     k = tl.load(kv_cache + base)
     v = tl.load(kv_cache + block_size * kv_stride + base)

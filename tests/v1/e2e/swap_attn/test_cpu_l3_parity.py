@@ -14,8 +14,6 @@ transfers, and a resolved CPU worker topology.
 import pytest
 import torch
 
-from vllm import LLM, SamplingParams
-
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
     resolve_model_path,
@@ -25,6 +23,7 @@ from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
     worker_snapshot,
 )
+from vllm import LLM, SamplingParams
 
 PROMPT_LEN = 512
 MAX_TOKENS = 128
@@ -32,6 +31,7 @@ MAX_TOKENS = 128
 
 def _cleanup():
     import gc
+
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -60,9 +60,7 @@ def _generate(model_path, backend):
         prompt_ids = exact_prompt_token_ids(PROMPT_LEN)
         output = llm.generate(
             [{"prompt_token_ids": prompt_ids}],
-            SamplingParams(
-                temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True
-            ),
+            SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True),
             use_tqdm=False,
         )[0]
         token_ids = list(output.outputs[0].token_ids)
