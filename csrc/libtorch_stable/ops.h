@@ -198,6 +198,18 @@ void merge_attn_states(
     const std::optional<int64_t> prefill_tokens_with_context,
     const std::optional<torch::stable::Tensor>& output_scale = std::nullopt);
 
+void swapatt_cpu_partial_attention(
+    const torch::stable::Tensor& query,
+    const torch::stable::Tensor& keys,
+    const torch::stable::Tensor& values,
+    torch::stable::Tensor& output,
+    torch::stable::Tensor& lse,
+    int64_t kv_fill,
+    double scale,
+    int64_t num_kv_groups,
+    int64_t work_start,
+    int64_t work_end);
+
 torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x,
                                          bool inplace);
 

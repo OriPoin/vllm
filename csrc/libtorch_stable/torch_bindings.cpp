@@ -598,6 +598,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor? initial_state_idx,"
       "Tensor? cu_chunk_seqlen,"
       "Tensor? last_chunk_indices) -> ()");
+
+  ops.def(
+      "swapatt_cpu_partial_attention(Tensor query, Tensor keys, Tensor "
+      "values, "
+      "Tensor! output, Tensor! lse, int kv_fill, float scale, int "
+      "num_kv_groups, "
+      "int work_start, int work_end) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
@@ -725,6 +732,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
   ops.impl("get_cuda_view_from_cpu_tensor",
            TORCH_BOX(&get_cuda_view_from_cpu_tensor));
+  ops.impl("swapatt_cpu_partial_attention",
+           TORCH_BOX(&swapatt_cpu_partial_attention));
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cuda_utils, cuda_utils) {
