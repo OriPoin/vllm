@@ -11,10 +11,14 @@ event-driven waits).
 """
 
 import math
+from dataclasses import dataclass
 
 import torch
 
-from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
+from vllm.v1.attention.backends.swap_attn.retention import (
+    IndexedKeySpan,
+    StableSelection,
+)
 
 _Q_HEAD = 16
 _KV_HEAD = 8
@@ -247,3 +251,112 @@ def cuda_paged_retention_scores_into(
     )
     if check_status:
         _check_status(status_t, "cuda_paged_retention_scores_into")
+
+
+@dataclass(frozen=True)
+class RetentionSelectionBuffers:
+    """Preallocated storage shared by the native selection producers.
+
+    ``scores[:N]`` holds the candidate scores written by a score producer;
+    the selection ops read them, rank (using ``rank_scratch``), and write
+    tier indices plus one trigger bit. All tensors live on the configured
+    device.
+    """
+
+    l2_budget: int
+    l3_budget: int
+    capacity: int
+    scores: torch.Tensor
+    rank_scratch: torch.Tensor
+    l2_indices: torch.Tensor
+    l3_indices: torch.Tensor
+    evicted_indices: torch.Tensor
+    counts: torch.Tensor
+
+    @classmethod
+    def make(
+        cls,
+        device: torch.device,
+        l2_budget: int,
+        l3_budget: int,
+        capacity: int,
+    ) -> "RetentionSelectionBuffers":
+        if l2_budget < 1 or l3_budget < 1:
+            raise ValueError("selection budgets must be >= 1")
+        if capacity < l2_budget + l3_budget:
+            raise ValueError("capacity must cover l2_budget + l3_budget")
+        return cls(
+            l2_budget=l2_budget,
+            l3_budget=l3_budget,
+            capacity=capacity,
+            scores=torch.empty(capacity, dtype=torch.float32, device=device),
+            rank_scratch=torch.empty(capacity, dtype=torch.int64, device=device),
+            l2_indices=torch.empty(l2_budget, dtype=torch.int64, device=device),
+            l3_indices=torch.empty(l3_budget, dtype=torch.int64, device=device),
+            evicted_indices=torch.empty(capacity, dtype=torch.int64, device=device),
+            counts=torch.empty(4, dtype=torch.int64, device=device),
+        )
+
+
+def _validate_selection_inputs(
+    buffers: RetentionSelectionBuffers,
+    candidate_positions: torch.Tensor,
+    sink_positions: torch.Tensor,
+    current_l3_positions: torch.Tensor,
+) -> None:
+    for name, t in (
+        ("candidate_positions", candidate_positions),
+        ("sink_positions", sink_positions),
+        ("current_l3_positions", current_l3_positions),
+    ):
+        if t.dim() != 1 or t.dtype != torch.int64:
+            raise ValueError(f"{name} must be rank-1 int64")
+    n = candidate_positions.shape[0]
+    if n > buffers.capacity:
+        raise ValueError("candidate count exceeds selection capacity")
+    if sink_positions.shape[0] > buffers.l2_budget:
+        raise ValueError("sink count exceeds l2 budget")
+
+
+def cpu_select_retention_into(
+    buffers: RetentionSelectionBuffers,
+    candidate_positions: torch.Tensor,
+    sink_positions: torch.Tensor,
+    current_l3_positions: torch.Tensor,
+) -> None:
+    """Run the stable selection on CPU, writing tier indices into buffers.
+
+    Candidate scores must already be present in ``buffers.scores[:N]`` in
+    parallel with ``candidate_positions``.
+    """
+    _validate_selection_inputs(
+        buffers, candidate_positions, sink_positions, current_l3_positions
+    )
+    n = candidate_positions.shape[0]
+    torch.ops._C.swapatt_cpu_select_retention(
+        candidate_positions,
+        buffers.scores[:n],
+        sink_positions,
+        current_l3_positions,
+        buffers.l2_indices,
+        buffers.l3_indices,
+        buffers.evicted_indices,
+        buffers.counts,
+        buffers.l2_budget,
+        buffers.l3_budget,
+    )
+
+
+def read_selection(buffers: RetentionSelectionBuffers) -> StableSelection:
+    """Read the last selection result from ``buffers`` into metadata.
+
+    Output tuples are ascending absolute-position order; ``trigger`` is
+    ``counts[3] != 0``.
+    """
+    l2_count, l3_count, evicted_count, trigger = buffers.counts.tolist()
+    return StableSelection(
+        l2_positions=tuple(buffers.l2_indices[:l2_count].tolist()),
+        l3_positions=tuple(buffers.l3_indices[:l3_count].tolist()),
+        evicted_positions=tuple(buffers.evicted_indices[:evicted_count].tolist()),
+        trigger=bool(trigger),
+    )

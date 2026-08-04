@@ -623,6 +623,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "scores, int key_start, int key_count, float scale, int "
       "num_kv_groups) -> ()");
   ops.def(
+      "swapatt_cpu_select_retention(Tensor candidate_positions, Tensor "
+      "candidate_scores, Tensor sink_positions, Tensor "
+      "current_l3_positions, Tensor! l2_indices, Tensor! l3_indices, "
+      "Tensor! evicted_indices, Tensor! counts, int l2_budget, int "
+      "l3_budget) -> ()");
+  ops.def(
       "swapatt_cuda_retention_scores(Tensor query, Tensor keys, Tensor! "
       "scores, Tensor! status, int key_start, int key_count, float scale, "
       "int num_kv_groups) -> ()");
@@ -765,6 +771,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
            TORCH_BOX(&swapatt_cpu_partial_attention));
   ops.impl("swapatt_cpu_retention_scores",
            TORCH_BOX(&swapatt_cpu_retention_scores));
+  ops.impl("swapatt_cpu_select_retention",
+           TORCH_BOX(&swapatt_cpu_select_retention));
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cuda_utils, cuda_utils) {

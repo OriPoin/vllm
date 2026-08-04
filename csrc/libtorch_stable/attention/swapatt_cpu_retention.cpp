@@ -8,9 +8,11 @@
 // final division by the FP32 query-head count. No FMA, no reassociation.
 #include "../ops.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -129,4 +131,150 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
     STD_TORCH_CHECK(std::isfinite(acc), "non-finite retention score");
     scores_ptr[i] = acc;
   }
+}
+
+void swapatt_cpu_select_retention(
+    const torch::stable::Tensor& candidate_positions,
+    const torch::stable::Tensor& candidate_scores,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& current_l3_positions,
+    torch::stable::Tensor& l2_indices, torch::stable::Tensor& l3_indices,
+    torch::stable::Tensor& evicted_indices, torch::stable::Tensor& counts,
+    int64_t l2_budget, int64_t l3_budget) {
+  const auto int64 = torch::headeronly::ScalarType::Long;
+  const auto fp32 = torch::headeronly::ScalarType::Float;
+  STD_TORCH_CHECK(candidate_positions.device().is_cpu() &&
+                      candidate_scores.device().is_cpu() &&
+                      sink_positions.device().is_cpu() &&
+                      current_l3_positions.device().is_cpu() &&
+                      l2_indices.device().is_cpu() &&
+                      l3_indices.device().is_cpu() &&
+                      evicted_indices.device().is_cpu() &&
+                      counts.device().is_cpu(),
+                  "CPU selection tensors must be on CPU");
+  STD_TORCH_CHECK(candidate_positions.dim() == 1 &&
+                      candidate_scores.dim() == 1 &&
+                      sink_positions.dim() == 1 &&
+                      current_l3_positions.dim() == 1 &&
+                      l2_indices.dim() == 1 && l3_indices.dim() == 1 &&
+                      evicted_indices.dim() == 1 && counts.dim() == 1,
+                  "CPU selection tensors must be rank-1");
+  STD_TORCH_CHECK(candidate_positions.scalar_type() == int64 &&
+                      candidate_scores.scalar_type() == fp32 &&
+                      sink_positions.scalar_type() == int64 &&
+                      current_l3_positions.scalar_type() == int64 &&
+                      l2_indices.scalar_type() == int64 &&
+                      l3_indices.scalar_type() == int64 &&
+                      evicted_indices.scalar_type() == int64 &&
+                      counts.scalar_type() == int64,
+                  "CPU selection dtype mismatch");
+  const int64_t N = candidate_positions.size(0);
+  STD_TORCH_CHECK(candidate_scores.size(0) == N, "score count mismatch");
+  STD_TORCH_CHECK(l2_budget >= 0 && l3_budget >= 0 &&
+                      l2_indices.size(0) >= l2_budget &&
+                      l3_indices.size(0) >= l3_budget,
+                  "invalid selection budget");
+  const int64_t S = sink_positions.size(0);
+  STD_TORCH_CHECK(S <= l2_budget, "sink count exceeds l2 budget");
+  const int64_t M = current_l3_positions.size(0);
+
+  const int64_t* pos =
+      reinterpret_cast<const int64_t*>(candidate_positions.const_data_ptr());
+  const float* sco =
+      reinterpret_cast<const float*>(candidate_scores.const_data_ptr());
+  const int64_t* sinks =
+      reinterpret_cast<const int64_t*>(sink_positions.const_data_ptr());
+  const int64_t* cur_l3 =
+      reinterpret_cast<const int64_t*>(current_l3_positions.const_data_ptr());
+  int64_t* l2_out = reinterpret_cast<int64_t*>(l2_indices.mutable_data_ptr());
+  int64_t* l3_out = reinterpret_cast<int64_t*>(l3_indices.mutable_data_ptr());
+  int64_t* ev_out =
+      reinterpret_cast<int64_t*>(evicted_indices.mutable_data_ptr());
+  int64_t* cnt = reinterpret_cast<int64_t*>(counts.mutable_data_ptr());
+
+  for (int64_t i = 0; i < N; ++i) {
+    STD_TORCH_CHECK(std::isfinite(sco[i]), "non-finite retention score");
+    STD_TORCH_CHECK(pos[i] >= 0, "negative candidate position");
+  }
+  for (int64_t s = 0; s < S; ++s) {
+    STD_TORCH_CHECK(sinks[s] >= 0, "negative sink position");
+  }
+  for (int64_t m = 0; m < M; ++m) {
+    STD_TORCH_CHECK(cur_l3[m] >= 0, "negative current L3 position");
+  }
+
+  // rank[i]: number of candidates strictly above i by
+  // (score descending, absolute position ascending). Ranks are a
+  // permutation of 0..N-1 because positions are unique.
+  std::vector<int64_t> rank(N, 0);
+  for (int64_t i = 0; i < N; ++i) {
+    for (int64_t j = 0; j < N; ++j) {
+      if (sco[j] > sco[i] || (sco[j] == sco[i] && pos[j] < pos[i])) {
+        ++rank[i];
+      }
+    }
+  }
+
+  std::vector<char> is_sink(N, 0);
+  for (int64_t s = 0; s < S; ++s) {
+    bool found = false;
+    for (int64_t i = 0; i < N; ++i) {
+      if (pos[i] == sinks[s]) {
+        is_sink[i] = 1;
+        found = true;
+      }
+    }
+    STD_TORCH_CHECK(found, "sink row not among candidates");
+  }
+
+  std::vector<int64_t> l2(sinks, sinks + S);
+  std::sort(l2.begin(), l2.end());
+  std::vector<int64_t> l3;
+  std::vector<int64_t> evicted;
+  for (int64_t r = 0; r < N; ++r) {
+    int64_t i = 0;
+    while (rank[i] != r) {
+      ++i;
+    }
+    if (is_sink[i]) {
+      continue;
+    }
+    if (static_cast<int64_t>(l2.size()) < l2_budget) {
+      l2.push_back(pos[i]);
+    } else if (static_cast<int64_t>(l3.size()) < l3_budget) {
+      l3.push_back(pos[i]);
+    } else {
+      evicted.push_back(pos[i]);
+    }
+  }
+  std::sort(l2.begin(), l2.end());
+  std::sort(l3.begin(), l3.end());
+  std::sort(evicted.begin(), evicted.end());
+
+  int64_t trigger = 0;
+  for (const int64_t p : l2) {
+    for (int64_t m = 0; m < M; ++m) {
+      if (cur_l3[m] == p) {
+        trigger = 1;
+        break;
+      }
+    }
+    if (trigger) {
+      break;
+    }
+  }
+
+  for (int64_t k = 0; k < static_cast<int64_t>(l2.size()); ++k) {
+    l2_out[k] = l2[k];
+  }
+  for (int64_t k = 0; k < static_cast<int64_t>(l3.size()); ++k) {
+    l3_out[k] = l3[k];
+  }
+  for (int64_t k = 0; k < static_cast<int64_t>(evicted.size()); ++k) {
+    ev_out[k] = evicted[k];
+  }
+  cnt[0] = static_cast<int64_t>(l2.size());
+  cnt[1] = static_cast<int64_t>(l3.size());
+  cnt[2] = static_cast<int64_t>(evicted.size());
+  cnt[3] = trigger;
 }

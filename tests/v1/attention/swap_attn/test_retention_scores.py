@@ -9,6 +9,8 @@ selections must match the pure-Python reference exactly. Every parity
 assertion uses exact bit equality, never allclose.
 """
 
+import random
+
 import pytest
 import torch
 
@@ -16,9 +18,13 @@ from vllm.v1.attention.backends.swap_attn.retention import (
     CandidateRef,
     CandidateSource,
     IndexedKeySpan,
+    select_retention,
 )
 from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    RetentionSelectionBuffers,
     cpu_retention_scores_into,
+    cpu_select_retention_into,
+    read_selection,
 )
 
 _SCALE = 128**-0.5
@@ -770,4 +776,91 @@ def test_cuda_paged_scores_reject_non_finite_scale(scale):
             0,
             0,
             scale,
+        )
+
+
+def _random_case(seed, l2_budget=16, l3_budget=32, max_rows=200):
+    rng = random.Random(seed)
+    n = rng.randint(1, max_rows)
+    positions = rng.sample(range(3 * max_rows), n)
+    scores = [rng.uniform(-20.0, 20.0) for _ in range(n)]
+    sinks = set(rng.sample(positions, rng.randint(0, min(n, l2_budget))))
+    l3 = set(
+        rng.sample(
+            [p for p in positions if p not in sinks], rng.randint(0, n - len(sinks))
+        )
+    )
+    return n, positions, scores, sinks, l3
+
+
+def _reference_selection(positions, scores, sinks, l3, l2_budget, l3_budget):
+    return select_retention(
+        [CandidateRef(CandidateSource.COLD, p) for p in positions],
+        scores,
+        frozenset(sinks),
+        l2_budget,
+        l3_budget,
+        frozenset(l3),
+    )
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_cpu_selection_matches_reference(seed):
+    n, positions, scores, sinks, l3 = _random_case(seed)
+    l2_budget, l3_budget = 16, 32
+    buffers = RetentionSelectionBuffers.make(
+        torch.device("cpu"), l2_budget, l3_budget, capacity=256
+    )
+    buffers.scores[:n].copy_(torch.tensor(scores, dtype=torch.float32))
+    candidate_positions = torch.tensor(positions, dtype=torch.int64)
+    sink_positions = torch.tensor(sorted(sinks), dtype=torch.int64)
+    current_l3 = torch.tensor(sorted(l3), dtype=torch.int64)
+    cpu_select_retention_into(buffers, candidate_positions, sink_positions, current_l3)
+    got = read_selection(buffers)
+    want = _reference_selection(positions, scores, sinks, l3, l2_budget, l3_budget)
+    assert got == want
+
+
+def test_cpu_selection_trigger_and_ties():
+    l2_budget, l3_budget = 2, 2
+    buffers = RetentionSelectionBuffers.make(
+        torch.device("cpu"), l2_budget, l3_budget, capacity=8
+    )
+    positions = [10, 20, 30, 40]
+    scores = [1.0, 1.0, 9.9, 1.0]
+    buffers.scores[:4].copy_(torch.tensor(scores, dtype=torch.float32))
+    cpu_select_retention_into(
+        buffers,
+        torch.tensor(positions, dtype=torch.int64),
+        torch.tensor([], dtype=torch.int64),
+        torch.tensor([30], dtype=torch.int64),
+    )
+    sel = read_selection(buffers)
+    assert sel.trigger
+    # exact ties resolved by absolute position: 10 before 20 before 40
+    assert sel.l2_positions == (10, 30)
+    assert sel.l3_positions == (20, 40)
+
+
+def test_cpu_selection_rejects_non_finite_score():
+    buffers = RetentionSelectionBuffers.make(torch.device("cpu"), 2, 2, capacity=8)
+    buffers.scores[0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite retention score"):
+        cpu_select_retention_into(
+            buffers,
+            torch.tensor([10], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+        )
+
+
+def test_cpu_selection_rejects_sink_not_among_candidates():
+    buffers = RetentionSelectionBuffers.make(torch.device("cpu"), 2, 2, capacity=8)
+    buffers.scores[:2].copy_(torch.tensor([1.0, 2.0]))
+    with pytest.raises(RuntimeError, match="sink row not among candidates"):
+        cpu_select_retention_into(
+            buffers,
+            torch.tensor([10, 20], dtype=torch.int64),
+            torch.tensor([30], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
         )

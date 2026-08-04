@@ -214,6 +214,15 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
                                   int64_t key_start, int64_t key_count,
                                   double scale, int64_t num_kv_groups);
 
+void swapatt_cpu_select_retention(
+    const torch::stable::Tensor& candidate_positions,
+    const torch::stable::Tensor& candidate_scores,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& current_l3_positions,
+    torch::stable::Tensor& l2_indices, torch::stable::Tensor& l3_indices,
+    torch::stable::Tensor& evicted_indices, torch::stable::Tensor& counts,
+    int64_t l2_budget, int64_t l3_budget);
+
 torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x,
                                          bool inplace);
 
