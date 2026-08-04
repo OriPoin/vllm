@@ -100,6 +100,12 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
   float* scores_ptr = reinterpret_cast<float*>(scores.mutable_data_ptr());
   const float scale_f = static_cast<float>(scale);
   STD_TORCH_CHECK(std::isfinite(scale_f), "non-finite retention scale");
+  for (int64_t q_head = 0; q_head < q_heads; ++q_head) {
+    for (int64_t d = 0; d < head_dim; ++d) {
+      const float qv = half_to_float(query_ptr[q_head * head_dim + d]);
+      STD_TORCH_CHECK(std::isfinite(qv), "non-finite retention query");
+    }
+  }
 
   for (int64_t i = 0; i < key_count; ++i) {
     const int64_t key_row = key_start + i;
@@ -112,8 +118,7 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
         for (int64_t d = 0; d < head_dim; ++d) {
           const float qv = half_to_float(query_ptr[q_head * head_dim + d]);
           const float kvv = half_to_float(k_row[kv * head_dim + d]);
-          STD_TORCH_CHECK(std::isfinite(qv) && std::isfinite(kvv),
-                          "non-finite retention query/key");
+          STD_TORCH_CHECK(std::isfinite(kvv), "non-finite retention key");
           dot = dot + qv * kvv;
         }
         dot = dot * scale_f;
