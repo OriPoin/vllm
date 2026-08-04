@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Tests for the deterministic native retention score producers and
+stable selections.
+
+CPU and CUDA producers must emit bit-identical FP32 scores for the
+supported Qwen 16/8/128 FP16 GQA shapes (design Section 8.1), and both
+selections must match the pure-Python reference exactly. Every parity
+assertion uses exact bit equality, never allclose.
+"""
+
+import pytest
+import torch
+
+from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
+from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    cpu_retention_scores_into,
+)
+
+_SCALE = 128**-0.5
+
+
+def _score_oracle(query, keys, scale, num_kv_groups):
+    """Serial FP32 oracle following the Section 8.1 accumulation order.
+
+    Each 0-dim FP32 tensor operation rounds to FP32 exactly like the C++
+    `float` ops in the native producers; products of two finite FP16
+    values are exactly representable in FP32, so the fixed order is
+    bit-reproducible.
+    """
+    rows = keys.shape[0]
+    out = torch.empty(rows, dtype=torch.float32)
+    scale_t = torch.tensor(scale, dtype=torch.float32)
+    heads_t = torch.tensor(query.shape[0], dtype=torch.float32)
+    for i in range(rows):
+        acc = torch.tensor(0.0, dtype=torch.float32)
+        for kv in range(keys.shape[1]):
+            for qh in range(num_kv_groups):
+                q_head = kv * num_kv_groups + qh
+                dot = torch.tensor(0.0, dtype=torch.float32)
+                for d in range(query.shape[1]):
+                    q = query[q_head, d].float()
+                    k = keys[i, kv, d].float()
+                    dot = dot + q * k
+                dot = dot * scale_t
+                acc = acc + dot
+        acc = acc / heads_t
+        out[i] = acc
+    return out
+
+
+@pytest.mark.parametrize("rows", [1, 7, 512])
+def test_cpu_scores_match_fp32_oracle_bits(rows):
+    g = torch.Generator().manual_seed(123 + rows)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(rows, 8, 128, generator=g).half()
+    scores = torch.empty(rows, dtype=torch.float32)
+    cpu_retention_scores_into(
+        scores, query, keys, IndexedKeySpan(0, rows), _SCALE, 2
+    )
+    assert torch.equal(scores, _score_oracle(query, keys, _SCALE, 2))
+
+
+def test_cpu_scores_honor_key_span():
+    g = torch.Generator().manual_seed(11)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(11, 8, 128, generator=g).half()
+    span = IndexedKeySpan(3, 4)
+    scores = torch.empty(4, dtype=torch.float32)
+    cpu_retention_scores_into(scores, query, keys, span, _SCALE, 2)
+    assert torch.equal(scores, _score_oracle(query, keys[3:7], _SCALE, 2))
+
+
+def test_cpu_scores_reject_non_finite_query():
+    g = torch.Generator().manual_seed(7)
+    query = torch.randn(16, 128, generator=g).half()
+    query[3, 5] = float("nan")
+    keys = torch.randn(4, 8, 128, generator=g).half()
+    scores = torch.empty(4, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="non-finite retention query/key"):
+        cpu_retention_scores_into(
+            scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2
+        )
+
+
+def test_cpu_scores_validate_shapes():
+    g = torch.Generator().manual_seed(3)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(4, 8, 128, generator=g).half()
+    with pytest.raises(ValueError, match="16, 128"):
+        cpu_retention_scores_into(
+            torch.empty(4, dtype=torch.float32),
+            torch.randn(16, 64, generator=g).half(),
+            keys,
+            IndexedKeySpan(0, 4),
+            _SCALE,
+            2,
+        )
+    with pytest.raises(ValueError, match="score count mismatch"):
+        cpu_retention_scores_into(
+            torch.empty(3, dtype=torch.float32),
+            query,
+            keys,
+            IndexedKeySpan(0, 4),
+            _SCALE,
+            2,
+        )
+    with pytest.raises(ValueError, match="num_kv_groups"):
+        cpu_retention_scores_into(
+            torch.empty(4, dtype=torch.float32),
+            query,
+            keys,
+            IndexedKeySpan(0, 4),
+            _SCALE,
+            3,
+        )

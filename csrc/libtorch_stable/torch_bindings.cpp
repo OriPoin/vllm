@@ -605,6 +605,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! output, Tensor! lse, int kv_fill, float scale, int "
       "num_kv_groups, "
       "int work_start, int work_end) -> ()");
+  ops.def(
+      "swapatt_cpu_retention_scores(Tensor query, Tensor keys, Tensor! "
+      "scores, int key_start, int key_count, float scale, int "
+      "num_kv_groups) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
@@ -734,6 +738,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
            TORCH_BOX(&get_cuda_view_from_cpu_tensor));
   ops.impl("swapatt_cpu_partial_attention",
            TORCH_BOX(&swapatt_cpu_partial_attention));
+  ops.impl("swapatt_cpu_retention_scores",
+           TORCH_BOX(&swapatt_cpu_retention_scores));
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cuda_utils, cuda_utils) {

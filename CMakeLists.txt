@@ -403,9 +403,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/libtorch_stable/cache_kernels_fused.cu"
     "csrc/libtorch_stable/custom_all_reduce.cu"
     "csrc/libtorch_stable/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu"
-    "csrc/libtorch_stable/attention/swapatt_cpu_partial_attention.cpp")
+    "csrc/libtorch_stable/attention/swapatt_cpu_partial_attention.cpp"
+    "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp")
   set_source_files_properties(
     "csrc/libtorch_stable/attention/swapatt_cpu_partial_attention.cpp"
+    PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
+  set_source_files_properties(
+    "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp"
     PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA" AND

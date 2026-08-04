@@ -206,6 +206,14 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
                                    double scale, int64_t num_kv_groups,
                                    int64_t work_start, int64_t work_end);
 
+// Deterministic retention score and selection producers (B1). CPU and CUDA
+// score bits must be identical; see the async design Section 8.1.
+void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
+                                  const torch::stable::Tensor& keys,
+                                  torch::stable::Tensor& scores,
+                                  int64_t key_start, int64_t key_count,
+                                  double scale, int64_t num_kv_groups);
+
 torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x,
                                          bool inplace);
 
