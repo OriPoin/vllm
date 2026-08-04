@@ -9,8 +9,10 @@ this module never touches paged KV, arena storage, or the vLLM scheduler.
 """
 
 import enum
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Protocol
 
 
 class TierDisposition(enum.Enum):
@@ -81,6 +83,69 @@ class StableSelection:
     l3_positions: tuple[int, ...]
     evicted_positions: tuple[int, ...]
     trigger: bool
+
+
+def select_retention(
+    candidates: Sequence[CandidateRef],
+    scores: Sequence[float],
+    sink_positions: frozenset[int],
+    l2_budget: int,
+    l3_budget: int,
+    current_l3_positions: frozenset[int],
+) -> StableSelection:
+    """Reference stable L2/L3/EVICTED selection (design Section 8.2).
+
+    Rank candidates by ``(score descending, absolute_position ascending)``;
+    keep sink rows in L2 first in ascending position order; fill the
+    remaining L2 budget from the rank order, then L3 up to ``l3_budget``;
+    assign overflow an explicit ``EVICTED`` disposition. The promotion
+    trigger is true iff at least one selected L2 row is a current L3 row.
+
+    This is the pure-Python oracle that the native CPU/CUDA selection
+    producers must match exactly, and the selection engine of
+    :func:`replay_accepted_queries`.
+    """
+    if len(candidates) != len(scores):
+        raise ValueError("candidate/score count mismatch")
+    if len(sink_positions) > l2_budget:
+        raise ValueError("sink count exceeds l2 budget")
+    if any(not math.isfinite(float(s)) for s in scores):
+        raise ValueError("non-finite retention score")
+    positions = [c.abs_position for c in candidates]
+    if len(set(positions)) != len(positions):
+        raise ValueError("duplicate candidate positions")
+    if any(p < 0 for p in positions):
+        raise ValueError("negative candidate position")
+    if not sink_positions <= set(positions):
+        raise ValueError("sink row not among candidates")
+
+    sinks = sorted(sink_positions)
+    ranked = sorted(
+        range(len(candidates)),
+        key=lambda i: (-scores[i], positions[i]),
+    )
+    placed = set(sinks)
+    l2: list[int] = list(sinks)
+    l3: list[int] = []
+    evicted: list[int] = []
+    for i in ranked:
+        p = positions[i]
+        if p in placed:
+            continue
+        placed.add(p)
+        if len(l2) < l2_budget:
+            l2.append(p)
+        elif len(l3) < l3_budget:
+            l3.append(p)
+        else:
+            evicted.append(p)
+    trigger = any(p in current_l3_positions for p in l2)
+    return StableSelection(
+        l2_positions=tuple(sorted(l2)),
+        l3_positions=tuple(sorted(l3)),
+        evicted_positions=tuple(sorted(evicted)),
+        trigger=trigger,
+    )
 
 
 class ReplayScoreSelector(Protocol):
