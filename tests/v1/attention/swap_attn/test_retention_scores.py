@@ -864,3 +864,97 @@ def test_cpu_selection_rejects_sink_not_among_candidates():
             torch.tensor([30], dtype=torch.int64),
             torch.tensor([], dtype=torch.int64),
         )
+
+
+def test_cpu_selection_rejects_duplicate_candidates():
+    buffers = RetentionSelectionBuffers.make(torch.device("cpu"), 2, 2, capacity=8)
+    buffers.scores[:3].copy_(torch.tensor([1.0, 2.0, 3.0]))
+    with pytest.raises(ValueError, match="duplicate candidate positions"):
+        cpu_select_retention_into(
+            buffers,
+            torch.tensor([10, 10, 20], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+        )
+
+
+def test_cpu_selection_native_rejects_duplicate_candidates():
+    with pytest.raises(RuntimeError, match="duplicate candidate positions"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.tensor([10, 10, 20], dtype=torch.int64),
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(8, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            2,
+            2,
+        )
+
+
+def test_cpu_selection_native_rejects_non_contiguous_input():
+    with pytest.raises(RuntimeError, match="contiguous"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.arange(8, dtype=torch.int64)[::2],
+            torch.ones(4, dtype=torch.float32),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(8, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            2,
+            2,
+        )
+
+
+def test_cpu_selection_native_rejects_non_contiguous_output():
+    with pytest.raises(RuntimeError, match="contiguous"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.tensor([10, 20], dtype=torch.int64),
+            torch.tensor([1.0, 2.0], dtype=torch.float32),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.arange(8, dtype=torch.int64)[::2],
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            2,
+            2,
+        )
+
+
+def test_cpu_selection_native_rejects_undersized_evicted_output():
+    evicted_under = torch.empty(16, dtype=torch.int64)[:4]
+    with pytest.raises(RuntimeError, match="output capacity"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.tensor([10, 20, 30, 40, 50], dtype=torch.int64),
+            torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.empty(1, dtype=torch.int64),
+            torch.empty(1, dtype=torch.int64),
+            evicted_under,
+            torch.empty(4, dtype=torch.int64),
+            0,
+            0,
+        )
+
+
+def test_cpu_selection_native_rejects_undersized_counts_output():
+    counts_under = torch.empty(16, dtype=torch.int64)[:2]
+    with pytest.raises(RuntimeError, match="output capacity"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.tensor([10, 20, 30], dtype=torch.int64),
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.empty(2, dtype=torch.int64),
+            torch.empty(2, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            counts_under,
+            2,
+            2,
+        )

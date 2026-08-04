@@ -168,12 +168,21 @@ void swapatt_cpu_select_retention(
                       evicted_indices.scalar_type() == int64 &&
                       counts.scalar_type() == int64,
                   "CPU selection dtype mismatch");
+  STD_TORCH_CHECK(
+      candidate_positions.is_contiguous() && candidate_scores.is_contiguous() &&
+          sink_positions.is_contiguous() &&
+          current_l3_positions.is_contiguous() && l2_indices.is_contiguous() &&
+          l3_indices.is_contiguous() && evicted_indices.is_contiguous() &&
+          counts.is_contiguous(),
+      "CPU selection tensors must be contiguous");
   const int64_t N = candidate_positions.size(0);
   STD_TORCH_CHECK(candidate_scores.size(0) == N, "score count mismatch");
   STD_TORCH_CHECK(l2_budget >= 0 && l3_budget >= 0 &&
                       l2_indices.size(0) >= l2_budget &&
                       l3_indices.size(0) >= l3_budget,
                   "invalid selection budget");
+  STD_TORCH_CHECK(evicted_indices.size(0) >= N && counts.size(0) >= 4,
+                  "insufficient selection output capacity");
   const int64_t S = sink_positions.size(0);
   STD_TORCH_CHECK(S <= l2_budget, "sink count exceeds l2 budget");
   const int64_t M = current_l3_positions.size(0);
@@ -195,6 +204,9 @@ void swapatt_cpu_select_retention(
   for (int64_t i = 0; i < N; ++i) {
     STD_TORCH_CHECK(std::isfinite(sco[i]), "non-finite retention score");
     STD_TORCH_CHECK(pos[i] >= 0, "negative candidate position");
+    for (int64_t j = 0; j < i; ++j) {
+      STD_TORCH_CHECK(pos[j] != pos[i], "duplicate candidate positions");
+    }
   }
   for (int64_t s = 0; s < S; ++s) {
     STD_TORCH_CHECK(sinks[s] >= 0, "negative sink position");
