@@ -316,6 +316,8 @@ def _validate_selection_inputs(
         raise ValueError("candidate count exceeds selection capacity")
     if sink_positions.shape[0] > buffers.l2_budget:
         raise ValueError("sink count exceeds l2 budget")
+    if sink_positions.unique().numel() != sink_positions.shape[0]:
+        raise ValueError("duplicate sink positions")
     if candidate_positions.unique().numel() != n:
         raise ValueError("duplicate candidate positions")
 

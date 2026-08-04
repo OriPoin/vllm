@@ -958,3 +958,36 @@ def test_cpu_selection_native_rejects_undersized_counts_output():
             2,
             2,
         )
+
+
+def test_cpu_selection_rejects_duplicate_sink_positions():
+    # Oracle semantics: sink positions are a set, so duplicates are
+    # structurally impossible there; the wrapper rejects them clearly.
+    assert _reference_selection(
+        [10, 20, 30], [1.0, 2.0, 3.0], {10}, set(), 2, 2
+    ) == _reference_selection([10, 20, 30], [1.0, 2.0, 3.0], {10}, set(), 2, 2)
+    buffers = RetentionSelectionBuffers.make(torch.device("cpu"), 2, 2, capacity=8)
+    buffers.scores[:3].copy_(torch.tensor([1.0, 2.0, 3.0]))
+    with pytest.raises(ValueError, match="duplicate sink positions"):
+        cpu_select_retention_into(
+            buffers,
+            torch.tensor([10, 20, 30], dtype=torch.int64),
+            torch.tensor([10, 10], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+        )
+
+
+def test_cpu_selection_native_rejects_duplicate_sink_positions():
+    with pytest.raises(RuntimeError, match="duplicate sink positions"):
+        torch.ops._C.swapatt_cpu_select_retention(
+            torch.tensor([10, 20, 30], dtype=torch.int64),
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+            torch.tensor([10, 10], dtype=torch.int64),
+            torch.tensor([], dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            torch.empty(8, dtype=torch.int64),
+            torch.empty(4, dtype=torch.int64),
+            2,
+            2,
+        )

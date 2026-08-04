@@ -210,6 +210,9 @@ void swapatt_cpu_select_retention(
   }
   for (int64_t s = 0; s < S; ++s) {
     STD_TORCH_CHECK(sinks[s] >= 0, "negative sink position");
+    for (int64_t t = 0; t < s; ++t) {
+      STD_TORCH_CHECK(sinks[t] != sinks[s], "duplicate sink positions");
+    }
   }
   for (int64_t m = 0; m < M; ++m) {
     STD_TORCH_CHECK(cur_l3[m] >= 0, "negative current L3 position");
