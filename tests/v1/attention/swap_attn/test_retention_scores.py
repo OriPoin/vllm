@@ -12,7 +12,11 @@ assertion uses exact bit equality, never allclose.
 import pytest
 import torch
 
-from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
+from vllm.v1.attention.backends.swap_attn.retention import (
+    CandidateRef,
+    CandidateSource,
+    IndexedKeySpan,
+)
 from vllm.v1.attention.backends.swap_attn.retention_scores import (
     cpu_retention_scores_into,
 )
@@ -41,10 +45,16 @@ def _score_oracle(query, keys, scale, num_kv_groups):
                 for d in range(query.shape[1]):
                     q = query[q_head, d].float()
                     k = keys[i, kv, d].float()
+                    if not torch.isfinite(q):
+                        raise ValueError("non-finite retention query")
+                    if not torch.isfinite(k):
+                        raise ValueError("non-finite retention key")
                     dot = dot + q * k
                 dot = dot * scale_t
                 acc = acc + dot
         acc = acc / heads_t
+        if not torch.isfinite(acc):
+            raise ValueError("non-finite retention score")
         out[i] = acc
     return out
 
@@ -81,6 +91,103 @@ def test_cpu_scores_reject_non_finite_query():
         cpu_retention_scores_into(
             scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2
         )
+
+
+def test_cpu_scores_reject_non_finite_key():
+    query = torch.zeros(16, 128, dtype=torch.float16)
+    keys = torch.zeros(1, 8, 128, dtype=torch.float16)
+    keys[0, 0, 0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite retention query/key"):
+        cpu_retention_scores_into(
+            torch.empty(1, dtype=torch.float32),
+            query,
+            keys,
+            IndexedKeySpan(0, 1),
+            _SCALE,
+        )
+
+
+def test_score_oracle_rejects_non_finite_query():
+    query = torch.zeros(16, 128, dtype=torch.float16)
+    query[0, 0] = float("nan")
+    keys = torch.zeros(1, 8, 128, dtype=torch.float16)
+    with pytest.raises(ValueError, match="non-finite retention query"):
+        _score_oracle(query, keys, _SCALE, 2)
+
+
+def test_score_oracle_rejects_non_finite_key():
+    query = torch.zeros(16, 128, dtype=torch.float16)
+    keys = torch.zeros(1, 8, 128, dtype=torch.float16)
+    keys[0, 0, 0] = float("inf")
+    with pytest.raises(ValueError, match="non-finite retention key"):
+        _score_oracle(query, keys, _SCALE, 2)
+
+
+def test_score_oracle_rejects_non_finite_generated_score():
+    query = torch.ones(16, 128, dtype=torch.float16)
+    keys = torch.ones(1, 8, 128, dtype=torch.float16)
+    with pytest.raises(ValueError, match="non-finite retention score"):
+        _score_oracle(query, keys, float("inf"), 2)
+
+
+def test_candidate_refs_do_not_advertise_generated_ordering():
+    assert "__lt__" not in CandidateRef.__dict__
+    refs = [
+        CandidateRef(CandidateSource.TARGET, 2),
+        CandidateRef(CandidateSource.COLD, 1),
+    ]
+    with pytest.raises(TypeError):
+        refs[0] < refs[1]
+
+
+def test_wrapper_rejects_negative_and_out_of_range_spans():
+    query = torch.zeros(16, 128, dtype=torch.float16)
+    keys = torch.zeros(4, 8, 128, dtype=torch.float16)
+    with pytest.raises(ValueError, match="non-negative"):
+        cpu_retention_scores_into(
+            torch.empty(1, dtype=torch.float32),
+            query,
+            keys,
+            IndexedKeySpan(-1, 1),
+            _SCALE,
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        cpu_retention_scores_into(
+            torch.empty(2, dtype=torch.float32),
+            query,
+            keys,
+            IndexedKeySpan(3, 2),
+            _SCALE,
+        )
+
+
+def test_native_rejects_invalid_spans_and_non_finite_key_or_score():
+    query = torch.zeros(16, 128, dtype=torch.float16)
+    keys = torch.zeros(4, 8, 128, dtype=torch.float16)
+    scores = torch.empty(1, dtype=torch.float32)
+    native = torch.ops._C.swapatt_cpu_retention_scores
+
+    with pytest.raises(RuntimeError, match="span out of range"):
+        native(query, keys, scores, -1, 1, _SCALE, 2)
+    with pytest.raises(RuntimeError, match="span out of range"):
+        native(query, keys, scores, 4, 1, _SCALE, 2)
+    with pytest.raises(RuntimeError, match="span out of range"):
+        native(query, keys, scores, 2**63 - 1, 1, _SCALE, 2)
+
+    keys[0, 0, 0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite retention query/key"):
+        native(query, keys, scores, 0, 1, _SCALE, 2)
+
+    keys.zero_()
+    with pytest.raises(RuntimeError, match="non-finite retention scale"):
+        native(query, keys, scores, 0, 1, float("inf"), 2)
+
+    large = torch.full(
+        (1, 8, 128), torch.finfo(torch.float16).max, dtype=torch.float16
+    )
+    query.fill_(torch.finfo(torch.float16).max)
+    with pytest.raises(RuntimeError, match="non-finite retention score"):
+        native(query, large, scores, 0, 1, 1e30, 2)
 
 
 def test_cpu_scores_validate_shapes():

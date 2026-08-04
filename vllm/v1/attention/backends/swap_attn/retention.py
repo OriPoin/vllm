@@ -30,7 +30,7 @@ class CandidateSource(enum.Enum):
     TARGET = "TARGET"
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True)
 class CandidateRef:
     """Metadata reference to one candidate key row.
 

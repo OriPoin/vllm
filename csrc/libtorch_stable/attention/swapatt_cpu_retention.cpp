@@ -73,9 +73,10 @@ void validate_score_inputs(const torch::stable::Tensor& query,
                   "retention GQA divisibility violated");
   STD_TORCH_CHECK(q_heads / num_kv_groups == kv_heads,
                   "retention GQA head mapping mismatch");
-  STD_TORCH_CHECK(
-      key_start >= 0 && key_count >= 0 && key_start + key_count <= keys.size(0),
-      "retention key span out of range");
+  const bool span_valid = key_start >= 0 && key_count >= 0 &&
+                          key_start <= keys.size(0) &&
+                          key_count <= keys.size(0) - key_start;
+  STD_TORCH_CHECK(span_valid, "retention key span out of range");
   STD_TORCH_CHECK(scores.size(0) == key_count,
                   "retention score count mismatch");
 }
@@ -98,6 +99,7 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
       reinterpret_cast<const uint16_t*>(keys.const_data_ptr());
   float* scores_ptr = reinterpret_cast<float*>(scores.mutable_data_ptr());
   const float scale_f = static_cast<float>(scale);
+  STD_TORCH_CHECK(std::isfinite(scale_f), "non-finite retention scale");
 
   for (int64_t i = 0; i < key_count; ++i) {
     const int64_t key_row = key_start + i;
