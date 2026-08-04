@@ -260,3 +260,140 @@ def test_cpu_scores_validate_shapes():
             _SCALE,
             3,
         )
+
+
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+@_CUDA
+@pytest.mark.parametrize("rows", [1, 7, 512])
+def test_cuda_scores_match_cpu_bits(rows):
+    g = torch.Generator().manual_seed(200 + rows)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(rows, 8, 128, generator=g).half()
+    cpu_scores = torch.empty(rows, dtype=torch.float32)
+    cpu_retention_scores_into(
+        cpu_scores, query, keys, IndexedKeySpan(0, rows), _SCALE, 2
+    )
+    gpu_scores = torch.empty(rows, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_retention_scores_into,
+    )
+
+    cuda_retention_scores_into(
+        gpu_scores,
+        query.cuda(),
+        keys.cuda(),
+        IndexedKeySpan(0, rows),
+        _SCALE,
+        2,
+        status,
+    )
+    assert torch.equal(cpu_scores, gpu_scores.cpu())
+
+
+@_CUDA
+def test_cuda_scores_match_fp32_oracle_bits():
+    g = torch.Generator().manual_seed(77)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(64, 8, 128, generator=g).half()
+    scores = torch.empty(64, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_retention_scores_into,
+    )
+
+    cuda_retention_scores_into(
+        scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 64), _SCALE, 2,
+        status
+    )
+    assert torch.equal(scores.cpu(), _score_oracle(query, keys, _SCALE, 2))
+
+
+@_CUDA
+def test_cuda_scores_reject_non_finite_key_via_status():
+    g = torch.Generator().manual_seed(9)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(4, 8, 128, generator=g).half()
+    keys[2, 4, 63] = float("inf")
+    scores = torch.empty(4, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_retention_scores_into,
+    )
+
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_retention_scores_into(
+            scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 4), _SCALE, 2,
+            status
+        )
+
+
+@_CUDA
+def test_cuda_scores_can_defer_caller_owned_status_check():
+    g = torch.Generator().manual_seed(10)
+    query = torch.randn(16, 128, generator=g).half().cuda()
+    keys = torch.randn(4, 8, 128, generator=g).half().cuda()
+    keys[1, 0, 0] = float("nan")
+    scores = torch.empty(4, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        _check_status,
+        cuda_retention_scores_into,
+    )
+
+    cuda_retention_scores_into(
+        scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2, status,
+        check_status=False,
+    )
+    torch.cuda.current_stream().synchronize()
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        _check_status(status, "cuda_retention_scores_into")
+
+
+@_CUDA
+def test_cuda_scores_reject_deferred_check_without_owned_status():
+    query = torch.zeros(16, 128, dtype=torch.float16, device="cuda")
+    keys = torch.zeros(1, 8, 128, dtype=torch.float16, device="cuda")
+    scores = torch.empty(1, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="caller-owned status"):
+        cuda_retention_scores_into(
+            scores, query, keys, IndexedKeySpan(0, 1), _SCALE,
+            check_status=False,
+        )
+
+
+@_CUDA
+def test_cuda_native_rejects_non_finite_query_empty_span():
+    query = torch.zeros(16, 128, dtype=torch.float16, device="cuda")
+    query[0, 0] = float("nan")
+    keys = torch.empty(0, 8, 128, dtype=torch.float16, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_retention_scores(
+        query, keys, torch.empty(0, dtype=torch.float32, device="cuda"), status,
+        0, 0, _SCALE, 2,
+    )
+    torch.cuda.current_stream().synchronize()
+    from vllm.v1.attention.backends.swap_attn.retention_scores import _check_status
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        _check_status(status, "swapatt_cuda_retention_scores")
+
+
+@_CUDA
+def test_cuda_wrapper_rejects_non_finite_query_empty_span():
+    query = torch.zeros(16, 128, dtype=torch.float16, device="cuda")
+    query[0, 0] = float("nan")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_retention_scores_into,
+    )
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_retention_scores_into(
+            torch.empty(0, dtype=torch.float32, device="cuda"), query,
+            torch.empty(0, 8, 128, dtype=torch.float16, device="cuda"),
+            IndexedKeySpan(0, 0), _SCALE,
+        )

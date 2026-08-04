@@ -11,6 +11,7 @@ event-driven waits).
 """
 
 import torch
+import math
 
 from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
 
@@ -75,3 +76,55 @@ def cpu_retention_scores_into(
     torch.ops._C.swapatt_cpu_retention_scores(
         query, keys, scores, span.start, span.length, scale, num_kv_groups
     )
+
+
+def _resolve_status(status: torch.Tensor | None, device: torch.device) -> torch.Tensor:
+    if status is None:
+        return torch.zeros(1, dtype=torch.int32, device=device)
+    if (
+        status.ndim != 1 or status.shape[0] != 1 or status.dtype != torch.int32
+        or status.device != device or not status.is_contiguous()
+    ):
+        raise ValueError("status must be int32 contiguous [1] on the op device")
+    status.zero_()
+    return status
+
+
+def _check_status(status: torch.Tensor, op: str) -> None:
+    code = int(status.item())
+    if code:
+        raise RuntimeError(
+            f"{op}: non-finite or invalid retention input (status={code})"
+        )
+
+
+def cuda_retention_scores_into(
+    scores: torch.Tensor,
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    span: IndexedKeySpan,
+    scale: float,
+    num_kv_groups: int = 2,
+    status: torch.Tensor | None = None,
+    *,
+    check_status: bool = True,
+) -> None:
+    _validate_score_common(scores, query, span, num_kv_groups)
+    if keys.ndim != 3 or keys.shape[1:] != (_KV_HEAD, _HEAD_DIM):
+        raise ValueError("retention keys must be [num_rows, 8, 128]")
+    if keys.dtype != torch.float16:
+        raise ValueError("retention keys must be FP16")
+    if span.start > keys.shape[0] or span.length > keys.shape[0] - span.start:
+        raise ValueError("retention key span out of range")
+    if query.device.type != "cuda" or keys.device != query.device or scores.device != query.device:
+        raise ValueError("cuda_retention_scores_into requires same-device CUDA tensors")
+    if not check_status and status is None:
+        raise ValueError("deferred check requires a caller-owned status tensor")
+    if not math.isfinite(float(scale)):
+        raise ValueError("non-finite retention scale")
+    status_t = _resolve_status(status, scores.device)
+    torch.ops._C.swapatt_cuda_retention_scores(
+        query, keys, scores, status_t, span.start, span.length, scale, num_kv_groups
+    )
+    if check_status:
+        _check_status(status_t, "cuda_retention_scores_into")
