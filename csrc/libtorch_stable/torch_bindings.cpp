@@ -11,6 +11,12 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
                                    int64_t key_start, int64_t key_count,
                                    double scale, int64_t num_kv_groups);
 
+void swapatt_cuda_paged_retention_scores(
+    const torch::stable::Tensor& query, const torch::stable::Tensor& kv_cache,
+    const torch::stable::Tensor& block_table, torch::stable::Tensor& scores,
+    torch::stable::Tensor& status, int64_t abs_start, int64_t count,
+    double scale, int64_t num_kv_groups);
+
 // Register ops with STABLE_TORCH_LIBRARY for libtorch stable ABI compatibility.
 // Note: We register under namespace "_C" so ops are accessible as
 // torch.ops._C.<op_name> for compatibility with existing code.
@@ -620,6 +626,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "swapatt_cuda_retention_scores(Tensor query, Tensor keys, Tensor! "
       "scores, Tensor! status, int key_start, int key_count, float scale, "
       "int num_kv_groups) -> ()");
+  ops.def(
+      "swapatt_cuda_paged_retention_scores(Tensor query, Tensor kv_cache, "
+      "Tensor block_table, Tensor! scores, Tensor! status, int abs_start, "
+      "int count, float scale, int num_kv_groups) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
@@ -744,6 +754,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("selective_scan_fwd", TORCH_BOX(&selective_scan_fwd));
   ops.impl("swapatt_cuda_retention_scores",
            TORCH_BOX(&swapatt_cuda_retention_scores));
+  ops.impl("swapatt_cuda_paged_retention_scores",
+           TORCH_BOX(&swapatt_cuda_paged_retention_scores));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {

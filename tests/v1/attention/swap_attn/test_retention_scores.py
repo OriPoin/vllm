@@ -67,9 +67,7 @@ def test_cpu_scores_match_fp32_oracle_bits(rows):
     query = torch.randn(16, 128, generator=g).half()
     keys = torch.randn(rows, 8, 128, generator=g).half()
     scores = torch.empty(rows, dtype=torch.float32)
-    cpu_retention_scores_into(
-        scores, query, keys, IndexedKeySpan(0, rows), _SCALE, 2
-    )
+    cpu_retention_scores_into(scores, query, keys, IndexedKeySpan(0, rows), _SCALE, 2)
     assert torch.equal(scores, _score_oracle(query, keys, _SCALE, 2))
 
 
@@ -90,9 +88,7 @@ def test_cpu_scores_reject_non_finite_query():
     keys = torch.randn(4, 8, 128, generator=g).half()
     scores = torch.empty(4, dtype=torch.float32)
     with pytest.raises(RuntimeError, match="non-finite retention query"):
-        cpu_retention_scores_into(
-            scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2
-        )
+        cpu_retention_scores_into(scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2)
 
 
 def test_cpu_scores_reject_non_finite_query_empty_span():
@@ -176,7 +172,7 @@ def test_candidate_refs_do_not_advertise_generated_ordering():
         CandidateRef(CandidateSource.COLD, 1),
     ]
     with pytest.raises(TypeError):
-        refs[0] < refs[1]
+        assert refs[0] < refs[1]
 
 
 def test_wrapper_rejects_negative_and_out_of_range_spans():
@@ -221,9 +217,7 @@ def test_native_rejects_invalid_spans_and_non_finite_key_or_score():
     with pytest.raises(RuntimeError, match="non-finite retention scale"):
         native(query, keys, scores, 0, 1, float("inf"), 2)
 
-    large = torch.full(
-        (1, 8, 128), torch.finfo(torch.float16).max, dtype=torch.float16
-    )
+    large = torch.full((1, 8, 128), torch.finfo(torch.float16).max, dtype=torch.float16)
     query.fill_(torch.finfo(torch.float16).max)
     with pytest.raises(RuntimeError, match="non-finite retention score"):
         native(query, large, scores, 0, 1, 1e30, 2)
@@ -305,8 +299,7 @@ def test_cuda_scores_match_fp32_oracle_bits():
     )
 
     cuda_retention_scores_into(
-        scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 64), _SCALE, 2,
-        status
+        scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 64), _SCALE, 2, status
     )
     assert torch.equal(scores.cpu(), _score_oracle(query, keys, _SCALE, 2))
 
@@ -325,8 +318,7 @@ def test_cuda_scores_reject_non_finite_key_via_status():
 
     with pytest.raises(RuntimeError, match="non-finite or invalid"):
         cuda_retention_scores_into(
-            scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 4), _SCALE, 2,
-            status
+            scores, query.cuda(), keys.cuda(), IndexedKeySpan(0, 4), _SCALE, 2, status
         )
 
 
@@ -344,7 +336,13 @@ def test_cuda_scores_can_defer_caller_owned_status_check():
     )
 
     cuda_retention_scores_into(
-        scores, query, keys, IndexedKeySpan(0, 4), _SCALE, 2, status,
+        scores,
+        query,
+        keys,
+        IndexedKeySpan(0, 4),
+        _SCALE,
+        2,
+        status,
         check_status=False,
     )
     torch.cuda.current_stream().synchronize()
@@ -363,7 +361,11 @@ def test_cuda_scores_reject_deferred_check_without_owned_status():
 
     with pytest.raises(ValueError, match="caller-owned status"):
         cuda_retention_scores_into(
-            scores, query, keys, IndexedKeySpan(0, 1), _SCALE,
+            scores,
+            query,
+            keys,
+            IndexedKeySpan(0, 1),
+            _SCALE,
             check_status=False,
         )
 
@@ -375,11 +377,18 @@ def test_cuda_native_rejects_non_finite_query_empty_span():
     keys = torch.empty(0, 8, 128, dtype=torch.float16, device="cuda")
     status = torch.zeros(1, dtype=torch.int32, device="cuda")
     torch.ops._C.swapatt_cuda_retention_scores(
-        query, keys, torch.empty(0, dtype=torch.float32, device="cuda"), status,
-        0, 0, _SCALE, 2,
+        query,
+        keys,
+        torch.empty(0, dtype=torch.float32, device="cuda"),
+        status,
+        0,
+        0,
+        _SCALE,
+        2,
     )
     torch.cuda.current_stream().synchronize()
     from vllm.v1.attention.backends.swap_attn.retention_scores import _check_status
+
     with pytest.raises(RuntimeError, match="non-finite or invalid"):
         _check_status(status, "swapatt_cuda_retention_scores")
 
@@ -391,9 +400,374 @@ def test_cuda_wrapper_rejects_non_finite_query_empty_span():
     from vllm.v1.attention.backends.swap_attn.retention_scores import (
         cuda_retention_scores_into,
     )
+
     with pytest.raises(RuntimeError, match="non-finite or invalid"):
         cuda_retention_scores_into(
-            torch.empty(0, dtype=torch.float32, device="cuda"), query,
+            torch.empty(0, dtype=torch.float32, device="cuda"),
+            query,
             torch.empty(0, 8, 128, dtype=torch.float16, device="cuda"),
-            IndexedKeySpan(0, 0), _SCALE,
+            IndexedKeySpan(0, 0),
+            _SCALE,
+        )
+
+
+def _paged_case(seed, rows, block_size=16, num_blocks=8):
+    g = torch.Generator().manual_seed(seed)
+    query = torch.randn(16, 128, generator=g).half()
+    keys = torch.randn(rows, 8, 128, generator=g).half()
+    kv_cache_cpu = torch.zeros(num_blocks, 2, block_size, 8, 128, dtype=torch.float16)
+    for i in range(rows):
+        block = i // block_size
+        off = i % block_size
+        kv_cache_cpu[block, 0, off] = keys[i]
+    block_table = torch.arange(num_blocks, dtype=torch.int64)
+    return query, keys, kv_cache_cpu, block_table
+
+
+@_CUDA
+def test_cuda_paged_scores_match_dense_cpu_bits():
+    query, keys, kv_cache_cpu, block_table = _paged_case(99, 97)
+    cpu_scores = torch.empty(97, dtype=torch.float32)
+    cpu_retention_scores_into(cpu_scores, query, keys, IndexedKeySpan(0, 97), _SCALE, 2)
+    gpu_scores = torch.empty(97, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    cuda_paged_retention_scores_into(
+        gpu_scores,
+        query.cuda(),
+        kv_cache_cpu.cuda(),
+        block_table.cuda(),
+        0,
+        97,
+        _SCALE,
+        2,
+        status,
+    )
+    assert torch.equal(cpu_scores, gpu_scores.cpu())
+
+
+@_CUDA
+def test_cuda_paged_scores_honor_abs_start():
+    query, keys, kv_cache_cpu, block_table = _paged_case(101, 97)
+    cpu_scores = torch.empty(50, dtype=torch.float32)
+    cpu_retention_scores_into(
+        cpu_scores, query, keys[17:67], IndexedKeySpan(0, 50), _SCALE, 2
+    )
+    gpu_scores = torch.empty(50, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    cuda_paged_retention_scores_into(
+        gpu_scores,
+        query.cuda(),
+        kv_cache_cpu.cuda(),
+        block_table.cuda(),
+        17,
+        50,
+        _SCALE,
+        2,
+        status,
+    )
+    assert torch.equal(cpu_scores, gpu_scores.cpu())
+
+
+@_CUDA
+def test_cuda_paged_scores_reject_non_finite_key_via_status():
+    query, keys, kv_cache_cpu, block_table = _paged_case(103, 4)
+    kv_cache_cpu[0, 0, 3, 2, 10] = float("nan")
+    scores = torch.empty(4, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            0,
+            4,
+            _SCALE,
+            2,
+            status,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_can_defer_caller_owned_status_check():
+    query, keys, kv_cache_cpu, block_table = _paged_case(104, 4)
+    kv_cache_cpu[0, 0, 2, 1, 9] = float("inf")
+    scores = torch.empty(4, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        _check_status,
+        cuda_paged_retention_scores_into,
+    )
+
+    cuda_paged_retention_scores_into(
+        scores,
+        query.cuda(),
+        kv_cache_cpu.cuda(),
+        block_table.cuda(),
+        0,
+        4,
+        _SCALE,
+        2,
+        status,
+        check_status=False,
+    )
+    torch.cuda.current_stream().synchronize()
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        _check_status(status, "cuda_paged_retention_scores_into")
+
+
+@_CUDA
+def test_cuda_paged_scores_reject_incomplete_block_table():
+    query, _, kv_cache_cpu, block_table = _paged_case(105, 17, num_blocks=2)
+    scores = torch.empty(17, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="block-table coverage"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table[:1].cuda(),
+            0,
+            17,
+            _SCALE,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_reject_offset_block_table_coverage():
+    query, _, kv_cache_cpu, _ = _paged_case(113, 34)
+    block_table = torch.arange(2, dtype=torch.int64)
+    scores = torch.empty(17, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="block-table coverage"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            17,
+            17,
+            _SCALE,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_reject_invalid_physical_block_id():
+    query, _, kv_cache_cpu, block_table = _paged_case(106, 1, num_blocks=1)
+    block_table[0] = 1
+    scores = torch.empty(1, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            0,
+            1,
+            _SCALE,
+            status=status,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_validate_non_finite_query_for_empty_range():
+    query, _, kv_cache_cpu, block_table = _paged_case(107, 0)
+    query[0, 0] = float("nan")
+    scores = torch.empty(0, dtype=torch.float32, device="cuda")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            0,
+            0,
+            _SCALE,
+            status=status,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_reject_int64_range_overflow():
+    query, _, kv_cache_cpu, block_table = _paged_case(108, 0)
+    scores = torch.empty(1, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="int64 range"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            2**63 - 1,
+            1,
+            _SCALE,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_require_same_device_and_contiguous_inputs():
+    query, _, kv_cache_cpu, block_table = _paged_case(109, 0)
+    query_cuda = query.cuda()
+    kv_cache_cuda = kv_cache_cpu.cuda()
+    block_table_cuda = block_table.cuda()
+    scores = torch.empty(0, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="same CUDA device"):
+        cuda_paged_retention_scores_into(
+            scores.cpu(),
+            query_cuda,
+            kv_cache_cuda,
+            block_table_cuda,
+            0,
+            0,
+            _SCALE,
+        )
+
+    noncontiguous_query = torch.zeros(16, 256, dtype=torch.float16, device="cuda")[
+        :, ::2
+    ]
+    with pytest.raises(ValueError, match="contiguous"):
+        cuda_paged_retention_scores_into(
+            scores,
+            noncontiguous_query,
+            kv_cache_cuda,
+            block_table_cuda,
+            0,
+            0,
+            _SCALE,
+        )
+
+
+@_CUDA
+@pytest.mark.parametrize(
+    "kv_cache",
+    [
+        torch.empty(8, 1, 16, 8, 128, dtype=torch.float16),
+        torch.empty(8, 2, 0, 8, 128, dtype=torch.float16),
+    ],
+)
+def test_cuda_paged_scores_require_two_planes_and_positive_block_size(kv_cache):
+    query, _, _, block_table = _paged_case(110, 0)
+    scores = torch.empty(0, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="2.*block_size"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache.cuda(),
+            block_table.cuda(),
+            0,
+            0,
+            _SCALE,
+        )
+
+
+@_CUDA
+def test_cuda_paged_scores_require_expected_cache_and_table_dtypes_and_ranks():
+    query, _, kv_cache_cpu, block_table = _paged_case(112, 0)
+    scores = torch.empty(0, dtype=torch.float32, device="cuda")
+    query_cuda = query.cuda()
+    cache_cuda = kv_cache_cpu.cuda()
+    table_cuda = block_table.cuda()
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="kv_cache must"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query_cuda,
+            cache_cuda[0],
+            table_cuda,
+            0,
+            0,
+            _SCALE,
+        )
+    with pytest.raises(ValueError, match="FP16"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query_cuda,
+            cache_cuda.float(),
+            table_cuda,
+            0,
+            0,
+            _SCALE,
+        )
+    with pytest.raises(ValueError, match="rank-1 int64"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query_cuda,
+            cache_cuda,
+            table_cuda.reshape(2, 4),
+            0,
+            0,
+            _SCALE,
+        )
+    with pytest.raises(ValueError, match="rank-1 int64"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query_cuda,
+            cache_cuda,
+            table_cuda.to(torch.int32),
+            0,
+            0,
+            _SCALE,
+        )
+
+
+@_CUDA
+@pytest.mark.parametrize("scale", [float("nan"), float("inf")])
+def test_cuda_paged_scores_reject_non_finite_scale(scale):
+    query, _, kv_cache_cpu, block_table = _paged_case(111, 0)
+    scores = torch.empty(0, dtype=torch.float32, device="cuda")
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_paged_retention_scores_into,
+    )
+
+    with pytest.raises(ValueError, match="non-finite retention scale"):
+        cuda_paged_retention_scores_into(
+            scores,
+            query.cuda(),
+            kv_cache_cpu.cuda(),
+            block_table.cuda(),
+            0,
+            0,
+            scale,
         )

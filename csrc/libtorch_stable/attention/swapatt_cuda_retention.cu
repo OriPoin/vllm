@@ -3,9 +3,11 @@
 #include "../ops.h"
 #include "../torch_utils.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -131,4 +133,200 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
       reinterpret_cast<float*>(scores.mutable_data_ptr()),
       reinterpret_cast<int32_t*>(status.mutable_data_ptr()), key_start,
       key_count, num_kv_groups, scale_f);
+}
+
+__global__ void swapatt_cuda_paged_retention_validate_kernel(
+    const uint16_t* __restrict__ query, const int64_t* __restrict__ block_table,
+    int32_t* __restrict__ status, int64_t block_table_start,
+    int64_t required_blocks, int64_t num_blocks) {
+  for (int64_t i = threadIdx.x; i < 16 * 128;) {
+    if (!::isfinite(half_to_float(query[i]))) {
+      set_status(status, 1);
+    }
+    if (i >= 16 * 128 - blockDim.x) {
+      break;
+    }
+    i += blockDim.x;
+  }
+
+  for (int64_t i = threadIdx.x; i < required_blocks;) {
+    const int64_t block_id = block_table[block_table_start + i];
+    if (block_id < 0 || block_id >= num_blocks) {
+      set_status(status, 1);
+    }
+    if (i >= required_blocks - blockDim.x) {
+      break;
+    }
+    i += blockDim.x;
+  }
+}
+
+__global__ void swapatt_cuda_paged_retention_scores_kernel(
+    const uint16_t* __restrict__ query,  // [16, 128]
+    const uint16_t* __restrict__ kv_cache,
+    // [num_blocks, 2, block_size, 8, 128]
+    const int64_t* __restrict__ block_table,  // [max_blocks]
+    float* __restrict__ scores,               // [count]
+    int32_t* __restrict__ status,             // [1]
+    int64_t abs_start, int64_t count, int64_t block_size, int64_t num_kv_groups,
+    int64_t q_heads, int64_t kv_heads, int64_t head_dim, int64_t num_blocks,
+    float scale) {
+  const int64_t first_row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t row = first_row; row < count;) {
+    if (status[0] != 0) {
+      return;
+    }
+    const int64_t position = abs_start + row;
+    const int64_t block_table_index = position / block_size;
+    const int64_t block_offset = position % block_size;
+    const int64_t block_id = block_table[block_table_index];
+    if (block_id < 0 || block_id >= num_blocks) {
+      set_status(status, 1);
+      return;
+    }
+    const int64_t kv_stride = kv_heads * head_dim;
+    const int64_t block_stride = 2 * block_size * kv_stride;
+    const uint16_t* k_row =
+        kv_cache + block_id * block_stride + block_offset * kv_stride;
+    float acc = 0.0F;
+    for (int64_t kv = 0; kv < kv_heads; ++kv) {
+      for (int64_t qh = 0; qh < num_kv_groups; ++qh) {
+        const int64_t q_head = kv * num_kv_groups + qh;
+        float dot = 0.0F;
+        for (int64_t d = 0; d < head_dim; ++d) {
+          const float qv = half_to_float(query[q_head * head_dim + d]);
+          const float kvv = half_to_float(k_row[kv * head_dim + d]);
+          if (!::isfinite(qv) || !::isfinite(kvv)) {
+            set_status(status, 1);
+            return;
+          }
+          dot = dot + qv * kvv;
+        }
+        dot = dot * scale;
+        acc = acc + dot;
+      }
+    }
+    acc = acc / static_cast<float>(q_heads);
+    if (!::isfinite(acc)) {
+      set_status(status, 2);
+      return;
+    }
+    scores[row] = acc;
+    if (row >= count - stride) {
+      break;
+    }
+    row += stride;
+  }
+}
+
+void swapatt_cuda_paged_retention_scores(
+    const torch::stable::Tensor& query, const torch::stable::Tensor& kv_cache,
+    const torch::stable::Tensor& block_table, torch::stable::Tensor& scores,
+    torch::stable::Tensor& status, int64_t abs_start, int64_t count,
+    double scale, int64_t num_kv_groups) {
+  const auto fp16 = torch::headeronly::ScalarType::Half;
+  const auto fp32 = torch::headeronly::ScalarType::Float;
+  const auto int64 = torch::headeronly::ScalarType::Long;
+  const auto int32 = torch::headeronly::ScalarType::Int;
+  STD_TORCH_CHECK(query.device().is_cuda() && kv_cache.device().is_cuda() &&
+                      block_table.device().is_cuda() &&
+                      scores.device().is_cuda() && status.device().is_cuda(),
+                  "paged retention tensors must be on CUDA");
+  STD_TORCH_CHECK(
+      query.get_device_index() == kv_cache.get_device_index() &&
+          query.get_device_index() == block_table.get_device_index() &&
+          query.get_device_index() == scores.get_device_index() &&
+          query.get_device_index() == status.get_device_index(),
+      "paged retention tensors must share a device");
+  STD_TORCH_CHECK(query.dim() == 2 && kv_cache.dim() == 5 &&
+                      block_table.dim() == 1 && scores.dim() == 1 &&
+                      status.dim() == 1 && status.size(0) == 1,
+                  "paged retention tensor ranks invalid");
+  STD_TORCH_CHECK(
+      query.scalar_type() == fp16 && kv_cache.scalar_type() == fp16 &&
+          block_table.scalar_type() == int64 && scores.scalar_type() == fp32 &&
+          status.scalar_type() == int32,
+      "paged retention dtype mismatch");
+  STD_TORCH_CHECK(query.is_contiguous() && kv_cache.is_contiguous() &&
+                      block_table.is_contiguous() && scores.is_contiguous() &&
+                      status.is_contiguous(),
+                  "paged retention inputs must be contiguous");
+  const int64_t q_heads = query.size(0);
+  const int64_t head_dim = query.size(1);
+  const int64_t num_blocks = kv_cache.size(0);
+  const int64_t planes = kv_cache.size(1);
+  const int64_t kv_heads = kv_cache.size(3);
+  const int64_t block_size = kv_cache.size(2);
+  STD_TORCH_CHECK(
+      q_heads == 16 && planes == 2 && block_size > 0 && kv_heads == 8 &&
+          head_dim == 128 && kv_cache.size(4) == 128,
+      "paged retention requires [num_blocks, 2, positive block_size, "
+      "8, 128] kv_cache");
+  STD_TORCH_CHECK(num_kv_groups > 0 && q_heads % num_kv_groups == 0 &&
+                      q_heads / num_kv_groups == kv_heads,
+                  "retention GQA mapping mismatch");
+  STD_TORCH_CHECK(abs_start >= 0 && count >= 0,
+                  "paged retention range must be non-negative");
+  STD_TORCH_CHECK(scores.size(0) == count, "paged score count mismatch");
+
+  const float scale_f = static_cast<float>(scale);
+  STD_TORCH_CHECK(std::isfinite(scale) && std::isfinite(scale_f),
+                  "non-finite retention scale");
+  constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+  STD_TORCH_CHECK(abs_start <= kInt64Max - count,
+                  "paged retention int64 range overflow");
+  constexpr int64_t kKvStride = 8 * 128;
+  STD_TORCH_CHECK(block_size <= kInt64Max / (2 * kKvStride),
+                  "paged retention block stride overflow");
+  const int64_t block_stride = 2 * block_size * kKvStride;
+  STD_TORCH_CHECK(num_blocks <= kInt64Max / block_stride,
+                  "paged retention cache size overflow");
+
+  const int64_t block_table_size = block_table.size(0);
+  int64_t required_blocks = 0;
+  int64_t block_table_start = 0;
+  if (count > 0) {
+    block_table_start = abs_start / block_size;
+    const int64_t block_offset = abs_start % block_size;
+    const int64_t full_blocks = count / block_size;
+    const int64_t remainder = count % block_size;
+    required_blocks = full_blocks;
+    if (remainder != 0) {
+      ++required_blocks;
+      if (block_offset != 0 && remainder > block_size - block_offset) {
+        ++required_blocks;
+      }
+    } else if (block_offset != 0) {
+      ++required_blocks;
+    }
+    STD_TORCH_CHECK(block_table_start <= block_table_size &&
+                        required_blocks <= block_table_size - block_table_start,
+                    "paged retention block-table coverage is insufficient");
+  }
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      scores.get_device_index());
+  auto stream = get_current_cuda_stream(scores.get_device_index());
+  constexpr int kThreads = 256;
+  constexpr int64_t kMaxGrid = 65535;
+  swapatt_cuda_paged_retention_validate_kernel<<<1, kThreads, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(query.const_data_ptr()),
+      reinterpret_cast<const int64_t*>(block_table.const_data_ptr()),
+      reinterpret_cast<int32_t*>(status.mutable_data_ptr()), block_table_start,
+      required_blocks, num_blocks);
+  if (count == 0) {
+    return;
+  }
+  const int64_t required_grid = count / kThreads + (count % kThreads != 0);
+  const int grid = static_cast<int>(std::min(required_grid, kMaxGrid));
+  swapatt_cuda_paged_retention_scores_kernel<<<grid, kThreads, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(query.const_data_ptr()),
+      reinterpret_cast<const uint16_t*>(kv_cache.const_data_ptr()),
+      reinterpret_cast<const int64_t*>(block_table.const_data_ptr()),
+      reinterpret_cast<float*>(scores.mutable_data_ptr()),
+      reinterpret_cast<int32_t*>(status.mutable_data_ptr()), abs_start, count,
+      block_size, num_kv_groups, q_heads, kv_heads, head_dim, num_blocks,
+      scale_f);
 }
