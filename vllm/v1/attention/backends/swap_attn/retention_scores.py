@@ -351,6 +351,47 @@ def cpu_select_retention_into(
     )
 
 
+def cuda_select_retention_into(
+    buffers: RetentionSelectionBuffers,
+    candidate_positions: torch.Tensor,
+    sink_positions: torch.Tensor,
+    current_l3_positions: torch.Tensor,
+    status: torch.Tensor | None = None,
+    *,
+    check_status: bool = True,
+) -> None:
+    """Run the stable selection on CUDA, writing tier indices into buffers.
+
+    Candidate scores must already be present in ``buffers.scores[:N]`` in
+    parallel with ``candidate_positions``. Synchronous status checking is the
+    default; an async caller may defer it only with caller-owned status storage
+    and must check before reading ``buffers`` or advancing the request.
+    """
+    _validate_selection_inputs(
+        buffers, candidate_positions, sink_positions, current_l3_positions
+    )
+    n = candidate_positions.shape[0]
+    if not check_status and status is None:
+        raise ValueError("deferred check requires a caller-owned status tensor")
+    status_t = _resolve_status(status, buffers.scores.device)
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        buffers.scores[:n],
+        sink_positions,
+        current_l3_positions,
+        buffers.rank_scratch[:n],
+        buffers.l2_indices,
+        buffers.l3_indices,
+        buffers.evicted_indices,
+        buffers.counts,
+        status_t,
+        buffers.l2_budget,
+        buffers.l3_budget,
+    )
+    if check_status:
+        _check_status(status_t, "cuda_select_retention_into")
+
+
 def read_selection(buffers: RetentionSelectionBuffers) -> StableSelection:
     """Read the last selection result from ``buffers`` into metadata.
 

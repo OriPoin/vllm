@@ -330,3 +330,207 @@ void swapatt_cuda_paged_retention_scores(
       block_size, num_kv_groups, q_heads, kv_heads, head_dim, num_blocks,
       scale_f);
 }
+
+namespace {
+
+__device__ __forceinline__ void insertion_sort_positions(int64_t* arr,
+                                                         int64_t n) {
+  for (int64_t i = 1; i < n; ++i) {
+    const int64_t value = arr[i];
+    int64_t j = i - 1;
+    while (j >= 0 && arr[j] > value) {
+      arr[j + 1] = arr[j];
+      --j;
+    }
+    arr[j + 1] = value;
+  }
+}
+
+__global__ void swapatt_cuda_select_retention_kernel(
+    const int64_t* __restrict__ candidate_positions,   // [N]
+    const float* __restrict__ candidate_scores,        // [N]
+    const int64_t* __restrict__ sink_positions,        // [S]
+    const int64_t* __restrict__ current_l3_positions,  // [M]
+    int64_t* __restrict__ rank_scratch,                // [N]
+    int64_t* __restrict__ l2_indices,                  // [l2_budget]
+    int64_t* __restrict__ l3_indices,                  // [l3_budget]
+    int64_t* __restrict__ evicted_indices,             // [N]
+    int64_t* __restrict__ counts,                      // [4]
+    int32_t* __restrict__ status,                      // [1]
+    int64_t N, int64_t S, int64_t M, int64_t l2_budget, int64_t l3_budget) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+  for (int64_t i = 0; i < N; ++i) {
+    if (!::isfinite(candidate_scores[i])) {
+      set_status(status, 1);
+      return;
+    }
+    if (candidate_positions[i] < 0) {
+      set_status(status, 2);
+      return;
+    }
+  }
+  // rank[i]: number of candidates strictly above i by
+  // (score descending, absolute position ascending).
+  for (int64_t i = 0; i < N; ++i) {
+    int64_t r = 0;
+    for (int64_t j = 0; j < N; ++j) {
+      if (candidate_scores[j] > candidate_scores[i] ||
+          (candidate_scores[j] == candidate_scores[i] &&
+           candidate_positions[j] < candidate_positions[i])) {
+        ++r;
+      }
+    }
+    rank_scratch[i] = r;
+  }
+  // Sink rows occupy the first S L2 slots in ascending position order.
+  int64_t l2_count = S;
+  for (int64_t s = 0; s < S; ++s) {
+    l2_indices[s] = sink_positions[s];
+  }
+  insertion_sort_positions(l2_indices, l2_count);
+  int64_t l3_count = 0;
+  int64_t evicted_count = 0;
+  for (int64_t r = 0; r < N; ++r) {
+    int64_t i = 0;
+    while (rank_scratch[i] != r) {
+      ++i;
+    }
+    bool is_sink = false;
+    for (int64_t s = 0; s < S; ++s) {
+      if (candidate_positions[i] == sink_positions[s]) {
+        is_sink = true;
+        break;
+      }
+    }
+    if (is_sink) {
+      continue;
+    }
+    const int64_t p = candidate_positions[i];
+    if (l2_count < l2_budget) {
+      l2_indices[l2_count++] = p;
+    } else if (l3_count < l3_budget) {
+      l3_indices[l3_count++] = p;
+    } else {
+      evicted_indices[evicted_count++] = p;
+    }
+  }
+  insertion_sort_positions(l2_indices, l2_count);
+  insertion_sort_positions(l3_indices, l3_count);
+  insertion_sort_positions(evicted_indices, evicted_count);
+  int64_t trigger = 0;
+  for (int64_t k = 0; k < l2_count; ++k) {
+    for (int64_t m = 0; m < M; ++m) {
+      if (current_l3_positions[m] == l2_indices[k]) {
+        trigger = 1;
+        break;
+      }
+    }
+    if (trigger) {
+      break;
+    }
+  }
+  counts[0] = l2_count;
+  counts[1] = l3_count;
+  counts[2] = evicted_count;
+  counts[3] = trigger;
+}
+
+}  // namespace
+
+void swapatt_cuda_select_retention(
+    const torch::stable::Tensor& candidate_positions,
+    const torch::stable::Tensor& candidate_scores,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& current_l3_positions,
+    torch::stable::Tensor& rank_scratch, torch::stable::Tensor& l2_indices,
+    torch::stable::Tensor& l3_indices, torch::stable::Tensor& evicted_indices,
+    torch::stable::Tensor& counts, torch::stable::Tensor& status,
+    int64_t l2_budget, int64_t l3_budget) {
+  const auto int64 = torch::headeronly::ScalarType::Long;
+  const auto fp32 = torch::headeronly::ScalarType::Float;
+  const auto int32 = torch::headeronly::ScalarType::Int;
+  STD_TORCH_CHECK(
+      candidate_positions.device().is_cuda() &&
+          candidate_scores.device().is_cuda() &&
+          sink_positions.device().is_cuda() &&
+          current_l3_positions.device().is_cuda() &&
+          rank_scratch.device().is_cuda() && l2_indices.device().is_cuda() &&
+          l3_indices.device().is_cuda() && evicted_indices.device().is_cuda() &&
+          counts.device().is_cuda() && status.device().is_cuda(),
+      "CUDA selection tensors must be on CUDA");
+  STD_TORCH_CHECK(
+      candidate_positions.get_device_index() ==
+              candidate_scores.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              sink_positions.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              current_l3_positions.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              rank_scratch.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              l2_indices.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              l3_indices.get_device_index() &&
+          candidate_positions.get_device_index() ==
+              evicted_indices.get_device_index() &&
+          candidate_positions.get_device_index() == counts.get_device_index() &&
+          candidate_positions.get_device_index() == status.get_device_index(),
+      "CUDA selection tensors must share a device");
+  STD_TORCH_CHECK(
+      candidate_positions.dim() == 1 && candidate_scores.dim() == 1 &&
+          sink_positions.dim() == 1 && current_l3_positions.dim() == 1 &&
+          rank_scratch.dim() == 1 && l2_indices.dim() == 1 &&
+          l3_indices.dim() == 1 && evicted_indices.dim() == 1 &&
+          counts.dim() == 1 && status.dim() == 1 && status.size(0) == 1,
+      "CUDA selection tensor ranks invalid");
+  STD_TORCH_CHECK(candidate_positions.scalar_type() == int64 &&
+                      candidate_scores.scalar_type() == fp32 &&
+                      sink_positions.scalar_type() == int64 &&
+                      current_l3_positions.scalar_type() == int64 &&
+                      rank_scratch.scalar_type() == int64 &&
+                      l2_indices.scalar_type() == int64 &&
+                      l3_indices.scalar_type() == int64 &&
+                      evicted_indices.scalar_type() == int64 &&
+                      counts.scalar_type() == int64 &&
+                      status.scalar_type() == int32,
+                  "CUDA selection dtype mismatch");
+  STD_TORCH_CHECK(
+      candidate_positions.is_contiguous() && candidate_scores.is_contiguous() &&
+          sink_positions.is_contiguous() &&
+          current_l3_positions.is_contiguous() &&
+          rank_scratch.is_contiguous() && l2_indices.is_contiguous() &&
+          l3_indices.is_contiguous() && evicted_indices.is_contiguous() &&
+          counts.is_contiguous() && status.is_contiguous(),
+      "CUDA selection tensors must be contiguous");
+  const int64_t N = candidate_positions.size(0);
+  STD_TORCH_CHECK(candidate_scores.size(0) == N, "score count mismatch");
+  STD_TORCH_CHECK(rank_scratch.size(0) >= N, "rank scratch too small");
+  STD_TORCH_CHECK(evicted_indices.size(0) >= N && counts.size(0) >= 4,
+                  "insufficient selection output capacity");
+  STD_TORCH_CHECK(l2_budget >= 0 && l3_budget >= 0 &&
+                      l2_indices.size(0) >= l2_budget &&
+                      l3_indices.size(0) >= l3_budget,
+                  "invalid selection budget");
+  const int64_t S = sink_positions.size(0);
+  STD_TORCH_CHECK(S <= l2_budget, "sink count exceeds l2 budget");
+  const int64_t M = current_l3_positions.size(0);
+  STD_TORCH_CHECK(N <= 2048, "candidate count exceeds 2048");
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      counts.get_device_index());
+  auto stream = get_current_cuda_stream();
+  swapatt_cuda_select_retention_kernel<<<1, 1, 0, stream>>>(
+      reinterpret_cast<const int64_t*>(candidate_positions.const_data_ptr()),
+      reinterpret_cast<const float*>(candidate_scores.const_data_ptr()),
+      reinterpret_cast<const int64_t*>(sink_positions.const_data_ptr()),
+      reinterpret_cast<const int64_t*>(current_l3_positions.const_data_ptr()),
+      reinterpret_cast<int64_t*>(rank_scratch.mutable_data_ptr()),
+      reinterpret_cast<int64_t*>(l2_indices.mutable_data_ptr()),
+      reinterpret_cast<int64_t*>(l3_indices.mutable_data_ptr()),
+      reinterpret_cast<int64_t*>(evicted_indices.mutable_data_ptr()),
+      reinterpret_cast<int64_t*>(counts.mutable_data_ptr()),
+      reinterpret_cast<int32_t*>(status.mutable_data_ptr()), N, S, M, l2_budget,
+      l3_budget);
+}

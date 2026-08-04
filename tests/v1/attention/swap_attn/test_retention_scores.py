@@ -991,3 +991,107 @@ def test_cpu_selection_native_rejects_duplicate_sink_positions():
             2,
             2,
         )
+
+
+@_CUDA
+@pytest.mark.parametrize("seed", range(40))
+def test_cuda_selection_matches_reference(seed):
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_select_retention_into,
+    )
+
+    n, positions, scores, sinks, l3 = _random_case(seed)
+    l2_budget, l3_budget = 16, 32
+    buffers = RetentionSelectionBuffers.make(
+        torch.device("cuda"), l2_budget, l3_budget, capacity=256
+    )
+    buffers.scores[:n].copy_(torch.tensor(scores, dtype=torch.float32, device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    cuda_select_retention_into(
+        buffers,
+        torch.tensor(positions, dtype=torch.int64, device="cuda"),
+        torch.tensor(sorted(sinks), dtype=torch.int64, device="cuda"),
+        torch.tensor(sorted(l3), dtype=torch.int64, device="cuda"),
+        status,
+    )
+    got = read_selection(buffers)
+    want = _reference_selection(positions, scores, sinks, l3, l2_budget, l3_budget)
+    assert got == want
+
+
+@_CUDA
+@pytest.mark.parametrize("seed", range(40))
+def test_cuda_selection_matches_cpu_bits(seed):
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_select_retention_into,
+    )
+
+    n, positions, scores, sinks, l3 = _random_case(seed)
+    l2_budget, l3_budget = 16, 32
+    cpu_buffers = RetentionSelectionBuffers.make(
+        torch.device("cpu"), l2_budget, l3_budget, capacity=256
+    )
+    cpu_buffers.scores[:n].copy_(torch.tensor(scores, dtype=torch.float32))
+    cpu_select_retention_into(
+        cpu_buffers,
+        torch.tensor(positions, dtype=torch.int64),
+        torch.tensor(sorted(sinks), dtype=torch.int64),
+        torch.tensor(sorted(l3), dtype=torch.int64),
+    )
+    gpu_buffers = RetentionSelectionBuffers.make(
+        torch.device("cuda"), l2_budget, l3_budget, capacity=256
+    )
+    gpu_buffers.scores[:n].copy_(
+        torch.tensor(scores, dtype=torch.float32, device="cuda")
+    )
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    cuda_select_retention_into(
+        gpu_buffers,
+        torch.tensor(positions, dtype=torch.int64, device="cuda"),
+        torch.tensor(sorted(sinks), dtype=torch.int64, device="cuda"),
+        torch.tensor(sorted(l3), dtype=torch.int64, device="cuda"),
+        status,
+    )
+    assert read_selection(cpu_buffers) == read_selection(gpu_buffers)
+
+
+@_CUDA
+def test_cuda_selection_rejects_non_finite_score_via_status():
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_select_retention_into,
+    )
+
+    buffers = RetentionSelectionBuffers.make(torch.device("cuda"), 2, 2, capacity=8)
+    buffers.scores[0] = float("nan")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_select_retention_into(
+            buffers,
+            torch.tensor([10], dtype=torch.int64, device="cuda"),
+            torch.tensor([], dtype=torch.int64, device="cuda"),
+            torch.tensor([], dtype=torch.int64, device="cuda"),
+            status,
+        )
+
+
+@_CUDA
+def test_cuda_selection_can_defer_caller_owned_status_check():
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        _check_status,
+        cuda_select_retention_into,
+    )
+
+    buffers = RetentionSelectionBuffers.make(torch.device("cuda"), 2, 2, capacity=8)
+    buffers.scores[0] = float("nan")
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    cuda_select_retention_into(
+        buffers,
+        torch.tensor([10], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        status,
+        check_status=False,
+    )
+    torch.cuda.current_stream().synchronize()
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        _check_status(status, "cuda_select_retention_into")

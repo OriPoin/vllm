@@ -17,6 +17,16 @@ void swapatt_cuda_paged_retention_scores(
     torch::stable::Tensor& status, int64_t abs_start, int64_t count,
     double scale, int64_t num_kv_groups);
 
+void swapatt_cuda_select_retention(
+    const torch::stable::Tensor& candidate_positions,
+    const torch::stable::Tensor& candidate_scores,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& current_l3_positions,
+    torch::stable::Tensor& rank_scratch, torch::stable::Tensor& l2_indices,
+    torch::stable::Tensor& l3_indices, torch::stable::Tensor& evicted_indices,
+    torch::stable::Tensor& counts, torch::stable::Tensor& status,
+    int64_t l2_budget, int64_t l3_budget);
+
 // Register ops with STABLE_TORCH_LIBRARY for libtorch stable ABI compatibility.
 // Note: We register under namespace "_C" so ops are accessible as
 // torch.ops._C.<op_name> for compatibility with existing code.
@@ -636,6 +646,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "swapatt_cuda_paged_retention_scores(Tensor query, Tensor kv_cache, "
       "Tensor block_table, Tensor! scores, Tensor! status, int abs_start, "
       "int count, float scale, int num_kv_groups) -> ()");
+  ops.def(
+      "swapatt_cuda_select_retention(Tensor candidate_positions, Tensor "
+      "candidate_scores, Tensor sink_positions, Tensor "
+      "current_l3_positions, Tensor! rank_scratch, Tensor! l2_indices, "
+      "Tensor! l3_indices, Tensor! evicted_indices, Tensor! counts, "
+      "Tensor! status, int l2_budget, int l3_budget) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
@@ -762,6 +778,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&swapatt_cuda_retention_scores));
   ops.impl("swapatt_cuda_paged_retention_scores",
            TORCH_BOX(&swapatt_cuda_paged_retention_scores));
+  ops.impl("swapatt_cuda_select_retention",
+           TORCH_BOX(&swapatt_cuda_select_retention));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
