@@ -1095,3 +1095,264 @@ def test_cuda_selection_can_defer_caller_owned_status_check():
     torch.cuda.current_stream().synchronize()
     with pytest.raises(RuntimeError, match="non-finite or invalid"):
         _check_status(status, "cuda_select_retention_into")
+
+
+def _cuda_native_rank_case(n, big=64):
+    """Safe tensors for direct native rejection tests.
+
+    ``candidate_positions``/``candidate_scores`` are size-``n`` views over
+    larger allocations, and ``rank_scratch`` is a size-``n`` view whose
+    underlying storage tail repeats ``0..n-1``. A pre-validation kernel that
+    (incorrectly) scans ranks for a missing value therefore terminates
+    deterministically inside the allocations instead of faulting, while
+    ``rank_scratch[0]`` stays a sentinel when validation rejects before the
+    rank scan.
+    """
+    storage_pos = torch.full((big,), 1000, dtype=torch.int64, device="cuda")
+    storage_sco = torch.full((big,), 0.5, dtype=torch.float32, device="cuda")
+    rank_storage = torch.cat(
+        [
+            torch.full((n,), n + 100, dtype=torch.int64, device="cuda"),
+            torch.arange(big - n, dtype=torch.int64, device="cuda") % n,
+        ]
+    )
+    return (
+        storage_pos[:n],
+        storage_sco[:n],
+        rank_storage[:n],
+        rank_storage,
+        n,
+    )
+
+
+def _assert_native_status(status, rank_scratch, rank_storage, code):
+    torch.cuda.current_stream().synchronize()
+    assert status.item() == code
+    # Validation must reject before any rank scan writes rank_scratch.
+    assert rank_scratch[0].item() == rank_storage[0].item()
+
+
+@_CUDA
+def test_cuda_selection_native_rejects_duplicate_candidates():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(3)
+    )
+    candidate_positions[:3].copy_(torch.tensor([10, 10, 20], device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    _assert_native_status(status, rank_scratch, rank_storage, 3)
+
+
+@_CUDA
+def test_cuda_selection_native_rejects_duplicate_sink_positions():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(3)
+    )
+    candidate_positions[:3].copy_(torch.tensor([10, 20, 30], device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([10, 10], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    _assert_native_status(status, rank_scratch, rank_storage, 5)
+
+
+@_CUDA
+def test_cuda_selection_native_rejects_negative_sink_position():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(3)
+    )
+    candidate_positions[:3].copy_(torch.tensor([10, 20, 30], device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([-5], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    _assert_native_status(status, rank_scratch, rank_storage, 4)
+
+
+@_CUDA
+def test_cuda_selection_native_rejects_negative_current_l3_position():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(2)
+    )
+    candidate_positions[:2].copy_(torch.tensor([10, 20], device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([-1], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    _assert_native_status(status, rank_scratch, rank_storage, 6)
+
+
+@_CUDA
+def test_cuda_selection_native_rejects_sink_not_among_candidates():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(2)
+    )
+    candidate_positions[:2].copy_(torch.tensor([10, 20], device="cuda"))
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([30], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    _assert_native_status(status, rank_scratch, rank_storage, 7)
+
+
+@_CUDA
+def test_cuda_selection_rejects_duplicate_candidates_via_status():
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_select_retention_into,
+    )
+
+    buffers = RetentionSelectionBuffers.make(torch.device("cuda"), 2, 2, capacity=8)
+    buffers.scores[:3].copy_(
+        torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device="cuda")
+    )
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="non-finite or invalid"):
+        cuda_select_retention_into(
+            buffers,
+            torch.tensor([10, 10, 20], dtype=torch.int64, device="cuda"),
+            torch.tensor([], dtype=torch.int64, device="cuda"),
+            torch.tensor([], dtype=torch.int64, device="cuda"),
+            status,
+        )
+
+
+@_CUDA
+def test_cuda_selection_status_is_first_nonzero_and_deterministic():
+    candidate_positions, candidate_scores, rank_scratch, rank_storage, n = (
+        _cuda_native_rank_case(3)
+    )
+    status = torch.zeros(1, dtype=torch.int32, device="cuda")
+    # Non-finite score wins over duplicate candidates in validation order.
+    candidate_positions[:3].copy_(torch.tensor([10, 10, 20], device="cuda"))
+    candidate_scores[0] = float("nan")
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    torch.cuda.current_stream().synchronize()
+    assert status.item() == 1
+    # A later kernel must not overwrite an already-set status.
+    candidate_scores[0] = 0.5
+    torch.ops._C.swapatt_cuda_select_retention(
+        candidate_positions,
+        candidate_scores,
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        rank_scratch,
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        torch.empty(n, dtype=torch.int64, device="cuda"),
+        torch.empty(4, dtype=torch.int64, device="cuda"),
+        status,
+        4,
+        4,
+    )
+    torch.cuda.current_stream().synchronize()
+    assert status.item() == 1
+    assert rank_scratch[0].item() == rank_storage[0].item()
+
+
+@_CUDA
+def test_cuda_selection_exact_tie_matches_cpu_and_reference():
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cuda_select_retention_into,
+    )
+
+    positions = [10, 20, 30, 40]
+    scores = [1.0, 1.0, 1.0, 1.0]
+    l2_budget, l3_budget = 2, 2
+    cpu_buffers = RetentionSelectionBuffers.make(
+        torch.device("cpu"), l2_budget, l3_budget, capacity=8
+    )
+    cpu_buffers.scores[:4].copy_(torch.tensor(scores, dtype=torch.float32))
+    cpu_select_retention_into(
+        cpu_buffers,
+        torch.tensor(positions, dtype=torch.int64),
+        torch.tensor([], dtype=torch.int64),
+        torch.tensor([], dtype=torch.int64),
+    )
+    gpu_buffers = RetentionSelectionBuffers.make(
+        torch.device("cuda"), l2_budget, l3_budget, capacity=8
+    )
+    gpu_buffers.scores[:4].copy_(
+        torch.tensor(scores, dtype=torch.float32, device="cuda")
+    )
+    cuda_select_retention_into(
+        gpu_buffers,
+        torch.tensor(positions, dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+        torch.tensor([], dtype=torch.int64, device="cuda"),
+    )
+    want = _reference_selection(positions, scores, set(), set(), 2, 2)
+    assert want.l2_positions == (10, 20)
+    assert want.l3_positions == (30, 40)
+    assert not want.trigger
+    assert read_selection(cpu_buffers) == want
+    assert read_selection(gpu_buffers) == want

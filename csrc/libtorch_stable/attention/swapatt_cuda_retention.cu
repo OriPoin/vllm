@@ -361,6 +361,14 @@ __global__ void swapatt_cuda_select_retention_kernel(
   if (threadIdx.x != 0 || blockIdx.x != 0) {
     return;
   }
+  // Single-thread validation mirroring swapatt_cpu_retention.cpp and the
+  // reference oracle. Every error sets a distinct status code and returns
+  // before any rank scan or output write, so a broken rank/selection
+  // invariant (e.g. duplicate positions) can never drive the rank scan out
+  // of bounds. Codes: 1 non-finite score, 2 negative candidate position,
+  // 3 duplicate candidate positions, 4 negative sink position,
+  // 5 duplicate sink positions, 6 negative current L3 position,
+  // 7 sink row not among candidates.
   for (int64_t i = 0; i < N; ++i) {
     if (!::isfinite(candidate_scores[i])) {
       set_status(status, 1);
@@ -368,6 +376,43 @@ __global__ void swapatt_cuda_select_retention_kernel(
     }
     if (candidate_positions[i] < 0) {
       set_status(status, 2);
+      return;
+    }
+    for (int64_t j = 0; j < i; ++j) {
+      if (candidate_positions[j] == candidate_positions[i]) {
+        set_status(status, 3);
+        return;
+      }
+    }
+  }
+  for (int64_t s = 0; s < S; ++s) {
+    if (sink_positions[s] < 0) {
+      set_status(status, 4);
+      return;
+    }
+    for (int64_t t = 0; t < s; ++t) {
+      if (sink_positions[t] == sink_positions[s]) {
+        set_status(status, 5);
+        return;
+      }
+    }
+  }
+  for (int64_t m = 0; m < M; ++m) {
+    if (current_l3_positions[m] < 0) {
+      set_status(status, 6);
+      return;
+    }
+  }
+  for (int64_t s = 0; s < S; ++s) {
+    bool found = false;
+    for (int64_t i = 0; i < N; ++i) {
+      if (candidate_positions[i] == sink_positions[s]) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      set_status(status, 7);
       return;
     }
   }

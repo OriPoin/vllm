@@ -303,6 +303,8 @@ def _validate_selection_inputs(
     candidate_positions: torch.Tensor,
     sink_positions: torch.Tensor,
     current_l3_positions: torch.Tensor,
+    *,
+    content_checks: bool = True,
 ) -> None:
     for name, t in (
         ("candidate_positions", candidate_positions),
@@ -316,6 +318,8 @@ def _validate_selection_inputs(
         raise ValueError("candidate count exceeds selection capacity")
     if sink_positions.shape[0] > buffers.l2_budget:
         raise ValueError("sink count exceeds l2 budget")
+    if not content_checks:
+        return
     if sink_positions.unique().numel() != sink_positions.shape[0]:
         raise ValueError("duplicate sink positions")
     if candidate_positions.unique().numel() != n:
@@ -367,8 +371,14 @@ def cuda_select_retention_into(
     default; an async caller may defer it only with caller-owned status storage
     and must check before reading ``buffers`` or advancing the request.
     """
+    # Content validation (duplicates) runs asynchronously inside the kernel;
+    # torch.unique here would launch a GPU sort and sync the host.
     _validate_selection_inputs(
-        buffers, candidate_positions, sink_positions, current_l3_positions
+        buffers,
+        candidate_positions,
+        sink_positions,
+        current_l3_positions,
+        content_checks=False,
     )
     n = candidate_positions.shape[0]
     if not check_status and status is None:
