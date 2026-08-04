@@ -10,8 +10,9 @@ wrappers read them synchronously in B1 (Subproject B2 replaces this with
 event-driven waits).
 """
 
-import torch
 import math
+
+import torch
 
 from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
 
@@ -116,7 +117,11 @@ def cuda_retention_scores_into(
         raise ValueError("retention keys must be FP16")
     if span.start > keys.shape[0] or span.length > keys.shape[0] - span.start:
         raise ValueError("retention key span out of range")
-    if query.device.type != "cuda" or keys.device != query.device or scores.device != query.device:
+    if (
+        query.device.type != "cuda"
+        or keys.device != query.device
+        or scores.device != query.device
+    ):
         raise ValueError("cuda_retention_scores_into requires same-device CUDA tensors")
     if not check_status and status is None:
         raise ValueError("deferred check requires a caller-owned status tensor")
