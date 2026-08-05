@@ -173,3 +173,107 @@ class RetentionReplayResult:
     confirmed_promotions: int
     demotions: int
     evictions: int
+
+
+def replay_accepted_queries(
+    partition: RetentionPartition,
+    accepted_inputs: Sequence[AcceptedInputRef],
+    selector: ReplayScoreSelector,
+    l1_budget: int,
+    l2_budget: int,
+    l3_budget: int,
+    sink_positions: frozenset[int],
+) -> RetentionReplayResult:
+    """Ordered accepted-query replay (design Section 15).
+
+    Runs one stable selection per accepted target input in ascending
+    absolute-position order, appending each input to L1, displacing the
+    oldest L1 row into the cold candidate set when L1 is full, and
+    removing permanently evicted rows from all later steps. Purely
+    metadata and K/V-free: every score arrives through ``selector``, and
+    ``CandidateRef`` sources are ``COLD``, ``L1``, or ``TARGET``.
+    """
+    if l1_budget < 1 or l2_budget < 1 or l3_budget < 1:
+        raise ValueError("budgets must be >= 1")
+    if len(sink_positions) > l2_budget:
+        raise ValueError("sink count exceeds l2 budget")
+    for a, b in zip(accepted_inputs, accepted_inputs[1:]):
+        if b.abs_position <= a.abs_position:
+            raise ValueError(
+                "accepted inputs must be in strictly ascending absolute-position order"
+            )
+    for i, a in enumerate(accepted_inputs):
+        if a.index != i:
+            raise ValueError(f"accepted input index out of order at {i}")
+    cold = frozenset(partition.l2_positions) | frozenset(partition.l3_positions)
+    if not sink_positions <= cold:
+        raise ValueError("sink row is not a current cold row")
+
+    l1 = list(partition.l1_positions)
+    l2 = set(partition.l2_positions)
+    l3 = set(partition.l3_positions)
+    evicted = set(partition.evicted_positions)
+    round_positions: set[int] = set()
+    steps: list[StableSelection] = []
+    confirmed_promotions = 0
+    demotions = 0
+    evictions = 0
+    prev_l2 = frozenset(l2)
+    prev_l3 = frozenset(l3)
+
+    for a in accepted_inputs:
+        round_positions.add(a.abs_position)
+        l1.append(a.abs_position)
+        displaced: CandidateRef | None = None
+        while len(l1) > l1_budget:
+            old = l1.pop(0)
+            source = (
+                CandidateSource.TARGET if old in round_positions else CandidateSource.L1
+            )
+            displaced = CandidateRef(source, old)
+        candidates = [CandidateRef(CandidateSource.COLD, p) for p in sorted(l2 | l3)]
+        if displaced is not None:
+            if displaced.abs_position in l2 or displaced.abs_position in l3:
+                raise RuntimeError("displaced row already retained")
+            candidates.append(displaced)
+        scores = list(selector.score(a, candidates))
+        if len(scores) != len(candidates):
+            raise ValueError("selector returned wrong score count")
+        if any(not math.isfinite(float(s)) for s in scores):
+            raise ValueError("non-finite replay score")
+        sel = select_retention(
+            candidates,
+            scores,
+            sink_positions,
+            l2_budget,
+            l3_budget,
+            prev_l3,
+        )
+        promoted = frozenset(sel.l2_positions) & prev_l3
+        demoted = frozenset(sel.l3_positions) & prev_l2
+        retained = frozenset(sel.l2_positions) | frozenset(sel.l3_positions)
+        evicted_step = {c.abs_position for c in candidates} - retained
+        confirmed_promotions += len(promoted)
+        demotions += len(demoted)
+        evictions += len(evicted_step)
+        evicted |= evicted_step
+        l2 = set(sel.l2_positions)
+        l3 = set(sel.l3_positions)
+        prev_l2 = frozenset(l2)
+        prev_l3 = frozenset(l3)
+        steps.append(sel)
+
+    final = RetentionPartition(
+        l1_positions=tuple(l1),
+        l2_positions=tuple(sorted(l2)),
+        l3_positions=tuple(sorted(l3)),
+        evicted_positions=frozenset(evicted),
+        generation=partition.generation + 1,
+    )
+    return RetentionReplayResult(
+        final=final,
+        steps=tuple(steps),
+        confirmed_promotions=confirmed_promotions,
+        demotions=demotions,
+        evictions=evictions,
+    )
