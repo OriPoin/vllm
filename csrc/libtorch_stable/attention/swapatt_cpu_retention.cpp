@@ -143,22 +143,20 @@ void swapatt_cpu_select_retention(
     int64_t l2_budget, int64_t l3_budget) {
   const auto int64 = torch::headeronly::ScalarType::Long;
   const auto fp32 = torch::headeronly::ScalarType::Float;
-  STD_TORCH_CHECK(candidate_positions.device().is_cpu() &&
-                      candidate_scores.device().is_cpu() &&
-                      sink_positions.device().is_cpu() &&
-                      current_l3_positions.device().is_cpu() &&
-                      l2_indices.device().is_cpu() &&
-                      l3_indices.device().is_cpu() &&
-                      evicted_indices.device().is_cpu() &&
-                      counts.device().is_cpu(),
-                  "CPU selection tensors must be on CPU");
-  STD_TORCH_CHECK(candidate_positions.dim() == 1 &&
-                      candidate_scores.dim() == 1 &&
-                      sink_positions.dim() == 1 &&
-                      current_l3_positions.dim() == 1 &&
-                      l2_indices.dim() == 1 && l3_indices.dim() == 1 &&
-                      evicted_indices.dim() == 1 && counts.dim() == 1,
-                  "CPU selection tensors must be rank-1");
+  STD_TORCH_CHECK(
+      candidate_positions.device().is_cpu() &&
+          candidate_scores.device().is_cpu() &&
+          sink_positions.device().is_cpu() &&
+          current_l3_positions.device().is_cpu() &&
+          l2_indices.device().is_cpu() && l3_indices.device().is_cpu() &&
+          evicted_indices.device().is_cpu() && counts.device().is_cpu(),
+      "CPU selection tensors must be on CPU");
+  STD_TORCH_CHECK(
+      candidate_positions.dim() == 1 && candidate_scores.dim() == 1 &&
+          sink_positions.dim() == 1 && current_l3_positions.dim() == 1 &&
+          l2_indices.dim() == 1 && l3_indices.dim() == 1 &&
+          evicted_indices.dim() == 1 && counts.dim() == 1,
+      "CPU selection tensors must be rank-1");
   STD_TORCH_CHECK(candidate_positions.scalar_type() == int64 &&
                       candidate_scores.scalar_type() == fp32 &&
                       sink_positions.scalar_type() == int64 &&

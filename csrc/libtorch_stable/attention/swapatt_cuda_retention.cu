@@ -32,8 +32,8 @@ __device__ __forceinline__ float half_to_float(uint16_t value) {
   } else if (exponent == 31) {
     bits = sign | 0x7F800000U | (mantissa << 13);
   } else {
-    bits = sign | (static_cast<uint32_t>(exponent + 112) << 23) |
-           (mantissa << 13);
+    bits =
+        sign | (static_cast<uint32_t>(exponent + 112) << 23) | (mantissa << 13);
   }
   return std::bit_cast<float>(bits);
 }
@@ -46,7 +46,8 @@ __global__ void retention_kernel(const uint16_t* query, const uint16_t* keys,
                                  float* scores, int32_t* status,
                                  int64_t key_start, int64_t key_count,
                                  int64_t groups, float scale) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row == 0) {
     for (int64_t i = 0; i < 16 * 128; ++i) {
       if (!::isfinite(half_to_float(query[i]))) {
@@ -105,7 +106,8 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
                       status.dim() == 1 && status.size(0) == 1,
                   "CUDA retention tensor ranks invalid");
   STD_TORCH_CHECK(query.scalar_type() == fp16 && keys.scalar_type() == fp16 &&
-                      scores.scalar_type() == fp32 && status.scalar_type() == int32,
+                      scores.scalar_type() == fp32 &&
+                      status.scalar_type() == int32,
                   "CUDA retention dtype mismatch");
   STD_TORCH_CHECK(query.is_contiguous() && keys.is_contiguous() &&
                       scores.is_contiguous() && status.is_contiguous(),
@@ -113,9 +115,9 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
   STD_TORCH_CHECK(query.size(0) == 16 && query.size(1) == 128 &&
                       keys.size(1) == 8 && keys.size(2) == 128,
                   "retention requires exact Qwen 16/8/128 dimensions");
-  STD_TORCH_CHECK(num_kv_groups > 0 && 16 % num_kv_groups == 0 &&
-                      16 / num_kv_groups == 8,
-                  "retention GQA mapping mismatch");
+  STD_TORCH_CHECK(
+      num_kv_groups > 0 && 16 % num_kv_groups == 0 && 16 / num_kv_groups == 8,
+      "retention GQA mapping mismatch");
   STD_TORCH_CHECK(key_start >= 0 && key_count >= 0 &&
                       key_start <= keys.size(0) &&
                       key_count <= keys.size(0) - key_start,
@@ -124,7 +126,8 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
                   "retention score count mismatch");
   const float scale_f = static_cast<float>(scale);
   STD_TORCH_CHECK(std::isfinite(scale_f), "non-finite retention scale");
-  const torch::stable::accelerator::DeviceGuard guard(scores.get_device_index());
+  const torch::stable::accelerator::DeviceGuard guard(
+      scores.get_device_index());
   auto stream = get_current_cuda_stream();
   const int64_t blocks = key_count == 0 ? 1 : (key_count + 255) / 256;
   retention_kernel<<<blocks, 256, 0, stream>>>(
