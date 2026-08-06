@@ -131,6 +131,9 @@ def create_scheduler(
             model="ngram", num_speculative_tokens=num_speculative_tokens
         )
         if speculative_method is not None:
+            if speculative_method == "swapatt_self":
+                # swapatt_self shares the target model; no draft model name.
+                spec_kwargs.pop("model")
             spec_kwargs["method"] = speculative_method
             spec_kwargs["prompt_lookup_max"] = num_speculative_tokens
             spec_kwargs["prompt_lookup_min"] = 1

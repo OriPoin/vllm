@@ -218,6 +218,12 @@ class SchedulerOutput:
     # freed from the encoder cache.
     free_encoder_mm_hashes: list[str]
 
+    # req_id -> proposal length d discarded atomically because the batch token
+    # budget could not fit all d+1 target rows. Only swapatt_self emits entries.
+    # The mandatory direct-target row is still scheduled when one row fits.
+    # (Defaulted so it can live after the required fields.)
+    discarded_spec_proposals: dict[str, int] = field(default_factory=dict)
+
     # Request IDs that are preempted in this step.
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None
@@ -256,6 +262,7 @@ class SchedulerOutput:
             num_scheduled_tokens={},
             total_num_scheduled_tokens=0,
             scheduled_spec_decode_tokens={},
+            discarded_spec_proposals={},
             scheduled_encoder_inputs={},
             num_common_prefix_blocks=[],
             finished_req_ids=set(),

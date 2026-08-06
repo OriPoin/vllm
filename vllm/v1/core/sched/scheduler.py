@@ -229,6 +229,7 @@ class Scheduler(SchedulerInterface):
         )
 
         speculative_config = vllm_config.speculative_config
+        self.speculative_config = speculative_config
         self.use_eagle = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.num_lookahead_tokens = 0
@@ -254,6 +255,11 @@ class Scheduler(SchedulerInterface):
                 # DSpark drafts a block of num_spec_tokens query tokens in which the
                 # anchor itself is the first prediction position (no separate bonus
                 # query), so it needs exactly num_spec_tokens lookahead slots.
+                self.num_lookahead_tokens = self.num_spec_tokens
+            if speculative_config.use_swapatt_self():
+                # K lookahead slots cover positions p+1..p+K: K draft-input mappings
+                # for positions p..p+K-1 plus the final target-only input at p+K
+                # (2026-08-03 spec Section 7).
                 self.num_lookahead_tokens = self.num_spec_tokens
 
         # Create the KV cache manager.
@@ -284,6 +290,8 @@ class Scheduler(SchedulerInterface):
             if swap_attention_metrics_enabled
             else 0
         )
+        # Cumulative atomic budget-discard events (swapatt_self only).
+        self._swap_attn_budget_discards: int = 0
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
@@ -433,6 +441,8 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # req_id -> proposal length d discarded atomically (swapatt_self only).
+        discarded_spec_proposals: dict[str, int] = {}
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
 
@@ -608,14 +618,32 @@ class Scheduler(SchedulerInterface):
                     - request.num_tokens
                     - request.num_output_placeholders
                 )
+                spec_token_ids = request.spec_token_ids
                 if num_scheduled_spec_tokens > 0:
-                    spec_token_ids = request.spec_token_ids
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
-                        spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
-                    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+                        if self.speculative_config.use_swapatt_self():
+                            # Atomic budget discard: never silently truncate a
+                            # ragged proposal. Drop all d proposals, schedule
+                            # only the mandatory direct-target row (clamp
+                            # num_new_tokens to 1 and restore the freed budget),
+                            # and leave the worker to return the provisional
+                            # overlays to RESERVED.
+                            discarded_spec_proposals[request.request_id] = len(
+                                spec_token_ids
+                            )
+                            spec_token_ids = []
+                            token_budget += num_new_tokens - 1
+                            num_new_tokens = 1
+                            num_scheduled_tokens[request.request_id] = 1
+                        else:
+                            spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                    if spec_token_ids:
+                        scheduled_spec_decode_tokens[request.request_id] = (
+                            spec_token_ids
+                        )
 
-                # New spec tokens will be set in `update_draft_token_ids` before the
-                # next step when applicable.
+                # New spec tokens will be set in `update_draft_token_ids` before
+                # the next step when applicable.
                 request.spec_token_ids = []
 
             # Encoder-related.
@@ -1033,6 +1061,10 @@ class Scheduler(SchedulerInterface):
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
 
+        # Record atomic budget-discard evidence (swapatt_self only).
+        if self._swap_attn_metrics_enabled and discarded_spec_proposals:
+            self._swap_attn_budget_discards += len(discarded_spec_proposals)
+
         assert token_budget >= 0
         assert len(self.running) <= self.max_num_running_reqs
         # Since some requests in the RUNNING queue may not be scheduled in
@@ -1105,6 +1137,7 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            discarded_spec_proposals=discarded_spec_proposals,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             num_common_prefix_blocks=num_common_prefix_blocks,
             preempted_req_ids=self.reset_preempted_req_ids,
@@ -2332,6 +2365,7 @@ class Scheduler(SchedulerInterface):
                 total, inactive_full_attn = result
                 swap_attn_stats = SwapAttentionSchedulerStats(
                     compressed_acknowledgements=total.compressed_acknowledgements,
+                    budget_discards=self._swap_attn_budget_discards,
                     reclaim_events=total.reclaim_events,
                     reclaimed_physical_blocks=total.reclaimed_physical_blocks,
                     block_table_rewrites=total.block_table_rewrites,

@@ -1351,6 +1351,8 @@ def test_spec_decode_padding_first_decode_step():
 
     # r1 verifies its real drafts.
     assert out.scheduled_spec_decode_tokens[r1.request_id] == [1, 2, 3]
+    # Non-swapatt methods never emit atomic budget-discard evidence.
+    assert out.discarded_spec_proposals == {}
     # r2 is padded to the 1 + num_spec shape with placeholder (-1) drafts.
     assert out.num_scheduled_tokens[r2.request_id] == 1 + num_spec
     assert out.scheduled_spec_decode_tokens[r2.request_id] == [-1] * num_spec

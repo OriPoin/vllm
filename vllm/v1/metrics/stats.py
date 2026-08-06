@@ -170,6 +170,7 @@ class KVCacheEvictionEvent:
 @dataclass
 class SwapAttentionSchedulerStats:
     compressed_acknowledgements: int = 0
+    budget_discards: int = 0
     reclaim_events: int = 0
     reclaimed_physical_blocks: int = 0
     block_table_rewrites: int = 0

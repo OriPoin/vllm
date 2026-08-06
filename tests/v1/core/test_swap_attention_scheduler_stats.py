@@ -49,6 +49,7 @@ def _make_vllm_config(swap_attention_metrics: bool = False) -> VllmConfig:
 def _make_swap_attn_stats():
     return SwapAttentionSchedulerStats(
         compressed_acknowledgements=3,
+        budget_discards=0,
         reclaim_events=2,
         reclaimed_physical_blocks=16,
         block_table_rewrites=2,
