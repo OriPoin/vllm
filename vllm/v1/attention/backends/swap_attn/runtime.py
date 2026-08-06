@@ -123,6 +123,10 @@ class SwapAttentionRuntimeCounters:
     target_split_attn_layer_calls: int = 0
     journal_rows: int = 0
     rounds_aborted: int = 0
+    rounds_committed: int = 0
+    budget_discards: int = 0
+    stale_results_discarded: int = 0
+    retention_score_calls: int = 0
 
 
 @dataclass
@@ -732,6 +736,13 @@ class SwapAttentionRuntime:
             return
         slot, _gen = entry
 
+        for spec_round in [r for r in self._rounds if r.request_slot == slot]:
+            self._return_overlays_to_reserved(spec_round)
+            del self._rounds[spec_round]
+            del self._live_round_by_slot[spec_round.request_slot]
+            self.increment_counter("rounds_aborted")
+        self._live_round_by_slot.pop(slot, None)
+
         for key in ("l1_fill", "l1_start", "l2_fill", "l3_fill"):
             if key in self._pools:
                 self._pools[key][:, slot] = 0
@@ -1330,6 +1341,10 @@ class SwapAttentionRuntime:
             "target_split_attn_layer_calls",
             "journal_rows",
             "rounds_aborted",
+            "rounds_committed",
+            "budget_discards",
+            "stale_results_discarded",
+            "retention_score_calls",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -1779,6 +1794,9 @@ class SwapAttentionRuntime:
             "prefilling_slots": phase_counts.get("prefilling", 0),
             "ready_slots": phase_counts.get("ready", 0),
             "compressed_slots": phase_counts.get("compressed", 0),
+            "max_draft_tokens": self._max_draft_tokens,
+            "max_target_rows": self.max_target_rows,
+            "live_counts": self.live_counts(),
             "cold_budget": (
                 (self._config.l2_budget if self._config.uses_l2 else 0)
                 + (self._config.l3_budget if self._config.uses_l3 else 0)
@@ -1856,6 +1874,10 @@ class SwapAttentionRuntime:
                     ),
                     "journal_rows": counters.journal_rows,
                     "rounds_aborted": counters.rounds_aborted,
+                    "rounds_committed": counters.rounds_committed,
+                    "budget_discards": counters.budget_discards,
+                    "stale_results_discarded": (counters.stale_results_discarded),
+                    "retention_score_calls": counters.retention_score_calls,
                 }
                 if self._metrics_enabled
                 else None
@@ -1868,9 +1890,14 @@ class SwapAttentionRuntime:
             raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         slot, _gen = entry
         phase = SwapAttentionPhase(int(self._phases[slot].item())).name
+        live = self._live_round_by_slot.get(slot)
         snapshot: dict[str, object] = {
             "phase": phase,
             "last_processed_tokens": self._last_processed_tokens[slot],
+            "round_id": live.round_id if live is not None else -1,
+            "proposal_length": (
+                self._rounds[live].proposal_length if live is not None else 0
+            ),
         }
         for name, li in self._layer_idx.items():
             l1_fill = (
@@ -2422,6 +2449,7 @@ class SwapAttentionRuntime:
         self._publish_overlays(record)
         del self._rounds[round_id]
         del self._live_round_by_slot[round_id.request_slot]
+        self.increment_counter("rounds_committed")
 
     def abort_round(self, round_id: SpecRound, reason: str) -> None:
         record = self._require_round(round_id)
@@ -2460,6 +2488,7 @@ class SwapAttentionRuntime:
         query: AcceptedInputRef,
         candidates: list[CandidateRef],
     ) -> list[float]:
+        self.increment_counter("retention_score_calls")
         layer_idx = self._layer_idx.get(layer_name)
         if layer_idx is None:
             raise SwapAttentionTransactionError(f"{layer_name} is not active")
@@ -2469,6 +2498,7 @@ class SwapAttentionRuntime:
         slot, _generation = entry
         round_identity = self._live_round_by_slot.get(slot)
         if round_identity is None:
+            self.increment_counter("stale_results_discarded")
             raise SwapAttentionTransactionError("score requires a live round")
         record = self._require_round(round_identity)
         span = record.journal_spans.get(layer_name)
@@ -2974,6 +3004,7 @@ class SwapAttentionRuntime:
                     f"no journal span for layer {layer_name}"
                 )
             if span.partition_generation != record.generations[layer_name]:
+                self.increment_counter("stale_results_discarded")
                 raise SwapAttentionTransactionError(
                     f"journal generation mismatch for layer {layer_name}"
                 )
