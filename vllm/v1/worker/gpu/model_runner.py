@@ -127,6 +127,9 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.swapatt_self.speculator import (
+    SwapAttentionSelfSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
@@ -286,6 +289,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.swapatt_runtime = SwapAttentionRuntime(
                 self.max_num_reqs,
                 swap_config,
+                max_draft_tokens=(
+                    self.num_speculative_steps
+                    if self.speculative_config is not None
+                    and self.speculative_config.use_swapatt_self()
+                    else 0
+                ),
                 metrics_enabled=(
                     vllm_config.observability_config.swap_attention_metrics
                 ),
@@ -336,6 +345,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 eplb_models_added = self.eplb.maybe_register_speculator(
                     self.speculator, self.speculative_config, load_dummy_weights
                 )
+            if isinstance(self.speculator, SwapAttentionSelfSpeculator):
+                self.speculator.bind_target_model(self.model)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -347,7 +358,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not load_dummy_weights:
             prepare_communication_buffer_for_model(self.model)
-            if self.speculator is not None:
+            if self.speculator is not None and not isinstance(
+                self.speculator, SwapAttentionSelfSpeculator
+            ):
                 prepare_communication_buffer_for_model(self.speculator.model)
 
         # Initialize the components that require the model.
@@ -528,6 +541,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config,
         )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        if isinstance(self.speculator, SwapAttentionSelfSpeculator):
+            assert self.swapatt_runtime is not None
+            self.speculator.bind_execution_state(
+                self.model_state,
+                self.block_tables,
+                self.kv_cache_config,
+                self.swapatt_runtime,
+            )
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""

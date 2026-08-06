@@ -8,6 +8,7 @@ This file is expanded across Tasks 4 and 7 of the C plan.
 
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -32,6 +33,54 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self._model: torch.nn.Module | None = None
         self._bound_execution = False
+        k = self.num_speculative_steps
+        # Non-KV proposer buffers (2026-08-03 spec Section 10.2).
+        self.draft_tokens = torch.zeros(
+            self.max_num_reqs, k, dtype=torch.int64, device=device
+        )
+        self.draft_token_lengths = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._active_mask = np.zeros(self.max_num_reqs, dtype=np.bool_)
+        self._compact_idx = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._proposal_lengths = np.zeros(self.max_num_reqs, dtype=np.int32)
+        # request generation and round identity per request slot (B2 P6).
+        self._round_ids = np.zeros(self.max_num_reqs, dtype=np.int64)
+        self._request_generations = np.zeros(self.max_num_reqs, dtype=np.int64)
+        self._first_trigger_step = np.zeros(self.max_num_reqs, dtype=np.int32)
+        # No parameter or KV storage is ever owned by the speculator.
+        self._owned_parameters: list[torch.Tensor] = []
+        self._kv_allocator_calls = 0
+
+    def bind_target_model(self, model: torch.nn.Module) -> None:
+        """Phase 2: share the loaded target model without owning a second copy.
+
+        After this call the speculator's ``model`` property exposes the exact
+        object held by the model runner. No parameter storage is allocated.
+        """
+        assert self._model is None, "bind_target_model must be called once"
+        self._model = model
+        self._owned_parameters = []
+
+    def bind_execution_state(
+        self,
+        model_state: object,
+        block_tables: object,
+        kv_cache_config: object,
+        swapatt_runtime: object,
+    ) -> None:
+        """Phase 3: bind the shared execution state (model state, block tables,
+        KV cache config, and the B2 SwapAttentionRuntime). No KV is allocated."""
+        assert self._model is not None, "bind_target_model must be called first"
+        assert not self._bound_execution, "bind_execution_state must be called once"
+        self.model_state = model_state
+        self.block_tables = block_tables
+        self.kv_cache_config = kv_cache_config
+        self.swapatt_runtime = swapatt_runtime
+        self._bound_execution = True
+
+    def _assert_no_kv_allocation(self) -> None:
+        assert self._kv_allocator_calls == 0, (
+            "swapatt_self must never allocate custom draft/target KV blocks"
+        )
 
     @property
     def model(self) -> torch.nn.Module:
