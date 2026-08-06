@@ -36,5 +36,11 @@ def init_speculator(vllm_config: VllmConfig, device: torch.device):
         )
 
         return EagleSpeculator(vllm_config, device)
+    elif speculative_config.method == "swapatt_self":
+        from vllm.v1.worker.gpu.spec_decode.swapatt_self.speculator import (
+            SwapAttentionSelfSpeculator,
+        )
+
+        return SwapAttentionSelfSpeculator(vllm_config, device)
     else:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")

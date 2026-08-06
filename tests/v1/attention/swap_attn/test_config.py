@@ -165,11 +165,12 @@ def test_sink_count_cannot_exceed_l2_budget():
         config.validate()
 
 
-@pytest.mark.parametrize("backend", ["gpu_async", "cpu_async"])
-def test_async_backend_fails_closed_until_later_subproject(backend):
-    config = SwapAttentionConfig(policy="full", l3_backend=backend)
+def test_cpu_async_fails_closed_until_subproject_d():
+    config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
     with pytest.raises(ValueError, match="not implemented until Subproject"):
         config.validate()
+    # gpu_async is eligible under policy=full as of Subproject C Task 1.
+    SwapAttentionConfig(policy="full", l3_backend="gpu_async").validate()
 
 
 def test_removed_cadence_fields_are_rejected():

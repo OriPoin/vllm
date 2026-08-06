@@ -84,7 +84,12 @@ class SwapAttentionConfig:
         resolved_end = num_hidden_layers if self.end_layer == -1 else self.end_layer
         return self.start_layer < layer_idx < resolved_end
 
-    def validate(self) -> None:
+    def validate(self, speculative_config: object | None = None) -> None:
+        """Validate this SwapAttention configuration.
+
+        ``speculative_config`` may be a :class:`SpeculativeConfig`; async
+        eligibility and the swapatt_self pairing are validated against it.
+        """
         if self.policy not in VALID_POLICIES:
             raise ValueError(
                 f"unsupported cache policy: {self.policy}. "
@@ -114,14 +119,29 @@ class SwapAttentionConfig:
             )
         if self.l3_backend in {"cpu_sync", "cpu_async"} and not self.uses_l3:
             raise ValueError(f"L3 backend {self.l3_backend!r} requires policy=full")
+        if self.l3_backend in {"gpu_async", "cpu_async"} and not self.uses_l3:
+            raise ValueError(f"L3 backend {self.l3_backend!r} requires policy=full")
+        if self.l3_backend == "cpu_async":
+            raise ValueError(
+                "L3 backend 'cpu_async' is not implemented until Subproject D"
+            )
         if self.l3_cpu_threads < 0:
             raise ValueError(f"l3_cpu_threads must be >= 0, got {self.l3_cpu_threads}")
-        if self.l3_backend in {"gpu_async", "cpu_async"}:
-            owner = "C" if self.l3_backend == "gpu_async" else "D"
-            raise ValueError(
-                f"L3 backend {self.l3_backend!r} is not implemented until "
-                f"Subproject {owner}"
+        if speculative_config is not None:
+            use_swapatt_self = (
+                getattr(speculative_config, "method", None) == "swapatt_self"
             )
+            if self.l3_backend in {"gpu_async", "cpu_async"} and not use_swapatt_self:
+                raise ValueError(
+                    "L3 backend "
+                    + repr(self.l3_backend)
+                    + " requires speculative method swapatt_self"
+                )
+            if use_swapatt_self:
+                if self.l3_backend != "gpu_async":
+                    raise ValueError("swapatt_self requires swap_l3_backend=gpu_async")
+                if not self.uses_l3:
+                    raise ValueError("swapatt_self requires swap_policy=full")
 
     @classmethod
     def from_vllm_config(cls, vllm_config: "VllmConfig") -> "SwapAttentionConfig":
@@ -137,5 +157,5 @@ class SwapAttentionConfig:
             l3_backend=attn.swap_l3_backend,
             l3_cpu_threads=attn.swap_l3_cpu_threads,
         )
-        config.validate()
+        config.validate(vllm_config.speculative_config)
         return config

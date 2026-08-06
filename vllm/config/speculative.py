@@ -58,6 +58,7 @@ MTPModelTypes = Literal[
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark"]
+SwapAttSelfModelTypes = Literal["swapatt_self"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -71,6 +72,7 @@ SpeculativeMethod = Literal[
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
+    SwapAttSelfModelTypes,
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
@@ -305,6 +307,10 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+
+        if self.use_swapatt_self():
+            factors.append(self.method)
+            factors.append(self.num_speculative_tokens)
 
         # The specific layers used also affect the computation graph
         if uses_aux_hidden_states and self.draft_model_config is not None:
@@ -692,6 +698,12 @@ class SpeculativeConfig:
                         "method='custom_class' requires 'model' to contain the "
                         "custom proposer module path (e.g., 'my_module.MyProposer')."
                     )
+            elif self.method == "swapatt_self":
+                # Shared-weight speculator: no draft model, no prompt-lookup bounds.
+                # draft_model_config and draft_parallel_config stay unset.
+                self.model = None
+                self.prompt_lookup_max = 0
+                self.prompt_lookup_min = 0
             else:
                 raise ValueError(
                     "num_speculative_tokens was provided but without speculative model."
@@ -774,6 +786,10 @@ class SpeculativeConfig:
             )
             self.update_arch_()
             self.draft_parallel_config = self.target_parallel_config
+
+        elif self.method == "swapatt_self":
+            self.prompt_lookup_max = 0
+            self.prompt_lookup_min = 0
 
         else:
             self.prompt_lookup_max = 0
@@ -1182,6 +1198,14 @@ class SpeculativeConfig:
                 "omit it."
             )
 
+        if self.use_swapatt_self():
+            if self.model is not None:
+                raise ValueError(
+                    "swapatt_self shares the target model; 'model' must be unset."
+                )
+            if self.draft_sample_method != "greedy":
+                raise ValueError("swapatt_self requires draft_sample_method='greedy'.")
+
         if not self.use_heterogeneous_vocab:
             self.verify_equal_vocab_size_if_draft_model()
         return self
@@ -1253,6 +1277,10 @@ class SpeculativeConfig:
     def uses_draft_model(self) -> bool:
         return self.method == "draft_model"
 
+    def use_swapatt_self(self) -> bool:
+        """Same-model shared-weight greedy speculation; no draft model."""
+        return self.method == "swapatt_self"
+
     def uses_extract_hidden_states(self) -> bool:
         return self.method == "extract_hidden_states"
 
@@ -1269,6 +1297,7 @@ class SpeculativeConfig:
                 "suffix",
                 "extract_hidden_states",
                 "custom_class",
+                "swapatt_self",
             )
             else self.draft_model_config.model
         )
