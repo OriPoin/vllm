@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for SwapAttention native prefill and READY barriers.
 
-Task 6 removes the temporary tail-Q prefill capture: prefill keeps native
-output, the runtime allocates no compact query history, and the final prefill
-chunk still marks the request READY for the phase barrier.
+Task 6 keeps prefill output native, but every prefill chunk now appends its
+trailing post-RoPE query rows into the runtime's fixed bootstrap query-tail
+ring (l1_budget rows per request layer), which the final-prefill bootstrap
+scores against paged history. The final prefill chunk still marks the
+request READY for the phase barrier.
 """
 
 import contextlib
@@ -70,8 +72,8 @@ def _fake_contract():
 _CREATED_RUNTIMES: list = []
 
 
-def _allocated_runtime(policy="l1_l2"):
-    config = _make_config(policy=policy)
+def _allocated_runtime(policy="l1_l2", l1_budget=4):
+    config = _make_config(policy=policy, l1_budget=l1_budget)
     runtime = SwapAttentionRuntime(4, config, metrics_enabled=True)
     runtime.initialize_pool(
         contract=_fake_contract(),
@@ -170,7 +172,7 @@ def _clear_forward_context():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestNativePrefill:
-    def test_prefill_keeps_native_output_and_allocates_no_tail_q(self, monkeypatch):
+    def test_prefill_keeps_native_output_and_captures_query_tail(self, monkeypatch):
         runtime = _allocated_runtime()
         runtime.add_request("req_0")
 
@@ -200,10 +202,52 @@ class TestNativePrefill:
             monkeypatch=monkeypatch,
         )
         assert (output == 3.0).all()
-        # No compact query history (tail_q pools) was ever allocated.
+        # The bootstrap query tail is a fixed ring, not the legacy tail_q
+        # pools; a 4-token single-chunk prefill fills it completely.
         assert "tail_q" not in runtime._pools
         assert "tail_q_fill" not in runtime._pools
+        slot, li = runtime._resolve("req_0", LAYER_NAME)
+        assert int(runtime._pools["bootstrap_tail_fill"][li, slot]) == 4
+        assert int(runtime._pools["bootstrap_tail_start"][li, slot]) == 0
         assert runtime.get_phase("req_0") is SwapAttentionPhase.READY
+
+    def test_prefill_tail_ring_keeps_only_the_latest_window(self, monkeypatch):
+        runtime = _allocated_runtime(l1_budget=2)
+        runtime.add_request("req_0")
+
+        def sentinel_parent(
+            self_,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=None,
+            output_block_scale=None,
+        ):
+            output.fill_(3.0)
+            return output
+
+        _query, output = _run_prefill_forward(
+            impl=_make_impl(),
+            runtime=runtime,
+            req_ids=["req_0"],
+            num_scheduled=[6],
+            num_computed=[0],
+            prefill_lens=[6],
+            parent_forward=sentinel_parent,
+            monkeypatch=monkeypatch,
+        )
+        assert (output == 3.0).all()
+        # The ring holds the final l1_budget rows (absolute rows 4, 5) in
+        # capture order, wrapped to fill == capacity.
+        slot, li = runtime._resolve("req_0", LAYER_NAME)
+        tail = runtime._pools["bootstrap_query_tail"][li, slot]
+        assert int(runtime._pools["bootstrap_tail_fill"][li, slot]) == 2
+        assert torch.equal(tail[0], _query[4])
+        assert torch.equal(tail[1], _query[5])
 
     def test_final_prefill_chunk_marks_ready_only_at_completion(self, monkeypatch):
         runtime = _allocated_runtime()

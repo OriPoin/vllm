@@ -5,9 +5,9 @@
 Task 6 replaces the legacy dense-attention compact decode with an exact
 split-target path: canonical L1/L2/L3 tiers plus the current paged block are
 turned into disjoint partial states, merged through the target workspace, and
-cast once into the FP16 output. Sync backends bootstrap exact coverage from
-paged history with an age partition (Subproject A scaffolding; Subproject B
-owns score-driven bounded retention).
+cast once into the FP16 output. Sync backends bootstrap from paged history
+with score-driven retention (design Section 11.3) and commit every decode
+token through one per-token transaction.
 """
 
 from __future__ import annotations
@@ -98,6 +98,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
         output_block: torch.Tensor,
     ) -> None:
         from vllm.v1.attention.backends.swap_attn.partial_attention import (
+            KvSpan,
             cuda_partial_attention_into,
             empty_partial_state_,
             merge_target_states_into,
@@ -109,16 +110,20 @@ class SwapAttentionImpl(TritonAttentionImpl):
             l2_fill = (
                 runtime.get_l2_fill(req_id, layer_name) if runtime.config.uses_l2 else 0
             )
-            state.l1_span.fill = runtime.get_l1_fill(req_id, layer_name)
-            state.l1_span.start = runtime.get_l1_start(req_id, layer_name)
+            l1_span = KvSpan(
+                state.l1_span.keys,
+                state.l1_span.values,
+                runtime.get_l1_fill(req_id, layer_name),
+                runtime.get_l1_start(req_id, layer_name),
+            )
             l2_span = _span_with_fill(state.l2_span, l2_fill)
-            if l2_span.fill + state.l1_span.fill == 0:
+            if l2_span.fill + l1_span.fill == 0:
                 empty_partial_state_(states.hot)
             else:
                 cuda_partial_attention_into(
                     query_block,
                     l2_span,
-                    state.l1_span,
+                    l1_span,
                     states.hot,
                     num_kv_groups,
                     self.scale,
@@ -177,164 +182,25 @@ class SwapAttentionImpl(TritonAttentionImpl):
         num_history: int,
         block_size: int,
     ) -> None:
-        """Bootstrap exact tier coverage from paged prompt history.
+        """Bootstrap tier coverage from paged prompt history (Section 11.3).
 
-        Age partition (Subproject A scaffolding): the earliest
-        ``l2_count`` rows go to L2, the following ``l3_count`` rows to L3,
-        and the final ``l1_count`` rows to L1. Every retained row appears
-        exactly once; sequence metadata is assigned in ascending absolute
-        order with ``l1_start = 0``. L2/L3 share the fixed cold arena: L2
-        rows occupy arena rows ``[0, l2_count)`` and L3 rows arena rows
-        ``[l2_budget, l2_budget + l3_count)``, with the ``l2_scan``/``l3_scan``
-        descriptors carrying the physical arena rows.
+        Scores the paged history through the ordered tail-query window and
+        selects with the reference ``select_retention``. Exact coverage holds
+        through B = l1+l2+l3 with no EVICTED disposition; beyond B the
+        configured sinks stay protected and the lowest-scoring non-sinks are
+        permanently evicted. Every retained K/V row is copied exactly once
+        from the paged cache.
         """
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            copy_paged_range_to_gpu,
+        plan = runtime.build_bootstrap_plan(
+            req_id,
+            layer_name,
+            kv_cache,
+            block_table,
+            num_history,
+            block_size,
         )
-
-        config = runtime._config
-        total_capacity = (
-            config.l1_budget
-            + (config.l2_budget if config.uses_l2 else 0)
-            + (config.l3_budget if config.uses_l3 else 0)
-        )
-        if num_history > total_capacity:
-            raise RuntimeError(
-                "bounded retention is not implemented until Subproject B"
-            )
-        l1_count = min(config.l1_budget, num_history)
-        prefix_count = num_history - l1_count
-        l2_count = min(config.l2_budget, prefix_count) if config.uses_l2 else 0
-        l3_count = prefix_count - l2_count
-
-        slot, layer_idx = runtime._resolve(req_id, layer_name)
-        cpu_l3 = config.uses_cpu_l3
-        kv_heads = runtime._kv_heads
-        head_dim = runtime._head_dim
-        row_bytes = kv_heads * head_dim * 2 * 2
-        l2_budget = config.l2_budget
-        cold_k = runtime._pools["cold_k"][layer_idx, slot]
-        cold_v = runtime._pools["cold_v"][layer_idx, slot]
-        cold_seq = runtime._pools["cold_seq"][layer_idx, slot]
-        cold_pos = runtime._pools["cold_pos"][layer_idx, slot]
-        cold_tier = runtime._pools["cold_tier"][layer_idx, slot]
-        cold_valid = runtime._pools["cold_valid"][layer_idx, slot]
-        cold_sink = runtime._pools["cold_sink"][layer_idx, slot]
-        l2_scan = runtime._pools["l2_scan"][layer_idx, slot]
-        l3_scan = runtime._pools["l3_scan"][layer_idx, slot]
-
-        def _gpu_range(start: int, count: int, k_dest, v_dest) -> None:
-            if count <= 0:
-                return
-            copy_paged_range_to_gpu(kv_cache, block_table, start, count, k_dest, v_dest)
-
-        if cpu_l3:
-            scratch = runtime._retention_scratch
-            alias = runtime._retention_scratch_alias
-            for i in range(l2_count):
-                copy_paged_range_to_gpu(
-                    kv_cache,
-                    block_table,
-                    i,
-                    1,
-                    alias[0:1],
-                    alias[1:2],
-                )
-                torch.cuda.synchronize()
-                cold_k[i].copy_(scratch[0, :kv_heads, :head_dim])
-                cold_v[i].copy_(scratch[1, :kv_heads, :head_dim])
-            for i in range(l3_count):
-                copy_paged_range_to_gpu(
-                    kv_cache,
-                    block_table,
-                    l2_count + i,
-                    1,
-                    alias[0:1],
-                    alias[1:2],
-                )
-                torch.cuda.synchronize()
-                cold_k[l2_budget + i].copy_(scratch[0, :kv_heads, :head_dim])
-                cold_v[l2_budget + i].copy_(scratch[1, :kv_heads, :head_dim])
-                runtime.increment_counter("l3_ingest_d2h_bytes", row_bytes)
-        else:
-            _gpu_range(0, l2_count, cold_k[:l2_count], cold_v[:l2_count])
-            if l3_count > 0:
-                _gpu_range(
-                    l2_count,
-                    l3_count,
-                    cold_k[l2_budget : l2_budget + l3_count],
-                    cold_v[l2_budget : l2_budget + l3_count],
-                )
-        _gpu_range(
-            num_history - l1_count,
-            l1_count,
-            state.l1_span.keys,
-            state.l1_span.values,
-        )
-
-        l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
-        if l1_count > 0:
-            l1_seq[:l1_count].copy_(
-                torch.arange(num_history - l1_count, num_history, dtype=torch.int64)
-            )
-        if l1_count < l1_seq.shape[0]:
-            l1_seq[l1_count:] = 0
-        if config.uses_l2:
-            if l2_count > 0:
-                cold_seq[:l2_count].copy_(torch.arange(l2_count, dtype=torch.int64))
-                cold_pos[:l2_count].copy_(torch.arange(l2_count, dtype=torch.int64))
-                cold_tier[:l2_count] = 0
-                cold_valid[:l2_count] = True
-                l2_scan[:l2_count].copy_(
-                    torch.arange(l2_count, dtype=torch.int64, device=l2_scan.device)
-                )
-            if l2_count < l2_budget:
-                cold_seq[l2_count:l2_budget] = 0
-                cold_pos[l2_count:l2_budget] = 0
-                cold_tier[l2_count:l2_budget] = 0
-                cold_valid[l2_count:l2_budget] = False
-        if config.uses_l3:
-            l3_start = l2_budget + l3_count
-            if l3_count > 0:
-                cold_seq[l2_budget:l3_start].copy_(
-                    torch.arange(l2_count, l2_count + l3_count, dtype=torch.int64)
-                )
-                cold_pos[l2_budget:l3_start].copy_(
-                    torch.arange(l2_count, l2_count + l3_count, dtype=torch.int64)
-                )
-                cold_tier[l2_budget:l3_start] = 1
-                cold_valid[l2_budget:l3_start] = True
-                l3_scan[:l3_count].copy_(
-                    torch.arange(
-                        l2_budget,
-                        l2_budget + l3_count,
-                        dtype=torch.int64,
-                        device=l3_scan.device,
-                    )
-                )
-            cold_seq[l3_start:] = 0
-            cold_pos[l3_start:] = 0
-            cold_tier[l3_start:] = 0
-            cold_valid[l3_start:] = False
-        # Sinks are the earliest num_sink_tokens absolute positions; in the
-        # exact-coverage regime arena row r holds absolute position r.
-        cold_sink[:] = False
-        if prefix_count > 0:
-            cold_sink[: min(config.num_sink_tokens, prefix_count)] = True
-
-        if cpu_l3 and l2_count > 0:
-            replica_k = runtime._pools["l2_replica_k"][layer_idx, slot]
-            replica_v = runtime._pools["l2_replica_v"][layer_idx, slot]
-            replica_k[:l2_count].copy_(cold_k[:l2_count])
-            replica_v[:l2_count].copy_(cold_v[:l2_count])
-            runtime.increment_counter("l2_replica_h2d_bytes", l2_count * row_bytes)
-
-        runtime.set_l1_fill(req_id, layer_name, l1_count)
-        runtime.set_l1_start(req_id, layer_name, 0)
-        if config.uses_l2:
-            runtime.set_l2_fill(req_id, layer_name, l2_count)
-        if config.uses_l3:
-            runtime.set_l3_fill(req_id, layer_name, l3_count)
+        plan.validate()
+        runtime.apply_bootstrap_plan(plan, kv_cache, block_table, block_size)
 
     def _commit_sync_input_to_tiers(
         self,
@@ -342,123 +208,34 @@ class SwapAttentionImpl(TritonAttentionImpl):
         state: SwapAttentionLayerState,
         req_id: str,
         layer_name: str,
+        query_row: torch.Tensor,
         key_row: torch.Tensor,
         value_row: torch.Tensor,
         token_sequence: int,
     ) -> None:
-        """Append the current token into circular L1, displacing its oldest row.
+        """Commit one decode token through the per-token transaction.
 
-        When L1 is full, the chronological oldest L1 row is appended to L2
-        while L2 has free capacity, otherwise to L3. Existing L2/L3 rows are
-        append-only; both ``l2_span.start`` and ``l3_span.start`` remain
-        zero. Displaced rows land in the cold arena (tier-0 rows in
-        ``[0, l2_budget)``, tier-1 rows in ``[l2_budget, l2_budget +
-        l3_budget)``) and the ``l2_scan``/``l3_scan`` descriptors append the
-        new physical row. CPU destinations use the one-row scratch and publish
-        a changed L2 replica row only when the destination is L2. If no
-        configured tier has a free row, the call fails before any copy or
-        metadata change.
+        The journal records the post-RoPE query row (q_heads wide); the
+        key/value activation rows are written into L1 through
+        ``apply_tier_writes``' ``source_rows``.
         """
-        from vllm.v1.attention.backends.swap_attn.ops import (
-            copy_ring_row_to_transfer_scratch,
+        slot, generation = runtime._req_id_to_slot[req_id]
+        round_id = runtime.freeze_round(slot, generation, req_id=req_id)
+        runtime.set_proposal_length(req_id, 0)
+        runtime.record_target_query_journal(
+            round_id,
+            req_id,
+            layer_name,
+            query_row.unsqueeze(0),
+            token_sequence,
         )
-
-        config = runtime._config
-        l1_budget = config.l1_budget
-        l1_fill = runtime.get_l1_fill(req_id, layer_name)
-        l1_start = runtime.get_l1_start(req_id, layer_name)
-        l2_fill = runtime.get_l2_fill(req_id, layer_name) if config.uses_l2 else 0
-        l3_fill = runtime.get_l3_fill(req_id, layer_name) if config.uses_l3 else 0
-        slot, layer_idx = runtime._resolve(req_id, layer_name)
-        kv_heads = runtime._kv_heads
-        head_dim = runtime._head_dim
-        row_bytes = kv_heads * head_dim * 2 * 2
-        l2_budget = config.l2_budget
-        cold_k = runtime._pools["cold_k"][layer_idx, slot]
-        cold_v = runtime._pools["cold_v"][layer_idx, slot]
-        cold_seq = runtime._pools["cold_seq"][layer_idx, slot]
-        cold_pos = runtime._pools["cold_pos"][layer_idx, slot]
-        cold_tier = runtime._pools["cold_tier"][layer_idx, slot]
-        cold_valid = runtime._pools["cold_valid"][layer_idx, slot]
-        l2_scan = runtime._pools["l2_scan"][layer_idx, slot]
-        l3_scan = runtime._pools["l3_scan"][layer_idx, slot]
-
-        if l1_fill < l1_budget:
-            physical = (l1_start + l1_fill) % l1_budget
-            state.l1_span.keys[physical].copy_(key_row)
-            state.l1_span.values[physical].copy_(value_row)
-            l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
-            l1_seq[physical] = token_sequence
-            runtime.set_l1_fill(req_id, layer_name, l1_fill + 1)
-            return
-
-        dest: str | None = None
-        if config.uses_l2 and l2_fill < config.l2_budget:
-            dest = "l2"
-        elif config.uses_l3 and l3_fill < config.l3_budget:
-            dest = "l3"
-        if dest is None:
-            raise RuntimeError(
-                "bounded retention is not implemented until Subproject B"
-            )
-
-        oldest_physical = l1_start
-        l1_seq = runtime._pools["l1_seq"][layer_idx, slot]
-        displaced_seq = int(l1_seq[oldest_physical].item())
-
-        def _gpu_row_dest(arena_row: int):
-            cold_k[arena_row].copy_(state.l1_span.keys[oldest_physical])
-            cold_v[arena_row].copy_(state.l1_span.values[oldest_physical])
-
-        if config.uses_cpu_l3:
-            alias = runtime._retention_scratch_alias
-            scratch = runtime._retention_scratch
-            copy_ring_row_to_transfer_scratch(
-                state.l1_span.keys,
-                state.l1_span.values,
-                alias[0],
-                alias[1],
-                oldest_physical,
-            )
-            torch.cuda.synchronize()
-            runtime.increment_counter("l1_eviction_d2h_bytes", row_bytes)
-            if dest == "l2":
-                cold_k[l2_fill].copy_(scratch[0, :kv_heads, :head_dim])
-                cold_v[l2_fill].copy_(scratch[1, :kv_heads, :head_dim])
-                replica_k = runtime._pools["l2_replica_k"][layer_idx, slot]
-                replica_v = runtime._pools["l2_replica_v"][layer_idx, slot]
-                replica_k[l2_fill].copy_(cold_k[l2_fill])
-                replica_v[l2_fill].copy_(cold_v[l2_fill])
-                runtime.increment_counter("l2_replica_h2d_bytes", row_bytes)
-            else:
-                cold_k[l2_budget + l3_fill].copy_(scratch[0, :kv_heads, :head_dim])
-                cold_v[l2_budget + l3_fill].copy_(scratch[1, :kv_heads, :head_dim])
-                runtime.increment_counter("l3_ingest_d2h_bytes", row_bytes)
-        else:
-            if dest == "l2":
-                _gpu_row_dest(l2_fill)
-            else:
-                _gpu_row_dest(l2_budget + l3_fill)
-
-        if dest == "l2":
-            cold_seq[l2_fill] = displaced_seq
-            cold_pos[l2_fill] = displaced_seq
-            cold_tier[l2_fill] = 0
-            cold_valid[l2_fill] = True
-            l2_scan[l2_fill] = l2_fill
-            runtime.set_l2_fill(req_id, layer_name, l2_fill + 1)
-        else:
-            cold_seq[l2_budget + l3_fill] = displaced_seq
-            cold_pos[l2_budget + l3_fill] = displaced_seq
-            cold_tier[l2_budget + l3_fill] = 1
-            cold_valid[l2_budget + l3_fill] = True
-            l3_scan[l3_fill] = l2_budget + l3_fill
-            runtime.set_l3_fill(req_id, layer_name, l3_fill + 1)
-
-        state.l1_span.keys[oldest_physical].copy_(key_row)
-        state.l1_span.values[oldest_physical].copy_(value_row)
-        l1_seq[oldest_physical] = token_sequence
-        runtime.set_l1_start(req_id, layer_name, (l1_start + 1) % l1_budget)
+        plan = runtime.build_tier_commit_plan(round_id, req_id, layer_name)
+        runtime.mark_target_postprocess_done(round_id)
+        runtime.apply_tier_writes(
+            plan, source_rows={token_sequence: (key_row, value_row)}
+        )
+        runtime.publish_l2_replica(plan)
+        runtime.commit_barrier(round_id)
 
     def _compact_decode(
         self,
@@ -500,6 +277,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             state,
             req_id,
             layer_name,
+            query_block[0],
             key_block[0],
             value_block[0],
             token_sequence,
@@ -691,6 +469,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if not swapatt_ctx.is_prefilling[i]:
                 continue
             state = runtime.require_layer_state(req_id, layer_name)
+            q_start = int(q_start_np[i])
+            q_end = q_start + int(num_scheduled[i])
+            runtime.capture_bootstrap_query_tail(
+                req_id, layer_name, query[q_start:q_end]
+            )
             if (
                 int(num_computed[i]) + int(num_scheduled[i])
                 >= int(swapatt_ctx.prefill_lens[i])

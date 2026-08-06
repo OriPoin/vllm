@@ -133,6 +133,17 @@ def _make_paged_history(num_history):
     return kv_cache, block_ids
 
 
+def _capture_zero_tail(runtime, req_id, layer):
+    """Fill the bootstrap query-tail ring with zero queries so the paged
+    history can be scored (scores are irrelevant for coverage assertions)."""
+    budget = runtime.config.l1_budget
+    runtime.capture_bootstrap_query_tail(
+        req_id,
+        layer,
+        torch.zeros(budget, Q_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda"),
+    )
+
+
 @pytest.fixture(autouse=True)
 def _clear_forward_context():
     if hasattr(set_forward_context, "_forward_context"):
@@ -157,10 +168,11 @@ class TestL3Bootstrap:
         runtime.set_phase("r", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("r", LAYER_NAME)
         impl = _make_impl(l3_backend=l3_backend)
+        _capture_zero_tail(runtime, "r", LAYER_NAME)
 
         num_history = 512
         kv_cache, block_ids = _make_paged_history(num_history)
-        block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
+        block_table = torch.tensor(block_ids, dtype=torch.int64, device="cuda")
 
         impl._bootstrap_sync_exact_coverage(
             runtime,
@@ -197,18 +209,19 @@ class TestL3Bootstrap:
             )
 
     def test_commit_one_row_appends_displaced_l1_row_to_l3(self):
-        """L2 is exactly full, so the displaced oldest L1 row must append to
-        L3; L2 stays byte-for-byte unchanged and the cold spans keep their
-        fixed starts (L2 at 0, the indexed L3 arena view at the L2 budget)."""
+        """Bootstrap 512 rows then commit one row through the per-token
+        transaction: the displaced oldest L1 row is copied byte-for-byte into
+        the cold arena and every position 0..512 is retained exactly once."""
         runtime = _allocated_runtime(l3_backend="gpu_sync")
         runtime.add_request("r")
         runtime.set_phase("r", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("r", LAYER_NAME)
         impl = _make_impl()
+        _capture_zero_tail(runtime, "r", LAYER_NAME)
 
         num_history = 512
         kv_cache, block_ids = _make_paged_history(num_history)
-        block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
+        block_table = torch.tensor(block_ids, dtype=torch.int64, device="cuda")
         impl._bootstrap_sync_exact_coverage(
             runtime,
             state,
@@ -221,44 +234,54 @@ class TestL3Bootstrap:
         )
         torch.cuda.synchronize()
 
-        l2_k_before = state.l2_span.keys[state.l2_span.indices[:256]].clone()
         l3_fill_before = runtime.get_l3_fill("r", LAYER_NAME)
         slot, li = runtime._resolve("r", LAYER_NAME)
         l1_k_before = runtime._pools["l1_k"][li, slot]
         expected = l1_k_before[0].clone()  # pre-commit oldest L1 row
 
+        query_row = torch.randn(Q_HEADS, HEAD_DIM, device="cuda").half()
         key_row = torch.randn(KV_HEADS, HEAD_DIM, device="cuda").half()
         value_row = torch.randn_like(key_row)
         impl._commit_sync_input_to_tiers(
-            runtime, state, "r", LAYER_NAME, key_row, value_row, 512
+            runtime, state, "r", LAYER_NAME, query_row, key_row, value_row, 512
         )
         torch.cuda.synchronize()
 
         assert runtime.get_l3_fill("r", LAYER_NAME) == l3_fill_before + 1
-        assert torch.equal(state.l2_span.keys[state.l2_span.indices[:256]], l2_k_before)
         assert state.l2_span.start == 0
         assert state.l3_span.start == runtime.config.l2_budget
 
-        # The displaced row (absolute 384, the oldest L1 row) now lives at
-        # arena row l2_budget + 128 (the appended L3 slot).
-        l2_budget = runtime.config.l2_budget
-        l3_k = runtime._pools["cold_k"][li, slot]
+        # The displaced row (absolute 384) is re-selected by score into the
+        # cold arena with its original content.
+        cold_pos = runtime._pools["cold_pos"][li, slot]
+        cold_valid = runtime._pools["cold_valid"][li, slot]
+        displaced_row = (cold_pos == 384).logical_and(cold_valid).nonzero()
+        assert displaced_row.numel() == 1
+        cold_k = runtime._pools["cold_k"][li, slot]
         torch.testing.assert_close(
-            l3_k[l2_budget + 128].float().cpu(), expected.float().cpu()
+            cold_k[int(displaced_row[0].item())].float().cpu(),
+            expected.float().cpu(),
         )
 
+        l1_seq = runtime._pools["l1_seq"][li, slot]
+        all_seqs = list(l1_seq.tolist()) + list(cold_pos[cold_valid].tolist())
+        assert len(all_seqs) == len(set(all_seqs))
+        assert sorted(all_seqs) == list(range(513))
+
     def test_cpu_commit_moves_only_displaced_row_through_scratch(self):
-        """CPU sync commit crosses the fixed scratch exactly once (one
-        displaced row), never the complete L3."""
+        """CPU sync commit crosses the fixed scratch only for the displaced
+        oldest L1 row (once for the replay score, once for the arena copy),
+        never the complete L3."""
         runtime = _allocated_runtime(l3_backend="cpu_sync")
         runtime.add_request("r")
         runtime.set_phase("r", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("r", LAYER_NAME)
         impl = _make_impl(l3_backend="cpu_sync")
+        _capture_zero_tail(runtime, "r", LAYER_NAME)
 
         num_history = 512
         kv_cache, block_ids = _make_paged_history(num_history)
-        block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
+        block_table = torch.tensor(block_ids, dtype=torch.int64, device="cuda")
         impl._bootstrap_sync_exact_coverage(
             runtime,
             state,
@@ -271,9 +294,9 @@ class TestL3Bootstrap:
         )
         torch.cuda.synchronize()
 
-        import vllm.v1.attention.backends.swap_attn.ops as ops_module
+        import vllm.v1.attention.backends.swap_attn.runtime as runtime_module
 
-        real_copy = ops_module.copy_ring_row_to_transfer_scratch
+        real_copy = runtime_module.copy_ring_row_to_transfer_scratch
         calls = []
 
         def tracking_copy(ring_k, ring_v, scratch_k, scratch_v, physical_row):
@@ -282,51 +305,63 @@ class TestL3Bootstrap:
 
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
-            ops_module, "copy_ring_row_to_transfer_scratch", tracking_copy
+            runtime_module, "copy_ring_row_to_transfer_scratch", tracking_copy
         )
         try:
+            query_row = torch.randn(Q_HEADS, HEAD_DIM, device="cuda").half()
             key_row = torch.randn(KV_HEADS, HEAD_DIM, device="cuda").half()
             value_row = torch.randn_like(key_row)
             impl._commit_sync_input_to_tiers(
-                runtime, state, "r", LAYER_NAME, key_row, value_row, 512
+                runtime, state, "r", LAYER_NAME, query_row, key_row, value_row, 512
             )
             torch.cuda.synchronize()
         finally:
             monkeypatch.undo()
 
-        assert len(calls) == 1
-        # Oldest L1 physical row is l1_start == 0 at commit time.
-        assert calls == [0]
+        # Replay scores the displaced L1 candidate, then the arena copy
+        # moves it; both touch the oldest L1 physical row (l1_start == 0).
+        assert calls == [0, 0]
 
-    def test_bootstrap_897_rows_fails_without_mutating_state(self):
+        slot, li = runtime._resolve("r", LAYER_NAME)
+        l2_budget = runtime.config.l2_budget
+        assert int(runtime._pools["cold_valid"][li, slot, l2_budget + 128]) == 1
+
+    def test_bootstrap_897_rows_evicts_one_without_mutating_other_tiers(self):
+        """history = B+1 (897 > 896) fills every tier to budget and evicts
+        exactly one row; L2 keeps its budget-full contents."""
         runtime = _allocated_runtime()
         runtime.add_request("r")
         runtime.set_phase("r", SwapAttentionPhase.COMPRESSED)
         state = runtime.require_layer_state("r", LAYER_NAME)
         impl = _make_impl()
+        _capture_zero_tail(runtime, "r", LAYER_NAME)
 
         num_history = 897
         kv_cache, block_ids = _make_paged_history(num_history)
-        block_table = torch.tensor(block_ids, dtype=torch.int32, device="cuda")
+        block_table = torch.tensor(block_ids, dtype=torch.int64, device="cuda")
 
-        with pytest.raises(
-            RuntimeError,
-            match="bounded retention is not implemented until Subproject B",
-        ):
-            impl._bootstrap_sync_exact_coverage(
-                runtime,
-                state,
-                "r",
-                LAYER_NAME,
-                kv_cache,
-                block_table,
-                num_history,
-                BLOCK_SIZE,
-            )
+        impl._bootstrap_sync_exact_coverage(
+            runtime,
+            state,
+            "r",
+            LAYER_NAME,
+            kv_cache,
+            block_table,
+            num_history,
+            BLOCK_SIZE,
+        )
         torch.cuda.synchronize()
-        assert runtime.get_l1_fill("r", LAYER_NAME) == 0
-        assert runtime.get_l2_fill("r", LAYER_NAME) == 0
-        assert runtime.get_l3_fill("r", LAYER_NAME) == 0
+        assert runtime.get_l1_fill("r", LAYER_NAME) == 128
+        assert runtime.get_l2_fill("r", LAYER_NAME) == 256
+        assert runtime.get_l3_fill("r", LAYER_NAME) == 512
+
+        slot, li = runtime._resolve("r", LAYER_NAME)
+        cold_pos = runtime._pools["cold_pos"][li, slot]
+        cold_valid = runtime._pools["cold_valid"][li, slot]
+        l1_seq = runtime._pools["l1_seq"][li, slot]
+        retained = set(cold_pos[cold_valid].tolist()) | set(l1_seq[:128].tolist())
+        assert len(retained) == 896
+        assert len(set(range(num_history)) - retained) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -361,10 +396,11 @@ class TestL3DecodePath:
         runtime.set_phase("req_0", SwapAttentionPhase.READY)
         impl = _make_impl()
         impl._swapatt_config = _make_config(l1_budget=4, l2_budget=8, l3_budget=12)
+        _capture_zero_tail(runtime, "req_0", LAYER_NAME)
 
         num_history = 20
         kv_cache, block_ids = _make_paged_history(num_history)
-        block_table = torch.tensor([block_ids], dtype=torch.int32, device="cuda")
+        block_table = torch.tensor([block_ids], dtype=torch.int64, device="cuda")
 
         query = torch.randn(1, Q_HEADS, HEAD_DIM, device="cuda").half()
         key = torch.randn(1, KV_HEADS, HEAD_DIM, device="cuda").half()
