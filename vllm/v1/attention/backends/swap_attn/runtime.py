@@ -12,6 +12,7 @@ import heapq
 import threading
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -31,6 +32,7 @@ from vllm.v1.attention.backends.swap_attn.partial_attention import (
     KvSpan,
     PartialAttentionState,
     TargetAttentionStates,
+    TargetAttentionWorkspace,
     allocate_target_attention_workspace,
     empty_partial_state_,
     validate_partial_state_values_cuda,
@@ -370,7 +372,7 @@ class SwapAttentionRuntime:
         self._dtype: torch.dtype | None = None
         self._sizing: SwapAttentionPoolSizing | None = None
         self._cpu_executor: CpuPartialAttentionPool | None = None
-        self._target_workspace = None
+        self._target_workspace: TargetAttentionWorkspace | None = None
         self._retention_scratch: torch.Tensor | None = None
         self._retention_scratch_alias: torch.Tensor | None = None
         self._batch_ctx: SwapAttentionBatchContext | None = None
@@ -593,7 +595,7 @@ class SwapAttentionRuntime:
                 l1 + (l2 if self._config.uses_l2 else 0),
                 l3 if self._config.uses_l3 else 0,
             )
-            self._target_workspace = allocate_target_attention_workspace(
+            target_workspace = allocate_target_attention_workspace(
                 max_target_rows=self.max_target_rows,
                 max_kv_rows=max_kv_rows,
                 q_heads=q_heads,
@@ -601,7 +603,8 @@ class SwapAttentionRuntime:
                 device=device,
                 num_kv_groups=q_heads // kv_heads,
             )
-            warm_target_attention_kernels(self._target_workspace)
+            self._target_workspace = target_workspace
+            warm_target_attention_kernels(target_workspace)
 
             self._pools = new_pools
             self._layer_names = active_layers
@@ -657,6 +660,7 @@ class SwapAttentionRuntime:
                 l1_k = l1_k_pool[li, slot]
                 l1_v = l1_v_pool[li, slot]
                 if cold_k_pool is not None:
+                    assert cold_v_pool is not None
                     cold_k = cold_k_pool[li, slot]
                     cold_v = cold_v_pool[li, slot]
                     l2_scan = self._pools["l2_scan"][li, slot]
@@ -1195,6 +1199,7 @@ class SwapAttentionRuntime:
             cold_valid[destination_row] = True
             cold_sink[destination_row] = move.absolute_position in sinks
             if cpu_l3:
+                assert scratch is not None and alias is not None
                 copy_paged_row(move.absolute_position, alias[0:1], alias[1:2])
                 torch.cuda.synchronize()
                 cold_k[destination_row].copy_(scratch[0, :kv_heads, :head_dim])
@@ -1669,7 +1674,7 @@ class SwapAttentionRuntime:
                         total += storage.nbytes()
         return total
 
-    def _memory_inventory(self) -> dict[str, int]:
+    def _memory_inventory(self) -> dict[str, int | dict[str, int]]:
         pool_bytes: dict[str, int] = {}
         tier_bytes = 0
         gpu_bytes = 0
@@ -1743,7 +1748,7 @@ class SwapAttentionRuntime:
         num_layers = 28
         for key, value in self._contract.resolved_config:
             if key == "num_hidden_layers":
-                num_layers = int(value)
+                num_layers = int(cast(Any, value))
         active_indices = {
             index
             for index in (parse_qwen_layer_index(name) for name in self._layer_names)
@@ -2110,6 +2115,7 @@ class SwapAttentionRuntime:
         journal = (
             self._gpu_journal if self._gpu_journal is not None else self._cpu_journal
         )
+        assert journal is not None
         region = journal[layer_idx, slot, :rows]
         region.copy_(query_block)
         span = replace(span, storage_index=0)
@@ -2195,6 +2201,7 @@ class SwapAttentionRuntime:
         self, round_id: SpecRound, req_id: str, layer_name: str
     ) -> TierCommitPlan:
         record = self._require_round(round_id)
+        assert record.tier_plans is not None
         if req_id != record.req_id:
             raise SwapAttentionTransactionError("tier plan request mismatch")
         if layer_name not in record.generations:
@@ -2269,6 +2276,7 @@ class SwapAttentionRuntime:
             raise SwapAttentionTransactionError(
                 "every active layer requires a validated tier plan"
             )
+        assert record.tier_plans is not None
         if not all(plan.validated for plan in record.tier_plans.values()):
             raise SwapAttentionTransactionError("unvalidated tier plan")
         record.phase = RoundPhase.POSTPROCESSED
@@ -2283,6 +2291,7 @@ class SwapAttentionRuntime:
             raise SwapAttentionTransactionError(
                 "apply_tier_writes before mark_target_postprocess_done"
             )
+        assert record.tier_plans is not None
         if record.tier_plans.get(plan.layer_name) is not plan:
             raise SwapAttentionTransactionError("tier plan identity mismatch")
         if plan.layer_name in record.applied_layers:
@@ -2513,10 +2522,12 @@ class SwapAttentionRuntime:
         journal = (
             self._gpu_journal if self._gpu_journal is not None else self._cpu_journal
         )
+        assert journal is not None
         query_row = journal[layer_idx, slot, query.index]
         scale = self._head_dim**-0.5
         arena_scores = self._replay_arena_scores
         row_scores = self._replay_row_scores
+        assert row_scores is not None
         cold_budget = arena_scores.shape[0] if arena_scores is not None else 0
         keys = self._pools["cold_k"][layer_idx, slot]
         if cold_budget > 0:
@@ -2542,6 +2553,7 @@ class SwapAttentionRuntime:
                     raise SwapAttentionTransactionError(
                         "COLD candidate without a cold arena"
                     )
+                assert arena_scores is not None
                 row = self._cold_row_of(layer_idx, slot, cand.abs_position)
                 out.append(float(arena_scores[row].item()))
             elif cand.source is CandidateSource.L1:
@@ -2550,6 +2562,7 @@ class SwapAttentionRuntime:
                 if self._config.uses_cpu_l3:
                     alias = self._retention_scratch_alias
                     scratch = self._retention_scratch
+                    assert alias is not None and scratch is not None
                     l1_v = self._pools["l1_v"][layer_idx, slot]
                     copy_ring_row_to_transfer_scratch(
                         l1_k, l1_v, alias[0], alias[1], ring_slot
@@ -3059,6 +3072,7 @@ class SwapAttentionRuntime:
         if self._config.uses_cpu_l3:
             scratch = self._retention_scratch
             alias = self._retention_scratch_alias
+            assert scratch is not None and alias is not None
             copy_ring_row_to_transfer_scratch(
                 l1_k, l1_v, alias[0], alias[1], source_physical
             )
@@ -3084,6 +3098,7 @@ class SwapAttentionRuntime:
         if self._config.uses_cpu_l3:
             scratch = self._retention_scratch
             alias = self._retention_scratch_alias
+            assert scratch is not None and alias is not None
             alias[0].copy_(k)
             alias[1].copy_(v)
             torch.cuda.synchronize()

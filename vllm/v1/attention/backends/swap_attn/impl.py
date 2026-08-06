@@ -12,7 +12,7 @@ token through one per-token transaction.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import torch
@@ -49,6 +49,18 @@ def _span_with_fill(span: KvSpan, fill: int) -> KvSpan:
             indices=span.indices[:fill],
         )
     return KvSpan(span.keys, span.values, fill, span.start)
+
+
+class _SwapAttentionLayer(Protocol):
+    """Minimal layer surface consumed by the swapatt target path.
+
+    ``AttentionLayer`` is an interface protocol without ``layer_name``, but
+    every layer the swapatt backend is configured for carries it (see
+    ``backend.py`` resolution). This protocol documents that access so mypy
+    accepts it without weakening the surrounding types.
+    """
+
+    layer_name: str
 
 
 class SwapAttentionImpl(TritonAttentionImpl):
@@ -107,6 +119,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
         num_kv_groups = self.num_heads // self.num_kv_heads
         states = runtime.acquire_target_states(query_block.shape[0])
         try:
+            assert state.l1_span is not None
+            assert state.l2_span is not None
             l2_fill = (
                 runtime.get_l2_fill(req_id, layer_name) if runtime.config.uses_l2 else 0
             )
@@ -131,6 +145,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     causal=False,
                 )
 
+            assert state.block_span is not None
             state.block_span.keys = key_block
             state.block_span.values = value_block
             state.block_span.fill = key_block.shape[0]
@@ -152,6 +167,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
             if l3_fill == 0:
                 empty_partial_state_(states.cold)
             elif runtime.config.l3_backend == "gpu_sync":
+                assert state.l3_span is not None
                 cuda_partial_attention_into(
                     query_block,
                     _span_with_fill(state.l3_span, l3_fill),
@@ -410,7 +426,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
         num_computed = swapatt_ctx.num_computed_tokens
         q_start_np = swapatt_ctx.query_start_loc_np
 
-        layer_name = layer.layer_name
+        layer_name = cast(_SwapAttentionLayer, layer).layer_name
         if not self._is_configured_active_layer(layer_name):
             runtime.increment_counter("native_full_attn_layer_calls", len(req_ids))
             return super().forward(
