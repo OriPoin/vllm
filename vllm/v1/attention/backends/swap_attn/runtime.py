@@ -49,6 +49,7 @@ from vllm.v1.attention.backends.swap_attn.retention import (
     select_retention,
 )
 from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    RetentionSelectionBuffers,
     cpu_retention_scores_into,
     cuda_paged_retention_scores_into,
     cuda_retention_scores_into,
@@ -166,6 +167,31 @@ class SwapAttentionLayerState:
     l2_span: KvSpan | None = None
     block_span: KvSpan | None = None
     l3_span: KvSpan | None = None
+
+
+@dataclass
+class DraftTriggerWorkspace:
+    """Fixed per-(layer, request) CUDA workspace for the draft trigger scorer.
+
+    ``cold_keys`` aliases the request/layer's canonical dense cold arena (no
+    K/V allocation). ``candidate_count``/``sink_count``/``l3_count`` are the
+    Python-integer prefixes staged by ``prepare_draft_trigger_round``.
+    """
+
+    cold_keys: torch.Tensor
+    physical_scores: torch.Tensor
+    candidate_rows: torch.Tensor
+    candidate_positions: torch.Tensor
+    sink_positions: torch.Tensor
+    current_l3_positions: torch.Tensor
+    candidate_count: int
+    sink_count: int
+    l3_count: int
+    selection: RetentionSelectionBuffers
+    score_status: torch.Tensor
+    selection_status: torch.Tensor
+    trigger: torch.Tensor
+    scale: float
 
 
 @dataclass(frozen=True)
@@ -407,6 +433,12 @@ class SwapAttentionRuntime:
         self._replay_status: torch.Tensor | None = None
         self._bootstrap_status: torch.Tensor | None = None
         self._bootstrap_leased: bool = False
+        self._draft_trigger_workspaces: list[list[DraftTriggerWorkspace]] = []
+        self._trigger_staging: dict[str, torch.Tensor] | None = None
+        self._trigger_request_results_gpu: torch.Tensor | None = None
+        self._trigger_request_results_pinned: torch.Tensor | None = None
+        self._trigger_boundary_event: torch.cuda.Event | None = None
+        self._draft_trigger_scorer_singleton: Any | None = None
 
     def initialize_pool(
         self,
@@ -627,6 +659,7 @@ class SwapAttentionRuntime:
                 dtype=dtype,
             )
             self._precreate_layer_states()
+            self._alloc_draft_trigger_workspaces()
         except Exception:
             self.close()
             raise
@@ -703,6 +736,251 @@ class SwapAttentionRuntime:
                     )
                 )
             self._layer_states.append(layer_states)
+
+    def _alloc_draft_trigger_workspaces(self) -> None:
+        """Allocate the fixed gpu_async draft-trigger workspaces (Task 6).
+
+        One ``DraftTriggerWorkspace`` per (active layer, request slot),
+        backed by aliases of the canonical dense cold arena (no K/V
+        allocation), plus fixed pinned CPU staging for the frozen L2/L3 scan
+        and cold-position/sink metadata snapshot, per-slot GPU/pinned request
+        result tensors, one CUDA boundary event, and the singleton scorer.
+        Non-gpu_async backends stay fail-closed: nothing is allocated and
+        every trigger entry point raises.
+        """
+        config = self._config
+        if config.l3_backend != "gpu_async":
+            return
+        from vllm.v1.worker.gpu.spec_decode.swapatt_self.trigger import (
+            DraftTriggerScorer,
+        )
+
+        cap = self._max_num_reqs
+        l2 = config.l2_budget
+        l3 = config.l3_budget
+        cold_budget = l2 + l3
+        device = self._pools["cold_k"].device
+        scale = float(self._head_dim**-0.5)
+        self._trigger_staging = {
+            "l2_scan": torch.empty(l2, dtype=torch.int64, pin_memory=True),
+            "l3_scan": torch.empty(l3, dtype=torch.int64, pin_memory=True),
+            "cold_pos": torch.empty(cold_budget, dtype=torch.int64, pin_memory=True),
+            "cold_sink": torch.empty(cold_budget, dtype=torch.bool, pin_memory=True),
+        }
+        self._trigger_request_results_gpu = torch.zeros(
+            cap, 2, dtype=torch.int64, device=device
+        )
+        self._trigger_request_results_pinned = torch.zeros(
+            cap, 2, dtype=torch.int64, pin_memory=True
+        )
+        self._trigger_boundary_event = torch.cuda.Event()
+        self._draft_trigger_scorer_singleton = DraftTriggerScorer()
+        workspaces: list[list[DraftTriggerWorkspace]] = []
+        for li in range(len(self._layer_names)):
+            layer_workspaces: list[DraftTriggerWorkspace] = []
+            for slot in range(cap):
+                layer_workspaces.append(
+                    DraftTriggerWorkspace(
+                        cold_keys=self._pools["cold_k"][li, slot],
+                        physical_scores=torch.empty(
+                            cold_budget, dtype=torch.float32, device=device
+                        ),
+                        candidate_rows=torch.empty(
+                            cold_budget, dtype=torch.int64, device=device
+                        ),
+                        candidate_positions=torch.empty(
+                            cold_budget, dtype=torch.int64, device=device
+                        ),
+                        sink_positions=torch.empty(
+                            l2, dtype=torch.int64, device=device
+                        ),
+                        current_l3_positions=torch.empty(
+                            l3, dtype=torch.int64, device=device
+                        ),
+                        candidate_count=0,
+                        sink_count=0,
+                        l3_count=0,
+                        selection=RetentionSelectionBuffers.make(
+                            device, l2, l3, capacity=cold_budget
+                        ),
+                        score_status=torch.zeros(1, dtype=torch.int32, device=device),
+                        selection_status=torch.zeros(
+                            1, dtype=torch.int32, device=device
+                        ),
+                        trigger=torch.zeros(1, dtype=torch.int64, device=device),
+                        scale=scale,
+                    )
+                )
+            workspaces.append(layer_workspaces)
+        self._draft_trigger_workspaces = workspaces
+
+    def draft_trigger_scorer(self) -> Any:
+        """Return the gpu_async singleton ``DraftTriggerScorer`` (fail-closed).
+
+        Non-gpu_async backends never allocate the singleton and raise here,
+        so an accidentally wired draft path cannot silently skip scoring.
+        """
+        scorer = self._draft_trigger_scorer_singleton
+        if scorer is None:
+            raise RuntimeError(
+                "SwapAttention: draft trigger scoring requires l3_backend=gpu_async"
+            )
+        return scorer
+
+    def draft_trigger_workspace(
+        self, req_id: str, layer_name: str
+    ) -> DraftTriggerWorkspace:
+        """Return the fixed per-(layer, request) trigger workspace."""
+        slot, layer_idx = self._resolve(req_id, layer_name)
+        if not self._draft_trigger_workspaces:
+            raise RuntimeError(
+                "SwapAttention: draft trigger workspaces require l3_backend=gpu_async"
+            )
+        return self._draft_trigger_workspaces[layer_idx][slot]
+
+    def cold_keys(self, req_id: str, layer_name: str) -> torch.Tensor:
+        """Alias of the request/layer's canonical dense cold key arena."""
+        return self.draft_trigger_workspace(req_id, layer_name).cold_keys
+
+    def retention_buffers(
+        self, req_id: str, layer_name: str
+    ) -> RetentionSelectionBuffers:
+        """Return the request/layer's B1 selection buffers."""
+        return self.draft_trigger_workspace(req_id, layer_name).selection
+
+    def attention_scale(self) -> float:
+        return float(self._head_dim**-0.5)
+
+    def prepare_draft_trigger_round(self, round_id: SpecRound, req_id: str) -> None:
+        """Validate the frozen partition snapshot and stage one trigger round.
+
+        Runs once after ``freeze_round`` and before the first draft layer.
+        For every active layer it validates the frozen partition generation,
+        reads ``l2_scan[:l2_fill]`` then ``l3_scan[:l3_fill]`` into the fixed
+        pinned staging, requires unique in-range rows whose ``cold_valid``
+        and ``cold_tier`` match, requires every invalid arena row's K/V to be
+        zero and finite, fills the workspace candidate staging prefixes, and
+        resets both statuses and the trigger. Performs no tier mutation.
+        """
+        if self._config.l3_backend != "gpu_async":
+            raise RuntimeError(
+                "SwapAttention: draft trigger scoring requires l3_backend=gpu_async"
+            )
+        record = self._require_round(round_id)
+        if record.req_id != req_id:
+            raise SwapAttentionTransactionError(
+                "prepare_draft_trigger_round round/request mismatch"
+            )
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise SwapAttentionTransactionError(f"no state for req_id={req_id}")
+        slot, generation = entry
+        if slot != round_id.request_slot or generation != round_id.request_generation:
+            raise SwapAttentionTransactionError(
+                "prepare_draft_trigger_round stale request generation"
+            )
+        staging = self._trigger_staging
+        if staging is None:
+            raise RuntimeError(
+                "SwapAttention: draft trigger staging requires l3_backend=gpu_async"
+            )
+        stream = torch.cuda.current_stream()
+        for layer_name, li in self._layer_idx.items():
+            if (
+                int(self._partition_generations[li, slot].item())
+                != record.generations[layer_name]
+            ):
+                raise SwapAttentionTransactionError(
+                    f"frozen partition generation mismatch for layer {layer_name}"
+                )
+            workspace = self._draft_trigger_workspaces[li][slot]
+            l2_fill = int(self._pools["l2_fill"][li, slot].item())
+            l3_fill = int(self._pools["l3_fill"][li, slot].item())
+            cold_budget = int(workspace.cold_keys.shape[0])
+            if l2_fill > staging["l2_scan"].shape[0]:
+                raise SwapAttentionTransactionError("l2 scan fill out of range")
+            if l3_fill > staging["l3_scan"].shape[0]:
+                raise SwapAttentionTransactionError("l3 scan fill out of range")
+            staging["l2_scan"][:l2_fill].copy_(
+                self._pools["l2_scan"][li, slot, :l2_fill]
+            )
+            staging["l3_scan"][:l3_fill].copy_(
+                self._pools["l3_scan"][li, slot, :l3_fill]
+            )
+            staging["cold_pos"].copy_(self._pools["cold_pos"][li, slot])
+            staging["cold_sink"].copy_(self._pools["cold_sink"][li, slot])
+            stream.synchronize()
+
+            l2_rows = staging["l2_scan"][:l2_fill].numpy()
+            l3_rows = staging["l3_scan"][:l3_fill].numpy()
+            n = l2_fill + l3_fill
+            rows = (
+                np.concatenate([l2_rows, l3_rows])
+                if n > 0
+                else np.empty(0, dtype=np.int64)
+            )
+            if n > 0:
+                if np.any(rows < 0) or np.any(rows >= cold_budget):
+                    raise SwapAttentionTransactionError("scan row out of range")
+                if np.unique(rows).size != n:
+                    raise SwapAttentionTransactionError("duplicate scan row")
+            cold_pos_np = staging["cold_pos"].numpy()
+            cold_sink_np = staging["cold_sink"].numpy()
+            sink_rows = np.flatnonzero(cold_sink_np)
+            if sink_rows.size > 0 and not np.isin(sink_rows, rows).all():
+                raise SwapAttentionTransactionError("sink row not among candidates")
+            candidate_positions = (
+                cold_pos_np[rows] if n > 0 else np.empty(0, dtype=np.int64)
+            )
+            sink_positions = (
+                cold_pos_np[sink_rows]
+                if sink_rows.size > 0
+                else np.empty(0, dtype=np.int64)
+            )
+            if n > 0:
+                workspace.candidate_rows[:n].copy_(torch.from_numpy(rows))
+                workspace.candidate_positions[:n].copy_(
+                    torch.from_numpy(candidate_positions)
+                )
+            workspace.sink_positions[: sink_rows.size].copy_(
+                torch.from_numpy(sink_positions)
+            )
+            workspace.current_l3_positions[:l3_fill].copy_(staging["l3_scan"][:l3_fill])
+            cold_valid_np = self._pools["cold_valid"][li, slot].numpy()
+            cold_tier_np = self._pools["cold_tier"][li, slot].numpy()
+            if n > 0:
+                if not cold_valid_np[rows].all():
+                    raise SwapAttentionTransactionError(
+                        f"scan row metadata mismatch for layer {layer_name}"
+                    )
+                expected_tier = np.concatenate(
+                    [
+                        np.zeros(l2_fill, dtype=np.int8),
+                        np.ones(l3_fill, dtype=np.int8),
+                    ]
+                )
+                if np.any(cold_tier_np[rows] != expected_tier):
+                    raise SwapAttentionTransactionError(
+                        f"scan row metadata mismatch for layer {layer_name}"
+                    )
+            invalid_rows = np.flatnonzero(np.logical_not(cold_valid_np))
+            if invalid_rows.size > 0:
+                invalid_idx = torch.from_numpy(invalid_rows).to(
+                    device=workspace.cold_keys.device
+                )
+                if (
+                    self._pools["cold_k"][li, slot][invalid_idx].ne(0).any().item()
+                    or self._pools["cold_v"][li, slot][invalid_idx].ne(0).any().item()
+                ):
+                    raise SwapAttentionTransactionError(
+                        f"invalid arena row has non-zero K/V for layer {layer_name}"
+                    )
+            workspace.candidate_count = n
+            workspace.sink_count = int(sink_rows.size)
+            workspace.l3_count = l3_fill
+            workspace.score_status.zero_()
+            workspace.selection_status.zero_()
+            workspace.trigger.zero_()
 
     def _sync_layer_phases(self, slot: int) -> None:
         if not self._layer_states:

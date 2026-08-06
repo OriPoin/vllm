@@ -231,6 +231,13 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 output[q_start:q_end],
                 include_cold=False,
             )
+        # GPU promotion-trigger scoring (Task 6): one layer-local trigger bit
+        # per request from the post-RoPE query row of the current draft token.
+        # Runs on the compute stream with no host read; the speculator
+        # resolves both statuses at the token boundary after the forward.
+        scorer = runtime.draft_trigger_scorer()
+        for i, req_id in enumerate(req_ids):
+            scorer.enqueue_layer(runtime, req_id, layer_name, query[int(q_start_np[i])])
         return output
 
     def _bootstrap_sync_exact_coverage(
