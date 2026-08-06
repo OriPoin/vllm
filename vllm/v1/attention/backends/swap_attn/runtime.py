@@ -150,6 +150,27 @@ class SwapAttentionPoolSizing:
         )
 
     @property
+    def l2_tier_bytes(self) -> int:
+        """Read-only alias of the L2 cold-arena bytes (pre-arena field name)."""
+        n = self.active_layer_count
+        cap = self.request_capacity
+        l2 = self.config.l2_budget if self.config.uses_l2 else 0
+        return n * cap * l2 * self.kv_heads * self.head_dim * self.elem_bytes * 2
+
+    @property
+    def l3_tier_bytes(self) -> int:
+        """Read-only alias of the L3 cold-arena bytes (pre-arena field name)."""
+        n = self.active_layer_count
+        cap = self.request_capacity
+        l3 = self.config.l3_budget if self.config.uses_l3 else 0
+        return n * cap * l3 * self.kv_heads * self.head_dim * self.elem_bytes * 2
+
+    @property
+    def cpu_l2_replica_bytes(self) -> int:
+        """Read-only alias of the GPU L2 replica bytes (pre-arena field name)."""
+        return self.l2_replica_bytes
+
+    @property
     def gpu_compact_pool_bytes(self) -> int:
         gpu_cold = self.cold_arena_bytes if self.config.l3_backend == "gpu_sync" else 0
         n = self.active_layer_count

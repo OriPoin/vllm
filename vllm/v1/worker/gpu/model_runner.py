@@ -865,8 +865,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 + " "
                 + (
                     f"[l1_tier_bytes={sizing.l1_tier_bytes}, "
-                    f"cold_arena_bytes={sizing.cold_arena_bytes}, "
-                    f"l2_replica_bytes={sizing.l2_replica_bytes}, "
+                    f"l2_tier_bytes={sizing.l2_tier_bytes}, "
+                    f"l3_tier_bytes={sizing.l3_tier_bytes}, "
+                    f"cpu_l2_replica_bytes={sizing.cpu_l2_replica_bytes}, "
                     f"seq_metadata_bytes={sizing.seq_metadata_bytes}, "
                     f"target_workspace_bytes={sizing.target_workspace_bytes}, "
                     f"cpu_transfer_lease_bytes="
