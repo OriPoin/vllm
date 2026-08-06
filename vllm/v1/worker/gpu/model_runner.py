@@ -1597,7 +1597,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     runtime=self.swapatt_runtime,
                 )
                 self.swapatt_runtime.begin_step(batch_ctx)
-                swapatt_kwargs = {"swapatt": batch_ctx}
+                # Immutable top-level forward mode (parent design Section 10.3).
+                swapatt_kwargs = {
+                    "swapatt": batch_ctx,
+                    "swapatt_mode": "target",
+                }
 
             with set_forward_context(
                 attn_metadata,

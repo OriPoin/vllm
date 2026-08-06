@@ -129,6 +129,8 @@ class SwapAttentionRuntimeCounters:
     budget_discards: int = 0
     stale_results_discarded: int = 0
     retention_score_calls: int = 0
+    draft_attn_layer_calls: int = 0
+    draft_l3_read_rows: int = 0
 
 
 @dataclass
@@ -1350,6 +1352,8 @@ class SwapAttentionRuntime:
             "budget_discards",
             "stale_results_discarded",
             "retention_score_calls",
+            "draft_attn_layer_calls",
+            "draft_l3_read_rows",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)

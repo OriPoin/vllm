@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.triton_attn import (
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.swap_attn.partial_attention import KvSpan
     from vllm.v1.attention.backends.swap_attn.runtime import (
+        SwapAttentionBatchContext,
         SwapAttentionLayerState,
         SwapAttentionRuntime,
     )
@@ -108,6 +109,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
         key_block: torch.Tensor,
         value_block: torch.Tensor,
         output_block: torch.Tensor,
+        *,
+        include_cold: bool = True,
     ) -> None:
         from vllm.v1.attention.backends.swap_attn.partial_attention import (
             KvSpan,
@@ -161,31 +164,74 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 causal=True,
             )
 
-            l3_fill = (
-                runtime.get_l3_fill(req_id, layer_name) if runtime.config.uses_l3 else 0
-            )
-            if l3_fill == 0:
+            if not include_cold:
                 empty_partial_state_(states.cold)
-            elif runtime.config.l3_backend == "gpu_sync":
-                assert state.l3_span is not None
-                cuda_partial_attention_into(
-                    query_block,
-                    _span_with_fill(state.l3_span, l3_fill),
-                    None,
-                    states.cold,
-                    num_kv_groups,
-                    self.scale,
-                    runtime.target_workspace.max_kv_rows,
-                    causal=False,
-                )
             else:
-                runtime.compute_cpu_l3_partial_into(
-                    req_id, layer_name, query_block, states.cold
+                l3_fill = (
+                    runtime.get_l3_fill(req_id, layer_name)
+                    if runtime.config.uses_l3
+                    else 0
                 )
+                if l3_fill == 0:
+                    empty_partial_state_(states.cold)
+                elif runtime.config.l3_backend == "gpu_sync":
+                    assert state.l3_span is not None
+                    cuda_partial_attention_into(
+                        query_block,
+                        _span_with_fill(state.l3_span, l3_fill),
+                        None,
+                        states.cold,
+                        num_kv_groups,
+                        self.scale,
+                        runtime.target_workspace.max_kv_rows,
+                        causal=False,
+                    )
+                else:
+                    runtime.compute_cpu_l3_partial_into(
+                        req_id, layer_name, query_block, states.cold
+                    )
 
             merge_target_states_into(output_block, states)
         finally:
             runtime.release_target_states()
+
+    def _draft_attention(
+        self,
+        runtime: SwapAttentionRuntime,
+        layer_name: str,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+        output: torch.Tensor,
+        swapatt_ctx: SwapAttentionBatchContext,
+    ) -> torch.Tensor:
+        # One row per active request: hot L1+L2 plus the causal provisional
+        # row for the current draft input. Cold (L3) segment is omitted;
+        # L3 values are never read. Draft writes are provisional and never
+        # committed to the tiers (tier commit is exclusively the target
+        # branch's job).
+        runtime.increment_counter("draft_l3_read_rows", 0)
+        req_ids = swapatt_ctx.req_ids
+        q_start_np = swapatt_ctx.query_start_loc_np
+        num_scheduled = swapatt_ctx.num_scheduled_tokens
+        for i, req_id in enumerate(req_ids):
+            state = runtime.require_layer_state(req_id, layer_name)
+            q_start = int(q_start_np[i])
+            q_end = q_start + int(num_scheduled[i])
+            self._target_partial_attention(
+                runtime,
+                state,
+                req_id,
+                layer_name,
+                query[q_start:q_end],
+                key[q_start:q_end],
+                value[q_start:q_end],
+                output[q_start:q_end],
+                include_cold=False,
+            )
+        return output
 
     def _bootstrap_sync_exact_coverage(
         self,
@@ -415,6 +461,12 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 output_scale,
                 output_block_scale,
             )
+        # Immutable per-forward draft/target mode. The model runner always
+        # sets "target"; the speculator's draft forwards set "draft".
+        swapatt_mode = ctx.additional_kwargs.get("swapatt_mode", "target")
+        assert swapatt_mode in ("draft", "target"), (
+            "swapatt forward requires an immutable draft/target mode"
+        )
 
         from vllm.v1.attention.backends.swap_attn.runtime import (
             SwapAttentionPhase,
@@ -439,6 +491,24 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 output,
                 output_scale,
                 output_block_scale,
+            )
+
+        if swapatt_mode == "draft":
+            # Draft attention reads canonical L1+L2 (indexed L2 execution view /
+            # cold-arena rows) plus the causal provisional rows of the current
+            # round. L3 values are never read for aggregation (2026-08-03 spec
+            # Section 6.5).
+            runtime.increment_counter("draft_attn_layer_calls", len(req_ids))
+            return self._draft_attention(
+                runtime,
+                layer_name,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                swapatt_ctx,
             )
 
         direct_spans: list[int] = []
