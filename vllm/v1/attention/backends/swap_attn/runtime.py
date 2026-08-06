@@ -9,7 +9,7 @@ acquires/releases prebuilt leases instead of staging epochs.
 """
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
 import numpy as np
@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
     CpuTopology,
 )
 from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
+from vllm.v1.attention.backends.swap_attn.ops import copy_ring_row_to_transfer_scratch
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
     KvSpan,
     PartialAttentionState,
@@ -33,6 +34,34 @@ from vllm.v1.attention.backends.swap_attn.partial_attention import (
     empty_partial_state_,
     validate_partial_state_values_cuda,
     warm_target_attention_kernels,
+)
+from vllm.v1.attention.backends.swap_attn.replay import ArenaReplayScoreSelector
+from vllm.v1.attention.backends.swap_attn.retention import (
+    AcceptedInputRef,
+    CandidateRef,
+    CandidateSource,
+    IndexedKeySpan,
+    RetentionPartition,
+    replay_accepted_queries,
+)
+from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    cpu_retention_scores_into,
+    cuda_retention_scores_into,
+)
+from vllm.v1.attention.backends.swap_attn.transaction import (
+    JournalSpan,
+    OverlayState,
+    RoundPhase,
+    SlotOverlay,
+    SpecRound,
+    SwapAttentionTransactionError,
+    TargetCommitPlan,
+    TargetRowKind,
+    TierCommitPlan,
+    TierDisposition,
+    TierMove,
+    TierMoveSource,
+    apply_overlay_transition,
 )
 
 logger = init_logger(__name__)
@@ -89,6 +118,23 @@ class SwapAttentionRuntimeCounters:
     cpu_partial_tasks: int = 0
     cpu_partial_failures: int = 0
     target_split_attn_layer_calls: int = 0
+    journal_rows: int = 0
+    rounds_aborted: int = 0
+
+
+@dataclass
+class _RoundRecord:
+    """Mutable per-round transaction state of one live speculative round."""
+
+    phase: RoundPhase
+    req_id: str
+    proposal_length: int
+    generations: dict[str, int]
+    journal_spans: dict[str, JournalSpan]
+    target_plan: TargetCommitPlan | None = None
+    tier_plans: dict[str, TierCommitPlan] | None = None
+    applied_layers: set[str] = field(default_factory=set)
+    published_layers: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -139,6 +185,8 @@ class SwapAttentionPoolSizing:
     target_workspace_bytes: int
     cpu_transfer_lease_bytes: int
     retention_scratch_bytes: int
+    journal_bytes: int
+    replay_score_bytes: int
 
     @property
     def tier_pool_bytes(self) -> int:
@@ -255,6 +303,9 @@ def calculate_swapatt_pool_sizing(
         else 0
     )
     retention_scratch = 2 * 8 * 128 * 2 if config.uses_cpu_l3 else 0
+    journal = n * cap * max_target_rows * q_heads * head_dim * elem
+    cold_budget = l2 + l3
+    replay_score = cold_budget * 4 + 4 + 4
     return SwapAttentionPoolSizing(
         config=config,
         active_layer_count=n,
@@ -272,6 +323,8 @@ def calculate_swapatt_pool_sizing(
         target_workspace_bytes=target_workspace,
         cpu_transfer_lease_bytes=cpu_transfer_lease,
         retention_scratch_bytes=retention_scratch,
+        journal_bytes=journal,
+        replay_score_bytes=replay_score,
     )
 
 
@@ -320,6 +373,18 @@ class SwapAttentionRuntime:
         self._generation_lock = threading.Lock()
         self._closed: bool = False
         self._saved_torch_threads: int | None = None
+        self._partition_generations = torch.zeros((0,), dtype=torch.int64)
+        self._round_ids: list[int] = [0] * max_num_reqs
+        self._rounds: dict[SpecRound, _RoundRecord] = {}
+        self._live_round_by_slot: dict[int, SpecRound] = {}
+        self._overlays: dict[int, dict[tuple[int, str, int], SlotOverlay]] = {
+            slot: {} for slot in range(max_num_reqs)
+        }
+        self._gpu_journal: torch.Tensor | None = None
+        self._cpu_journal: torch.Tensor | None = None
+        self._replay_arena_scores: torch.Tensor | None = None
+        self._replay_row_scores: torch.Tensor | None = None
+        self._replay_status: torch.Tensor | None = None
 
     def initialize_pool(
         self,
@@ -367,6 +432,7 @@ class SwapAttentionRuntime:
             new_pools["l1_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
             new_pools["l1_start"] = torch.zeros(nlayers, cap, dtype=torch.int32)
             new_pools["l1_seq"] = torch.zeros(nlayers, cap, l1, dtype=torch.int64)
+            self._partition_generations = torch.zeros(nlayers, cap, dtype=torch.int64)
             l1_shape = (nlayers, cap, l1, kv_heads, head_dim)
             new_pools["l1_k"] = torch.zeros(l1_shape, dtype=dtype, device=device)
             new_pools["l1_v"] = torch.zeros(l1_shape, dtype=dtype, device=device)
@@ -434,12 +500,42 @@ class SwapAttentionRuntime:
                     replica_shape, dtype=dtype, device=device
                 )
 
+            journal_shape = (nlayers, cap, self.max_target_rows, q_heads, head_dim)
+            if self._config.uses_cpu_l3:
+                if executor is None:
+                    raise RuntimeError(
+                        "SwapAttention: backend "
+                        f"{self._config.l3_backend} requires a cpu_topology"
+                    )
+                self._gpu_journal = None
+                self._cpu_journal = executor.allocate_pinned(journal_shape, dtype)
+            else:
+                self._gpu_journal = torch.zeros(
+                    journal_shape, dtype=dtype, device=device
+                )
+                self._cpu_journal = None
+            arena_device = (
+                torch.device("cpu")
+                if self._config.uses_cpu_l3
+                else torch.device("cuda", device.index)
+            )
+            op_device = arena_device
+            self._replay_arena_scores = torch.zeros(
+                cold_budget, dtype=torch.float32, device=arena_device
+            )
+            self._replay_row_scores = torch.zeros(
+                1, dtype=torch.float32, device=op_device
+            )
+            self._replay_status = torch.zeros(1, dtype=torch.int32, device=op_device)
+
             if executor is not None:
                 pinned_tensors = [
                     tensor
                     for tensor in new_pools.values()
                     if tensor.device.type == "cpu" and tensor.is_pinned()
                 ]
+                if self._cpu_journal is not None:
+                    pinned_tensors.append(self._cpu_journal)
                 if pinned_tensors:
                     executor.first_touch(pinned_tensors)
                 scratch = executor.allocate_pinned((2, 8, 128), torch.float16)
@@ -818,6 +914,8 @@ class SwapAttentionRuntime:
             "cpu_partial_tasks",
             "cpu_partial_failures",
             "target_split_attn_layer_calls",
+            "journal_rows",
+            "rounds_aborted",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -1172,6 +1270,25 @@ class SwapAttentionRuntime:
             "pool_bytes": pool_bytes,
         }
 
+    def _journal_bytes(self) -> int:
+        journal = (
+            self._gpu_journal if self._gpu_journal is not None else self._cpu_journal
+        )
+        if journal is None:
+            return 0
+        return journal.numel() * journal.element_size()
+
+    def _replay_score_bytes(self) -> int:
+        total = 0
+        for tensor in (
+            self._replay_arena_scores,
+            self._replay_row_scores,
+            self._replay_status,
+        ):
+            if tensor is not None:
+                total += tensor.numel() * tensor.element_size()
+        return total
+
     def _inactive_layer_names(self) -> list[str]:
         if not self._layer_names or self._contract is None:
             return []
@@ -1263,6 +1380,10 @@ class SwapAttentionRuntime:
             "target_workspace_bytes": inventory["target_workspace_bytes"],
             "cpu_transfer_lease_bytes": inventory["cpu_transfer_lease_bytes"],
             "retention_scratch_bytes": inventory["retention_scratch_bytes"],
+            "journal_bytes": (self._journal_bytes() if self.is_allocated else 0),
+            "replay_score_bytes": (
+                self._replay_score_bytes() if self.is_allocated else 0
+            ),
             "gpu_compact_pool_bytes": inventory["gpu_compact_pool_bytes"],
             "cpu_pinned_pool_bytes": inventory["cpu_pinned_pool_bytes"],
             "pool_bytes": inventory["pool_bytes"],
@@ -1293,6 +1414,8 @@ class SwapAttentionRuntime:
                     "target_split_attn_layer_calls": (
                         counters.target_split_attn_layer_calls
                     ),
+                    "journal_rows": counters.journal_rows,
+                    "rounds_aborted": counters.rounds_aborted,
                 }
                 if self._metrics_enabled
                 else None
@@ -1385,3 +1508,1076 @@ class SwapAttentionRuntime:
                 f"policy={self._config.policy} phase=UNKNOWN; "
                 "missing request state"
             ) from error
+
+    # ------------------------------------------------------------------
+    # Round transactions (Section 18)
+    # ------------------------------------------------------------------
+
+    def freeze_round(
+        self,
+        request_slot: int,
+        request_generation: int,
+        req_id: str | None = None,
+    ) -> SpecRound:
+        if request_slot < 0 or request_slot >= self._max_num_reqs:
+            raise SwapAttentionTransactionError("request_slot out of range")
+        if self._slot_generations[request_slot] != request_generation:
+            raise SwapAttentionTransactionError(
+                f"stale request generation {request_generation} != "
+                f"{self._slot_generations[request_slot]}"
+            )
+        if request_slot in self._live_round_by_slot:
+            raise SwapAttentionTransactionError(
+                f"live round already exists for slot {request_slot}"
+            )
+        resolved_req_id = req_id or next(
+            (
+                request_id
+                for request_id, (slot, generation) in self._req_id_to_slot.items()
+                if slot == request_slot and generation == request_generation
+            ),
+            "",
+        )
+        if not resolved_req_id:
+            raise SwapAttentionTransactionError("round has no live request owner")
+        round_id = self._round_ids[request_slot]
+        self._round_ids[request_slot] = round_id + 1
+        spec_round = SpecRound(request_slot, request_generation, round_id)
+        spec_round.validate()
+        generations = {
+            name: int(self._partition_generations[li, request_slot].item())
+            for name, li in self._layer_idx.items()
+        }
+        self._rounds[spec_round] = _RoundRecord(
+            phase=RoundPhase.FROZEN,
+            req_id=resolved_req_id,
+            proposal_length=0,
+            generations=generations,
+            journal_spans={},
+            tier_plans={},
+        )
+        self._live_round_by_slot[request_slot] = spec_round
+        return spec_round
+
+    def set_overlay(self, overlay: SlotOverlay) -> None:
+        round_identity = SpecRound(
+            overlay.request_slot,
+            overlay.request_generation,
+            overlay.round_id,
+        )
+        record = self._require_round(round_identity)
+        if overlay.layer_name not in record.generations:
+            raise SwapAttentionTransactionError("overlay layer is not active")
+        if overlay.physical_slot < 0 or overlay.absolute_position < 0:
+            raise SwapAttentionTransactionError("invalid overlay row identity")
+        key = (
+            overlay.cache_group,
+            overlay.layer_name,
+            overlay.absolute_position,
+        )
+        current = self._overlays[overlay.request_slot].get(key)
+        if current is None:
+            if overlay.state is not OverlayState.DRAFT and (
+                overlay.state is not OverlayState.TARGET
+            ):
+                raise SwapAttentionTransactionError(
+                    "first overlay write must be DRAFT or TARGET"
+                )
+            self._overlays[overlay.request_slot][key] = overlay
+        else:
+            if (
+                current.request_generation != overlay.request_generation
+                or current.round_id != overlay.round_id
+                or current.physical_slot != overlay.physical_slot
+            ):
+                raise SwapAttentionTransactionError("overlay owner mismatch")
+            apply_overlay_transition(current.state, overlay.state)
+            self._overlays[overlay.request_slot][key] = overlay
+
+    def set_proposal_length(self, req_id: str, draft_length: int) -> None:
+        if not 0 <= draft_length <= self._max_draft_tokens:
+            raise SwapAttentionTransactionError(
+                f"proposal length {draft_length} outside [0, {self._max_draft_tokens}]"
+            )
+        slot, generation = self._req_id_to_slot[req_id]
+        round_identity = self._live_round_by_slot.get(slot)
+        if round_identity is None or round_identity.request_generation != generation:
+            raise SwapAttentionTransactionError(
+                "set_proposal_length before freeze_round"
+            )
+        record = self._require_round(round_identity)
+        if record.req_id != req_id or record.phase is not RoundPhase.FROZEN:
+            raise SwapAttentionTransactionError(
+                "proposal length requires the request's FROZEN round"
+            )
+        record.proposal_length = draft_length
+
+    def record_target_query_journal(
+        self,
+        round_id: SpecRound,
+        req_id: str,
+        layer_name: str,
+        query_block: torch.Tensor,
+        position_start: int,
+    ) -> JournalSpan:
+        record = self._require_round(round_id)
+        layer_idx = self._layer_idx.get(layer_name)
+        if layer_idx is None:
+            raise SwapAttentionTransactionError(f"{layer_name} is not active")
+        rows = query_block.shape[0]
+        if rows < 1 or rows > self.max_target_rows:
+            raise SwapAttentionTransactionError(
+                f"journal rows {rows} outside [1, {self.max_target_rows}]"
+            )
+        slot = round_id.request_slot
+        span = JournalSpan(
+            request_slot=slot,
+            request_generation=round_id.request_generation,
+            round_id=round_id.round_id,
+            layer_name=layer_name,
+            partition_generation=record.generations[layer_name],
+            position_start=position_start,
+            rows=rows,
+            storage_index=0,
+        )
+        journal = (
+            self._gpu_journal if self._gpu_journal is not None else self._cpu_journal
+        )
+        region = journal[layer_idx, slot, :rows]
+        region.copy_(query_block)
+        span = replace(span, storage_index=0)
+        record.journal_spans[layer_name] = span
+        self.increment_counter("journal_rows", rows)
+        return span
+
+    def build_target_commit_plan(
+        self,
+        round_id: SpecRound,
+        input_batch,
+        sampler_output,
+        slot_mapping: torch.Tensor,
+    ) -> TargetCommitPlan:
+        record = self._require_round(round_id)
+        if record.phase is not RoundPhase.FROZEN:
+            raise SwapAttentionTransactionError("target plan requires a FROZEN round")
+        if sampler_output.num_rejected is None:
+            raise SwapAttentionTransactionError(
+                "SamplerOutput.num_rejected is required"
+            )
+        req_ids = list(input_batch.req_ids)
+        if req_ids.count(record.req_id) != 1:
+            raise SwapAttentionTransactionError(
+                "round request must appear exactly once in InputBatch"
+            )
+        req_index = req_ids.index(record.req_id)
+        all_query_lens = np.diff(input_batch.query_start_loc_np).astype(np.int32)
+        all_num_rejected = sampler_output.num_rejected.cpu().numpy().astype(np.int32)
+        if all_num_rejected.shape != (len(req_ids),):
+            raise SwapAttentionTransactionError(
+                "num_rejected must be shaped [num_reqs]"
+            )
+        query_len = int(all_query_lens[req_index])
+        if query_len != record.proposal_length + 1:
+            raise SwapAttentionTransactionError(
+                "target rows must equal proposal_length + 1"
+            )
+        rejected = int(all_num_rejected[req_index])
+        if rejected < 0 or rejected > record.proposal_length:
+            raise SwapAttentionTransactionError("invalid num_rejected")
+        start = int(input_batch.query_start_loc_np[req_index])
+        end = int(input_batch.query_start_loc_np[req_index + 1])
+        positions = input_batch.positions[start:end].cpu().numpy().astype(np.int64)
+        slots = slot_mapping[start:end].cpu().numpy().astype(np.int64)
+        if positions.shape != (query_len,) or slots.shape != (query_len,):
+            raise SwapAttentionTransactionError("target row slice mismatch")
+        if query_len > 1 and not np.all(np.diff(positions) == 1):
+            raise SwapAttentionTransactionError("target positions not contiguous")
+        if np.any(slots < 0):
+            raise SwapAttentionTransactionError("target contains PAD slot")
+        query_lens = np.asarray([query_len], dtype=np.int32)
+        num_rejected = np.asarray([rejected], dtype=np.int32)
+        accepted = query_lens - num_rejected
+        accepted_count = int(accepted[0])
+        kinds = np.full(query_len, int(TargetRowKind.REJECTED_DRAFT), dtype=np.int8)
+        kinds[0] = int(TargetRowKind.MANDATORY)
+        if accepted_count > 1:
+            kinds[1:accepted_count] = int(TargetRowKind.ACCEPTED_DRAFT)
+        bonus = np.asarray(
+            [int(positions[-1]) + 1 if rejected == 0 else -1],
+            dtype=np.int64,
+        )
+        plan = TargetCommitPlan(
+            round=round_id,
+            req_ids=[record.req_id],
+            request_slots=[round_id.request_slot],
+            query_lens=query_lens,
+            num_rejected=num_rejected,
+            accepted_target_input_counts=accepted,
+            row_kinds=kinds,
+            absolute_positions=positions,
+            physical_slots=slots,
+            bonus_positions=bonus,
+        )
+        plan.validate()
+        self._validate_journals_cover_plan(record, plan)
+        record.target_plan = plan
+        record.phase = RoundPhase.PLANNED
+        return plan
+
+    def build_tier_commit_plan(
+        self, round_id: SpecRound, req_id: str, layer_name: str
+    ) -> TierCommitPlan:
+        record = self._require_round(round_id)
+        if record.phase is not RoundPhase.PLANNED:
+            raise SwapAttentionTransactionError(
+                "tier plan requires a PLANNED target plan"
+            )
+        if req_id != record.req_id:
+            raise SwapAttentionTransactionError("tier plan request mismatch")
+        if layer_name not in record.generations:
+            raise SwapAttentionTransactionError("tier plan layer is not active")
+        if layer_name in (record.tier_plans or {}):
+            raise SwapAttentionTransactionError("duplicate tier plan for layer")
+        target = record.target_plan
+        if target is None:
+            raise SwapAttentionTransactionError(
+                "build_tier_commit_plan before build_target_commit_plan"
+            )
+        layer_idx = self._layer_idx[layer_name]
+        slot = round_id.request_slot
+        partition = self._current_partition(
+            layer_idx, slot, record.generations[layer_name]
+        )
+        accepted_inputs = self._accepted_input_refs(target, req_id)
+        if not accepted_inputs:
+            raise SwapAttentionTransactionError("no accepted rows for request")
+        selector = ArenaReplayScoreSelector(self, req_id, layer_name)
+        result = replay_accepted_queries(
+            partition,
+            accepted_inputs,
+            selector,
+            self._config.l1_budget,
+            self._config.l2_budget,
+            self._config.l3_budget,
+            self._sink_positions(),
+        )
+        plan = self._plan_from_replay(record, req_id, layer_name, target, result)
+        plan.validate()
+        plan.validate_unique_dispositions(
+            self._config.l1_budget,
+            self._config.l2_budget,
+            self._config.l3_budget,
+        )
+        record.tier_plans[layer_name] = plan
+        return plan
+
+    def mark_target_postprocess_done(self, round_id: SpecRound) -> None:
+        record = self._require_round(round_id)
+        if record.phase is not RoundPhase.PLANNED:
+            raise SwapAttentionTransactionError(
+                "postprocess marker requires a PLANNED round"
+            )
+        if set(record.tier_plans or {}) != set(record.generations):
+            raise SwapAttentionTransactionError(
+                "every active layer requires a validated tier plan"
+            )
+        if not all(plan.validated for plan in record.tier_plans.values()):
+            raise SwapAttentionTransactionError("unvalidated tier plan")
+        record.phase = RoundPhase.POSTPROCESSED
+
+    def apply_tier_writes(
+        self,
+        plan: TierCommitPlan,
+        source_rows: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> None:
+        record = self._require_round(plan.round)
+        if record.phase is not RoundPhase.POSTPROCESSED:
+            raise SwapAttentionTransactionError(
+                "apply_tier_writes before mark_target_postprocess_done"
+            )
+        if record.tier_plans.get(plan.layer_name) is not plan:
+            raise SwapAttentionTransactionError("tier plan identity mismatch")
+        if plan.layer_name in record.applied_layers:
+            raise SwapAttentionTransactionError("tier writes already applied")
+        layer_idx = self._layer_idx[plan.layer_name]
+        slot = plan.round.request_slot
+        kv_heads = self._kv_heads
+        head_dim = self._head_dim
+        row_bytes = kv_heads * head_dim * 2 * 2
+        l1_k = self._pools["l1_k"][layer_idx, slot]
+        l1_v = self._pools["l1_v"][layer_idx, slot]
+        cold_k = self._pools["cold_k"][layer_idx, slot]
+        cold_v = self._pools["cold_v"][layer_idx, slot]
+        l1_seq = self._pools["l1_seq"][layer_idx, slot]
+        cold_seq = self._pools["cold_seq"][layer_idx, slot]
+        cold_pos = self._pools["cold_pos"][layer_idx, slot]
+        cold_tier = self._pools["cold_tier"][layer_idx, slot]
+        cold_valid = self._pools["cold_valid"][layer_idx, slot]
+        cold_sink = self._pools["cold_sink"][layer_idx, slot]
+        l2_scan = self._pools["l2_scan"][layer_idx, slot]
+        l3_scan = self._pools["l3_scan"][layer_idx, slot]
+
+        # Copy every displaced L1/TARGET row into its final cold destination
+        # before accepted target rows overwrite the L1 ring.
+        for move in plan.moves:
+            if move.destination is TierDisposition.EVICTED:
+                continue
+            destination_row = move.destination_row
+            cold_tier[destination_row] = (
+                0 if move.destination is TierDisposition.L2 else 1
+            )
+            cold_seq[destination_row] = move.sequence
+            cold_pos[destination_row] = move.absolute_position
+            cold_valid[destination_row] = True
+            cold_sink[destination_row] = (
+                move.absolute_position in self._sink_positions()
+            )
+            if not move.copy_required:
+                continue
+            if move.source is TierMoveSource.ARENA_ROW:
+                raise SwapAttentionTransactionError(
+                    "ARENA_ROW destinations must remain in place"
+                )
+            if move.source is TierMoveSource.L1_RING:
+                self._copy_arena_row_from_ring(
+                    l1_k,
+                    l1_v,
+                    cold_k,
+                    cold_v,
+                    move.source_physical,
+                    destination_row,
+                    kv_heads,
+                    head_dim,
+                    row_bytes,
+                )
+            else:
+                k, v = self._paged_row_kv(move.source_physical, layer_idx, slot)
+                self._copy_arena_row_from_dense(
+                    k,
+                    v,
+                    cold_k,
+                    cold_v,
+                    destination_row,
+                    kv_heads,
+                    head_dim,
+                    row_bytes,
+                )
+
+        for ring_slot, sequence in plan.l1_ring_writes:
+            if source_rows is not None and sequence in source_rows:
+                k, v = source_rows[sequence]
+                l1_k[ring_slot].copy_(k)
+                l1_v[ring_slot].copy_(v)
+            else:
+                self._copy_paged_row_into(
+                    self._paged_slot_of(plan, sequence),
+                    l1_k[ring_slot],
+                    l1_v[ring_slot],
+                    layer_idx,
+                    slot,
+                )
+            l1_seq[ring_slot] = sequence
+
+        final_cold_rows = set(plan.l2_scan) | set(plan.l3_scan)
+        for arena_row in range(cold_k.shape[0]):
+            if arena_row in final_cold_rows:
+                continue
+            cold_k[arena_row].zero_()
+            cold_v[arena_row].zero_()
+            cold_seq[arena_row] = 0
+            cold_pos[arena_row] = 0
+            cold_tier[arena_row] = 0
+            cold_valid[arena_row] = False
+            cold_sink[arena_row] = False
+
+        self._pools["l1_start"][layer_idx, slot] = plan.new_l1_start
+        self._pools["l1_fill"][layer_idx, slot] = plan.new_l1_fill
+        self._pools["l2_fill"][layer_idx, slot] = plan.new_l2_fill
+        self._pools["l3_fill"][layer_idx, slot] = plan.new_l3_fill
+        l2_scan[: plan.new_l2_fill].copy_(
+            torch.tensor(plan.l2_scan, dtype=torch.int64, device=l2_scan.device)
+        )
+        if plan.new_l2_fill < l2_scan.shape[0]:
+            l2_scan[plan.new_l2_fill :] = 0
+        l3_scan[: plan.new_l3_fill].copy_(
+            torch.tensor(plan.l3_scan, dtype=torch.int64, device=l3_scan.device)
+        )
+        if plan.new_l3_fill < l3_scan.shape[0]:
+            l3_scan[plan.new_l3_fill :] = 0
+        record.applied_layers.add(plan.layer_name)
+
+    def publish_l2_replica(self, plan: TierCommitPlan) -> None:
+        record = self._require_round(plan.round)
+        if record.phase is not RoundPhase.POSTPROCESSED:
+            raise SwapAttentionTransactionError("publish_l2_replica before postprocess")
+        if plan.layer_name not in record.applied_layers:
+            raise SwapAttentionTransactionError("publish before tier writes")
+        if plan.layer_name in record.published_layers:
+            raise SwapAttentionTransactionError("layer already published")
+        if not self._config.uses_cpu_l3:
+            record.published_layers.add(plan.layer_name)
+            return
+        layer_idx = self._layer_idx[plan.layer_name]
+        slot = plan.round.request_slot
+        cold_k = self._pools["cold_k"][layer_idx, slot]
+        cold_v = self._pools["cold_v"][layer_idx, slot]
+        replica_k = self._pools["l2_replica_k"][layer_idx, slot]
+        replica_v = self._pools["l2_replica_v"][layer_idx, slot]
+        for position, arena_row in enumerate(plan.l2_scan):
+            replica_k[position].copy_(cold_k[arena_row])
+            replica_v[position].copy_(cold_v[arena_row])
+            self.increment_counter(
+                "l2_replica_h2d_bytes",
+                self._kv_heads * self._head_dim * 2 * 2,
+            )
+        if plan.new_l2_fill < replica_k.shape[0]:
+            replica_k[plan.new_l2_fill :].zero_()
+            replica_v[plan.new_l2_fill :].zero_()
+        record.published_layers.add(plan.layer_name)
+
+    def commit_barrier(self, round_id: SpecRound) -> None:
+        record = self._require_round(round_id)
+        if record.phase is not RoundPhase.POSTPROCESSED:
+            raise SwapAttentionTransactionError(
+                "commit_barrier before mark_target_postprocess_done"
+            )
+        expected_layers = set(record.generations)
+        if record.applied_layers != expected_layers:
+            raise SwapAttentionTransactionError("not all tier writes applied")
+        if record.published_layers != expected_layers:
+            raise SwapAttentionTransactionError("not all layers published")
+        for layer_name, li in self._layer_idx.items():
+            self._partition_generations[li, round_id.request_slot] = (
+                record.generations[layer_name] + 1
+            )
+        self._publish_overlays(record)
+        del self._rounds[round_id]
+        del self._live_round_by_slot[round_id.request_slot]
+
+    def abort_round(self, round_id: SpecRound, reason: str) -> None:
+        record = self._require_round(round_id)
+        if record.phase is RoundPhase.POSTPROCESSED:
+            raise SwapAttentionTransactionError(
+                f"cannot abort after postprocess: {reason}"
+            )
+        self._return_overlays_to_reserved(round_id)
+        del self._rounds[round_id]
+        del self._live_round_by_slot[round_id.request_slot]
+        self.increment_counter("rounds_aborted")
+
+    def live_counts(self) -> dict[str, int]:
+        return {
+            "rounds": len(self._rounds),
+            "journals": sum(len(r.journal_spans) for r in self._rounds.values()),
+            "target_plans": sum(
+                1 for r in self._rounds.values() if r.target_plan is not None
+            ),
+            "tier_plans": sum(len(r.tier_plans or {}) for r in self._rounds.values()),
+            "overlays": sum(len(v) for v in self._overlays.values()),
+            "publications": sum(len(r.published_layers) for r in self._rounds.values()),
+            "leases": (getattr(self._cpu_executor, "_held_lease", None) is not None)
+            and 1
+            or 0,
+        }
+
+    # ------------------------------------------------------------------
+    # Replay score provider
+    # ------------------------------------------------------------------
+
+    def score_replay_candidates(
+        self,
+        req_id: str,
+        layer_name: str,
+        query: AcceptedInputRef,
+        candidates: list[CandidateRef],
+    ) -> list[float]:
+        layer_idx = self._layer_idx.get(layer_name)
+        if layer_idx is None:
+            raise SwapAttentionTransactionError(f"{layer_name} is not active")
+        entry = self._req_id_to_slot.get(req_id)
+        if entry is None:
+            raise SwapAttentionTransactionError(f"no request state for {req_id}")
+        slot, _generation = entry
+        round_identity = self._live_round_by_slot.get(slot)
+        if round_identity is None:
+            raise SwapAttentionTransactionError("score requires a live round")
+        record = self._require_round(round_identity)
+        span = record.journal_spans.get(layer_name)
+        if span is None:
+            raise SwapAttentionTransactionError(
+                f"no journal span for layer {layer_name}"
+            )
+        if query.index < 0 or query.index >= span.rows:
+            raise SwapAttentionTransactionError(
+                f"accepted query index {query.index} outside journal span"
+            )
+        journal = (
+            self._gpu_journal if self._gpu_journal is not None else self._cpu_journal
+        )
+        query_row = journal[layer_idx, slot, query.index]
+        scale = self._head_dim**-0.5
+        arena_scores = self._replay_arena_scores
+        row_scores = self._replay_row_scores
+        cold_budget = arena_scores.shape[0] if arena_scores is not None else 0
+        keys = self._pools["cold_k"][layer_idx, slot]
+        if cold_budget > 0:
+            span_all = IndexedKeySpan(0, cold_budget)
+            if self._config.uses_cpu_l3:
+                cpu_retention_scores_into(
+                    arena_scores, query_row, keys, span_all, scale, 2
+                )
+            else:
+                cuda_retention_scores_into(
+                    arena_scores,
+                    query_row,
+                    keys,
+                    span_all,
+                    scale,
+                    2,
+                    status=self._replay_status,
+                )
+        out: list[float] = []
+        for cand in candidates:
+            if cand.source is CandidateSource.COLD:
+                if cold_budget == 0:
+                    raise SwapAttentionTransactionError(
+                        "COLD candidate without a cold arena"
+                    )
+                row = self._cold_row_of(layer_idx, slot, cand.abs_position)
+                out.append(float(arena_scores[row].item()))
+            elif cand.source is CandidateSource.L1:
+                ring_slot = self._ring_slot_of(layer_idx, slot, cand.abs_position)
+                l1_k = self._pools["l1_k"][layer_idx, slot]
+                if self._config.uses_cpu_l3:
+                    alias = self._retention_scratch_alias
+                    scratch = self._retention_scratch
+                    l1_v = self._pools["l1_v"][layer_idx, slot]
+                    copy_ring_row_to_transfer_scratch(
+                        l1_k, l1_v, alias[0], alias[1], ring_slot
+                    )
+                    torch.cuda.synchronize()
+                    cpu_retention_scores_into(
+                        row_scores,
+                        query_row,
+                        scratch[0:1, : self._kv_heads, : self._head_dim],
+                        IndexedKeySpan(0, 1),
+                        scale,
+                        2,
+                    )
+                else:
+                    cuda_retention_scores_into(
+                        row_scores,
+                        query_row,
+                        l1_k[ring_slot : ring_slot + 1],
+                        IndexedKeySpan(0, 1),
+                        scale,
+                        2,
+                        status=self._replay_status,
+                    )
+                out.append(float(row_scores[0].item()))
+            elif cand.source is CandidateSource.TARGET:
+                out.append(
+                    self._score_paged_target_row(
+                        record, cand.abs_position, query_row, scale
+                    )
+                )
+            else:
+                raise SwapAttentionTransactionError(
+                    f"unknown candidate source {cand.source}"
+                )
+        return out
+
+    # ------------------------------------------------------------------
+    # Transaction helpers
+    # ------------------------------------------------------------------
+
+    def _require_round(self, round_id: SpecRound) -> _RoundRecord:
+        live = self._live_round_by_slot.get(round_id.request_slot)
+        if live != round_id:
+            raise SwapAttentionTransactionError(f"no live round {round_id}")
+        record = self._rounds.get(round_id)
+        if record is None:
+            raise SwapAttentionTransactionError(f"round {round_id} has no record")
+        return record
+
+    def _sink_positions(self) -> frozenset[int]:
+        return frozenset(range(self._config.num_sink_tokens))
+
+    def _cold_row_of(self, layer_idx: int, slot: int, position: int) -> int:
+        cold_pos = self._pools["cold_pos"][layer_idx, slot]
+        cold_valid = self._pools["cold_valid"][layer_idx, slot]
+        matches = (cold_pos == position).logical_and(cold_valid).nonzero()
+        if matches.numel() != 1:
+            raise SwapAttentionTransactionError(
+                f"position {position} not in the cold arena"
+            )
+        return int(matches[0].item())
+
+    def _ring_slot_of(self, layer_idx: int, slot: int, position: int) -> int:
+        l1_seq = self._pools["l1_seq"][layer_idx, slot]
+        l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
+        l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
+        budget = l1_seq.shape[0]
+        for j in range(l1_fill):
+            ring_slot = (l1_start + j) % budget
+            if int(l1_seq[ring_slot].item()) == position:
+                return ring_slot
+        raise SwapAttentionTransactionError(f"position {position} not in the L1 ring")
+
+    def _score_paged_target_row(
+        self,
+        record: _RoundRecord,
+        position: int,
+        query_row: torch.Tensor,
+        scale: float,
+    ) -> float:
+        target = record.target_plan
+        if target is None:
+            raise SwapAttentionTransactionError(
+                "TARGET candidate before the target plan"
+            )
+        matches = np.flatnonzero(target.absolute_positions == position)
+        if matches.shape[0] != 1:
+            raise SwapAttentionTransactionError(
+                f"no unique target row for position {position}"
+            )
+        raise SwapAttentionTransactionError(
+            "TARGET scoring requires a scheduler paged-KV binding (Subprojects C/D)"
+        )
+
+    def _current_partition(
+        self, layer_idx: int, slot: int, generation: int
+    ) -> RetentionPartition:
+        l1_seq = self._pools["l1_seq"][layer_idx, slot]
+        l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
+        l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
+        budget = l1_seq.shape[0]
+        l1_positions = tuple(
+            int(l1_seq[(l1_start + j) % budget].item()) for j in range(l1_fill)
+        )
+        cold_pos = self._pools["cold_pos"][layer_idx, slot]
+        l2_positions, l3_positions = self._scan_positions(
+            layer_idx, slot, cold_pos, l2_fill=None, l3_fill=None
+        )
+        sinks = self._sink_positions()
+        if not sinks <= set(l2_positions) | set(l3_positions):
+            raise SwapAttentionTransactionError("sink row is not a current cold row")
+        return RetentionPartition(
+            l1_positions=l1_positions,
+            l2_positions=l2_positions,
+            l3_positions=l3_positions,
+            evicted_positions=frozenset(),
+            generation=generation,
+        )
+
+    def _scan_positions(
+        self,
+        layer_idx: int,
+        slot: int,
+        cold_pos: torch.Tensor,
+        l2_fill: int | None,
+        l3_fill: int | None,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        cold_tier = self._pools["cold_tier"][layer_idx, slot]
+        cold_valid = self._pools["cold_valid"][layer_idx, slot]
+
+        def read(scan: torch.Tensor, fill: int, expected_tier: int) -> tuple:
+            positions: list[int] = []
+            seen: set[int] = set()
+            for row_value in scan[:fill]:
+                row = int(row_value.item())
+                if row < 0 or row >= cold_pos.shape[0]:
+                    raise SwapAttentionTransactionError("scan row out of range")
+                if row in seen:
+                    raise SwapAttentionTransactionError("duplicate scan row")
+                seen.add(row)
+                if (
+                    not bool(cold_valid[row].item())
+                    or int(cold_tier[row].item()) != expected_tier
+                ):
+                    raise SwapAttentionTransactionError("scan row metadata mismatch")
+                positions.append(int(cold_pos[row].item()))
+            return tuple(positions)
+
+        if l2_fill is None or l3_fill is None:
+            l2_fill = (
+                int(self._pools["l2_fill"][layer_idx, slot].item())
+                if "l2_fill" in self._pools
+                else 0
+            )
+            l3_fill = (
+                int(self._pools["l3_fill"][layer_idx, slot].item())
+                if "l3_fill" in self._pools
+                else 0
+            )
+        l2_scan = self._pools["l2_scan"][layer_idx, slot]
+        l3_scan = self._pools["l3_scan"][layer_idx, slot]
+        return (
+            read(l2_scan, l2_fill, 0),
+            read(l3_scan, l3_fill, 1),
+        )
+
+    def _accepted_input_refs(
+        self, target: TargetCommitPlan, req_id: str
+    ) -> list[AcceptedInputRef]:
+        accepted: list[AcceptedInputRef] = []
+        index = 0
+        for row in range(target.absolute_positions.shape[0]):
+            kind = int(target.row_kinds[row])
+            if kind in (
+                int(TargetRowKind.MANDATORY),
+                int(TargetRowKind.ACCEPTED_DRAFT),
+            ):
+                accepted.append(
+                    AcceptedInputRef(index, int(target.absolute_positions[row]))
+                )
+                index += 1
+        return accepted
+
+    def _plan_from_replay(
+        self,
+        record: _RoundRecord,
+        req_id: str,
+        layer_name: str,
+        target: TargetCommitPlan,
+        result,
+    ) -> TierCommitPlan:
+        layer_idx = self._layer_idx[layer_name]
+        slot = target.round.request_slot
+        l1_budget = self._config.l1_budget
+        l1_seq = self._pools["l1_seq"][layer_idx, slot]
+        l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
+        l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
+        cold_pos = self._pools["cold_pos"][layer_idx, slot]
+        cold_seq = self._pools["cold_seq"][layer_idx, slot]
+        cold_budget = cold_pos.shape[0]
+        l2_fill = (
+            int(self._pools["l2_fill"][layer_idx, slot].item())
+            if "l2_fill" in self._pools
+            else 0
+        )
+        l3_fill = (
+            int(self._pools["l3_fill"][layer_idx, slot].item())
+            if "l3_fill" in self._pools
+            else 0
+        )
+        old_l2_rows = [
+            int(r.item()) for r in self._pools["l2_scan"][layer_idx, slot][:l2_fill]
+        ]
+        old_l3_rows = [
+            int(r.item()) for r in self._pools["l3_scan"][layer_idx, slot][:l3_fill]
+        ]
+        old_cold_rows = old_l2_rows + old_l3_rows
+        row_to_pos = {row: int(cold_pos[row].item()) for row in old_cold_rows}
+        pos_to_row = {position: row for row, position in row_to_pos.items()}
+        old_l1_positions = [
+            int(l1_seq[(l1_start + j) % l1_budget].item()) for j in range(l1_fill)
+        ]
+        l1_ring_by_pos = {
+            position: (l1_start + j) % l1_budget
+            for j, position in enumerate(old_l1_positions)
+        }
+        target_positions = {
+            int(position): int(paged_slot)
+            for position, paged_slot in zip(
+                target.absolute_positions, target.physical_slots
+            )
+        }
+        final = result.final
+        moves: list[TierMove] = []
+        retained_rows: set[int] = set()
+        pending_new: list[tuple[int, TierDisposition]] = []
+        for position in final.l2_positions:
+            row = pos_to_row.get(position)
+            if row is None:
+                pending_new.append((position, TierDisposition.L2))
+            else:
+                retained_rows.add(row)
+                moves.append(
+                    TierMove(
+                        int(cold_seq[row].item()),
+                        position,
+                        TierMoveSource.ARENA_ROW,
+                        row,
+                        TierDisposition.L2,
+                        row,
+                        False,
+                    )
+                )
+        for position in final.l3_positions:
+            row = pos_to_row.get(position)
+            if row is None:
+                pending_new.append((position, TierDisposition.L3))
+            else:
+                retained_rows.add(row)
+                moves.append(
+                    TierMove(
+                        int(cold_seq[row].item()),
+                        position,
+                        TierMoveSource.ARENA_ROW,
+                        row,
+                        TierDisposition.L3,
+                        row,
+                        False,
+                    )
+                )
+        holes = [row for row in range(cold_budget) if row not in retained_rows]
+        if len(pending_new) > len(holes):
+            raise SwapAttentionTransactionError(
+                "cold arena has no hole for every newly retained row"
+            )
+        destination_of: dict[int, int] = {}
+        for (position, disposition), hole in zip(pending_new, holes):
+            if position in target_positions:
+                source = TierMoveSource.PAGED_SLOT
+                source_physical = target_positions[position]
+                sequence = position
+            elif position in l1_ring_by_pos:
+                ring_slot = l1_ring_by_pos[position]
+                source = TierMoveSource.L1_RING
+                source_physical = ring_slot
+                sequence = int(l1_seq[ring_slot].item())
+            else:
+                raise SwapAttentionTransactionError(
+                    f"newly retained position {position} has no source"
+                )
+            moves.append(
+                TierMove(
+                    sequence,
+                    position,
+                    source,
+                    source_physical,
+                    disposition,
+                    hole,
+                    True,
+                )
+            )
+            destination_of[position] = hole
+        evicted_sequences: list[int] = []
+        for position in sorted(final.evicted_positions):
+            if position in pos_to_row:
+                row = pos_to_row[position]
+                source = TierMoveSource.ARENA_ROW
+                source_physical = row
+                sequence = int(cold_seq[row].item())
+            elif position in target_positions:
+                source = TierMoveSource.PAGED_SLOT
+                source_physical = target_positions[position]
+                sequence = position
+            elif position in l1_ring_by_pos:
+                ring_slot = l1_ring_by_pos[position]
+                source = TierMoveSource.L1_RING
+                source_physical = ring_slot
+                sequence = int(l1_seq[ring_slot].item())
+            else:
+                raise SwapAttentionTransactionError(
+                    f"evicted position {position} has no source"
+                )
+            moves.append(
+                TierMove(
+                    sequence,
+                    position,
+                    source,
+                    source_physical,
+                    TierDisposition.EVICTED,
+                    -1,
+                    False,
+                )
+            )
+            evicted_sequences.append(sequence)
+        accepted = self._accepted_input_refs(target, req_id)
+        num_accepted = len(accepted)
+        displaced = max(0, l1_fill + num_accepted - l1_budget)
+        displaced_old = min(displaced, l1_fill)
+        surviving = num_accepted - max(0, displaced - l1_fill)
+        accepted_positions = [a.abs_position for a in accepted]
+        l1_ring_writes = [
+            (
+                (l1_start + l1_fill + index) % l1_budget,
+                accepted_positions[index],
+            )
+            for index in range(num_accepted - surviving, num_accepted)
+        ]
+        new_l1_start = (l1_start + displaced_old) % l1_budget
+        new_l1_fill = l1_fill + num_accepted - displaced
+        if new_l1_fill != len(final.l1_positions):
+            raise SwapAttentionTransactionError("replay L1 length mismatch")
+        if len({ring_slot for ring_slot, _ in l1_ring_writes}) != len(l1_ring_writes):
+            raise SwapAttentionTransactionError("ring write slot collision")
+
+        def scan_row(position: int) -> int:
+            row = pos_to_row.get(position)
+            if row is None:
+                row = destination_of[position]
+            return row
+
+        new_l2_scan = [scan_row(position) for position in final.l2_positions]
+        new_l3_scan = [scan_row(position) for position in final.l3_positions]
+        l2_replica_rows = [
+            index
+            for index in range(len(new_l2_scan))
+            if index >= len(old_l2_rows) or old_l2_rows[index] != new_l2_scan[index]
+        ]
+        for destination_row in destination_of.values():
+            if destination_row in retained_rows:
+                raise SwapAttentionTransactionError("write clobbers a retained source")
+        generation = record.generations[layer_name]
+        return TierCommitPlan(
+            round=target.round,
+            req_id=req_id,
+            layer_name=layer_name,
+            generation=generation,
+            next_generation=generation + 1,
+            moves=moves,
+            evicted_sequences=evicted_sequences,
+            new_l1_start=new_l1_start,
+            new_l1_fill=new_l1_fill,
+            new_l2_fill=len(final.l2_positions),
+            new_l3_fill=len(final.l3_positions),
+            l1_ring_writes=l1_ring_writes,
+            l2_scan=new_l2_scan,
+            l3_scan=new_l3_scan,
+            l2_replica_rows=l2_replica_rows,
+        )
+
+    def _publish_overlays(self, record: _RoundRecord) -> None:
+        plan = record.target_plan
+        if plan is None:
+            raise SwapAttentionTransactionError(
+                "publish overlays requires a target plan"
+            )
+        round_id = plan.round
+        accepted_count = int(plan.accepted_target_input_counts[0])
+        accepted_positions = frozenset(
+            int(position) for position in plan.absolute_positions[:accepted_count]
+        )
+        slot_records = self._overlays[round_id.request_slot]
+        for key in list(slot_records.keys()):
+            overlay = slot_records[key]
+            if (
+                overlay.request_generation != round_id.request_generation
+                or overlay.round_id != round_id.round_id
+                or overlay.layer_name not in record.generations
+            ):
+                continue
+            final_state = (
+                OverlayState.ACCEPTED_PAGED
+                if overlay.absolute_position in accepted_positions
+                else OverlayState.RESERVED
+            )
+            if overlay.state is not final_state:
+                apply_overlay_transition(overlay.state, final_state)
+            del slot_records[key]
+
+    def _return_overlays_to_reserved(self, round_id: SpecRound) -> None:
+        slot_records = self._overlays.get(round_id.request_slot, {})
+        for key in list(slot_records.keys()):
+            overlay = slot_records[key]
+            if (
+                overlay.request_generation != round_id.request_generation
+                or overlay.round_id != round_id.round_id
+            ):
+                continue
+            if overlay.state is not OverlayState.RESERVED:
+                apply_overlay_transition(overlay.state, OverlayState.RESERVED)
+            del slot_records[key]
+
+    def _validate_journals_cover_plan(
+        self, record: _RoundRecord, plan: TargetCommitPlan
+    ) -> None:
+        accepted_count = int(plan.accepted_target_input_counts[0])
+        for layer_name in record.generations:
+            span = record.journal_spans.get(layer_name)
+            if span is None:
+                raise SwapAttentionTransactionError(
+                    f"no journal span for layer {layer_name}"
+                )
+            if span.partition_generation != record.generations[layer_name]:
+                raise SwapAttentionTransactionError(
+                    f"journal generation mismatch for layer {layer_name}"
+                )
+            if accepted_count < 1 or span.rows < accepted_count:
+                raise SwapAttentionTransactionError(
+                    "journal covers fewer rows than the accepted prefix"
+                )
+            if span.position_start != int(plan.absolute_positions[0]):
+                raise SwapAttentionTransactionError("journal position range mismatch")
+
+    def _paged_row_kv(self, source_physical: int, layer_idx: int, slot: int):
+        raise SwapAttentionTransactionError(
+            "PAGED_SLOT rows require a scheduler paged-KV binding (Subprojects C/D)"
+        )
+
+    def _copy_paged_row_into(
+        self,
+        paged_slot: int,
+        k_dest: torch.Tensor,
+        v_dest: torch.Tensor,
+        layer_idx: int,
+        slot: int,
+    ) -> None:
+        raise SwapAttentionTransactionError(
+            "paged ring writes require a scheduler paged-KV binding (Subprojects C/D)"
+        )
+
+    def _paged_slot_of(self, plan: TierCommitPlan, sequence: int) -> int:
+        record = self._require_round(plan.round)
+        target = record.target_plan
+        if target is None:
+            raise SwapAttentionTransactionError("tier write before target plan")
+        matches = np.flatnonzero(target.absolute_positions == sequence)
+        if matches.shape[0] != 1:
+            raise SwapAttentionTransactionError(
+                f"no unique paged slot for sequence {sequence}"
+            )
+        return int(target.physical_slots[int(matches[0])])
+
+    def _copy_arena_row_from_ring(
+        self,
+        l1_k: torch.Tensor,
+        l1_v: torch.Tensor,
+        cold_k: torch.Tensor,
+        cold_v: torch.Tensor,
+        source_physical: int,
+        destination_row: int,
+        kv_heads: int,
+        head_dim: int,
+        row_bytes: int,
+    ) -> None:
+        if self._config.uses_cpu_l3:
+            scratch = self._retention_scratch
+            alias = self._retention_scratch_alias
+            copy_ring_row_to_transfer_scratch(
+                l1_k, l1_v, alias[0], alias[1], source_physical
+            )
+            torch.cuda.synchronize()
+            self.increment_counter("l1_eviction_d2h_bytes", row_bytes)
+            cold_k[destination_row].copy_(scratch[0, :kv_heads, :head_dim])
+            cold_v[destination_row].copy_(scratch[1, :kv_heads, :head_dim])
+        else:
+            cold_k[destination_row].copy_(l1_k[source_physical])
+            cold_v[destination_row].copy_(l1_v[source_physical])
+
+    def _copy_arena_row_from_dense(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cold_k: torch.Tensor,
+        cold_v: torch.Tensor,
+        destination_row: int,
+        kv_heads: int,
+        head_dim: int,
+        row_bytes: int,
+    ) -> None:
+        if self._config.uses_cpu_l3:
+            scratch = self._retention_scratch
+            alias = self._retention_scratch_alias
+            alias[0].copy_(k)
+            alias[1].copy_(v)
+            torch.cuda.synchronize()
+            self.increment_counter("l3_ingest_d2h_bytes", row_bytes)
+            cold_k[destination_row].copy_(scratch[0, :kv_heads, :head_dim])
+            cold_v[destination_row].copy_(scratch[1, :kv_heads, :head_dim])
+        else:
+            cold_k[destination_row].copy_(k)
+            cold_v[destination_row].copy_(v)
