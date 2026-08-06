@@ -404,7 +404,7 @@ class SwapAttentionRuntime:
                 self._retention_scratch_alias = None
 
             max_kv_rows = max(
-                2 + self.max_target_rows,
+                max(2 + self.max_target_rows, 5),
                 l1 + (l2 if self._config.uses_l2 else 0),
                 l3 if self._config.uses_l3 else 0,
             )

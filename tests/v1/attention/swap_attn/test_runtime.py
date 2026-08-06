@@ -610,6 +610,23 @@ class TestPoolInitialization:
         assert "l3_k" not in runtime._pools
         assert "l3_staging" not in runtime._pools
 
+    def test_l1_only_degenerate_budget_warmup_probe(self):
+        # l1_budget < 5 with max_target_rows=1: the max_kv_rows floor
+        # (max(2 + max_target_rows, 5)) must still cover the fixed
+        # two-span warmup probe fill (2 + 3 = 5).
+        runtime = _allocated_runtime(
+            l3_backend="gpu_sync",
+            policy="l1_only",
+            l1_budget=4,
+            device=torch.device("cuda"),
+        )
+        assert runtime.target_workspace.max_kv_rows >= 5
+        assert "l1_k" in runtime._pools
+        assert "l2_k" not in runtime._pools
+        assert "l3_k" not in runtime._pools
+        runtime.close()
+        _assert_no_swapatt_threads()
+
     def test_cpu_sync_allocation_uses_executor_pinned(self):
         runtime = _allocated_runtime(
             l3_backend="cpu_sync",
