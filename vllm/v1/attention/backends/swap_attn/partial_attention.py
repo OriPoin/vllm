@@ -332,7 +332,7 @@ def _partial_attention_kernel(
         )
         local1 = tl.where(
             use_indices1,
-            tl.load(indices1 + logical, mask=~first, other=0).to(tl.int64),
+            tl.load(indices1 + logical, mask=(~first) & valid, other=0).to(tl.int64),
             (start1 + logical) % capacity1,
         )
         k0 = tl.load(
