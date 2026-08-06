@@ -236,6 +236,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_speculative_steps=self.num_speculative_steps,
             vocab_size=self.vocab_size,
             device=self.device,
+            swapatt_self=(
+                self.speculative_config is not None
+                and self.speculative_config.use_swapatt_self()
+            ),
         )
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -1754,6 +1758,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 mm_inputs=mm_inputs,
             )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            # Ragged length sidecar: only the first d entries per request
+            # publish. Only speculators that expose per-request lengths
+            # (swapatt_self, Task 7) update it; other speculators keep the
+            # full K initialized in RequestState.add_request.
+            if hasattr(self.speculator, "draft_token_lengths"):
+                self.req_states.draft_token_lengths[input_batch.idx_mapping_np] = (
+                    self.speculator.draft_token_lengths[: input_batch.num_reqs]
+                )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
@@ -1761,6 +1773,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
                 self.req_states.draft_tokens[input_batch.idx_mapping],
+                self.req_states.draft_token_lengths[input_batch.idx_mapping_np],
             )
 
         # Post-step KV connector related operations.

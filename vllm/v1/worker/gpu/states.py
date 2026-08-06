@@ -15,6 +15,7 @@ class RequestState:
         num_speculative_steps: int,
         vocab_size: int,
         device: torch.device,
+        swapatt_self: bool = False,
     ):
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
@@ -22,6 +23,7 @@ class RequestState:
         self.num_speculative_steps = num_speculative_steps
         self.vocab_size = vocab_size
         self.device = device
+        self.swapatt_self = swapatt_self
 
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
@@ -75,6 +77,9 @@ class RequestState:
             dtype=torch.int64,
             device=device,
         )
+        # Per-request proposal lengths (ragged). A request's stale tensor
+        # suffix beyond this length is never consumed. int32, [max_num_reqs].
+        self.draft_token_lengths = np.zeros(self.max_num_reqs, dtype=np.int32)
 
         self.next_prefill_tokens = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -111,6 +116,12 @@ class RequestState:
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
 
         self.draft_tokens[req_idx].zero_()
+        # Non-swapatt_self speculators publish full K rows; swapatt_self starts
+        # fail-closed at 0 and the proposer overwrites with the ragged length
+        # after each propose.
+        self.draft_token_lengths[req_idx] = (
+            0 if self.swapatt_self else self.num_speculative_steps
+        )
 
     def apply_staged_writes(self) -> None:
         self.prompt_len.copy_to_uva()

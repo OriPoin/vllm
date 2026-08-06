@@ -18,12 +18,23 @@ class DraftTokensHandler:
         self.req_ids: list[str] = []
         self.draft_tokens_np: np.ndarray | None = None
         self.num_draft_tokens: int = 0
+        self.draft_token_lengths: np.ndarray | None = None
 
     def set_draft_tokens(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        draft_token_lengths: np.ndarray,
     ) -> None:
+        """Publish the ragged per-request proposal.
+
+        ``draft_tokens`` is ``[max_num_reqs, K]``; only the first
+        ``draft_token_lengths[i]`` entries of request ``i`` are published.
+        Stale tensor suffixes are never published.
+        """
         self.req_ids = input_batch.req_ids
-        self.num_draft_tokens = draft_tokens.shape[1]
+        self.draft_token_lengths = draft_token_lengths.astype(np.int32)
+        self.num_draft_tokens = int(self.draft_token_lengths.max())
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch.
@@ -32,23 +43,37 @@ class DraftTokensHandler:
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
+        # Copy only the first draft_token_lengths[i] entries of request i.
         current_stream = torch.cuda.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.copy_stream):
-            self.draft_tokens_np = async_copy_to_np(draft_tokens)
-            # draft_tokens is a temporary allocation on the main stream and read here on
-            # copy_stream; without record_stream, the caching allocator may reuse its
-            # memory before the async copy executes.
+            max_len = self.num_draft_tokens
+            per_req = draft_tokens[: len(self.req_ids), :max_len]
+            self.draft_tokens_np = async_copy_to_np(per_req.contiguous())
+            # draft_tokens is a temporary allocation on the main stream and
+            # read here on copy_stream; without record_stream, the caching
+            # allocator may reuse its memory before the async copy executes.
             draft_tokens.record_stream(self.copy_stream)
             self.copy_event.record()
 
     def get_draft_tokens(self) -> DraftTokenIds | None:
+        if self.draft_token_lengths is None:
+            # set_draft_tokens() has not been called yet (e.g. diffusion
+            # models without a canvas length, where no draft tokens are
+            # produced); publish nothing.
+            return DraftTokenIds(self.req_ids, [])
         if self.draft_tokens_np is not None:
             self.copy_event.synchronize()
-            draft_token_ids = self.draft_tokens_np.tolist()
+            draft_token_ids = [
+                self.draft_tokens_np[i][: self.draft_token_lengths[i]].tolist()
+                for i in range(len(self.req_ids))
+            ]
         else:
             # This case only happens when async scheduling is disabled.
-            draft_token_ids = [[-1] * self.num_draft_tokens for _ in self.req_ids]
+            draft_token_ids = [
+                [-1] * int(self.draft_token_lengths[i])
+                for i in range(len(self.req_ids))
+            ]
         return DraftTokenIds(self.req_ids, draft_token_ids)
 
 
