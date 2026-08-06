@@ -26,7 +26,6 @@ from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
 )
 from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
-    MAX_TARGET_ROWS,
     KvSpan,
     PartialAttentionState,
     TargetAttentionStates,
@@ -130,6 +129,7 @@ class SwapAttentionPoolSizing:
     kv_heads: int
     head_dim: int
     dtype: torch.dtype
+    max_target_rows: int
     elem_bytes: int
     l1_tier_bytes: int
     l2_tier_bytes: int
@@ -167,28 +167,27 @@ class SwapAttentionPoolSizing:
 
 
 def _workspace_bytes_for(max_target_rows: int, q_heads: int, head_dim: int) -> int:
-    total = 0
-    for rows in range(1, max_target_rows + 1):
-        total += 5 * (rows * q_heads * head_dim * 4 + q_heads * rows * 4 + 4)
-    return total
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        workspace_storage_bytes,
+    )
+
+    return workspace_storage_bytes(max_target_rows, q_heads, head_dim)
 
 
 def _transfer_lease_bytes_for(max_target_rows: int, q_heads: int, head_dim: int) -> int:
-    """Bytes of the fixed CPU partial-pool lease buffers.
-
-    The pool shares one max-size FP16 query and one max-size FP32 output
-    buffer across all row groups, one int32 status, and one contiguous
-    head-major FP32 LSE buffer per row group.
-    """
+    """Flat O(K) bytes of the CPU pool lease: one max-size FP16 query,
+    one max-size FP32 output, one int32 status, one flat head-major FP32 LSE."""
     query = max_target_rows * q_heads * head_dim * 2
     output = max_target_rows * q_heads * head_dim * 4
     status = 4
-    lse = sum(rows * q_heads * 4 for rows in range(1, max_target_rows + 1))
+    lse = q_heads * max_target_rows * 4
     return query + output + status + lse
 
 
 def calculate_swapatt_pool_sizing(
     config: SwapAttentionConfig,
+    *,
+    max_target_rows: int = 1,
     active_layer_count: int,
     request_capacity: int,
     q_heads: int,
@@ -218,9 +217,9 @@ def calculate_swapatt_pool_sizing(
         seq_metadata += n * cap * (config.l3_budget * 8 + 4)
     if config.uses_cpu_l3:
         seq_metadata += n * cap * (config.l2_budget * 8 + config.l2_budget)
-    target_workspace = _workspace_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
+    target_workspace = _workspace_bytes_for(max_target_rows, q_heads, head_dim)
     cpu_transfer_lease = (
-        _transfer_lease_bytes_for(MAX_TARGET_ROWS, q_heads, head_dim)
+        _transfer_lease_bytes_for(max_target_rows, q_heads, head_dim)
         if config.uses_cpu_l3
         else 0
     )
@@ -233,6 +232,7 @@ def calculate_swapatt_pool_sizing(
         kv_heads=kv_heads,
         head_dim=head_dim,
         dtype=dtype,
+        max_target_rows=max_target_rows,
         elem_bytes=elem,
         l1_tier_bytes=l1_tier,
         l2_tier_bytes=l2_tier,
@@ -250,8 +250,12 @@ class SwapAttentionRuntime:
         self,
         max_num_reqs: int,
         config: SwapAttentionConfig,
+        max_draft_tokens: int = 0,
         metrics_enabled: bool = False,
     ):
+        if max_draft_tokens < 0:
+            raise ValueError(f"max_draft_tokens must be >= 0, got {max_draft_tokens}")
+        self._max_draft_tokens = max_draft_tokens
         self._max_num_reqs = max_num_reqs
         self._config = config
         self._req_id_to_slot: dict[str, tuple[int, int]] = {}
@@ -322,7 +326,7 @@ class SwapAttentionRuntime:
             if cpu_topology is not None:
                 self._cpu_executor = CpuPartialAttentionPool(
                     topology=cpu_topology,
-                    max_target_rows=MAX_TARGET_ROWS,
+                    max_target_rows=self.max_target_rows,
                     q_heads=q_heads,
                     kv_heads=kv_heads,
                     head_dim=head_dim,
@@ -400,12 +404,12 @@ class SwapAttentionRuntime:
                 self._retention_scratch_alias = None
 
             max_kv_rows = max(
-                2 + MAX_TARGET_ROWS,
+                2 + self.max_target_rows,
                 l1 + (l2 if self._config.uses_l2 else 0),
                 l3 if self._config.uses_l3 else 0,
             )
             self._target_workspace = allocate_target_attention_workspace(
-                max_target_rows=MAX_TARGET_ROWS,
+                max_target_rows=self.max_target_rows,
                 max_kv_rows=max_kv_rows,
                 q_heads=q_heads,
                 head_dim=head_dim,
@@ -424,6 +428,7 @@ class SwapAttentionRuntime:
             self._dtype = dtype
             self._sizing = calculate_swapatt_pool_sizing(
                 config=self._config,
+                max_target_rows=self.max_target_rows,
                 active_layer_count=nlayers,
                 request_capacity=cap,
                 q_heads=q_heads,
@@ -1264,6 +1269,10 @@ class SwapAttentionRuntime:
     @property
     def config(self) -> SwapAttentionConfig:
         return self._config
+
+    @property
+    def max_target_rows(self) -> int:
+        return 1 if self._max_draft_tokens == 0 else self._max_draft_tokens + 1
 
     @property
     def active_layer_names(self) -> list[str]:

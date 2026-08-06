@@ -24,7 +24,6 @@ import vllm.v1.attention.backends.swap_attn.cpu_partial_attention as cpa_module
 from vllm.platforms import current_platform
 from vllm.utils.cpu_resource_utils import LogicalCPUInfo
 from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
-    MAX_TARGET_ROWS,
     CpuPartialAttentionLease,
     CpuPartialAttentionPool,
     CpuTopology,
@@ -384,7 +383,7 @@ def test_cpu_topology_is_frozen():
 _PAGE_SIZE = 4096
 
 
-def _pool(n_workers, monkeypatch, max_rows=MAX_TARGET_ROWS, affinity_calls=None):
+def _pool(n_workers, monkeypatch, max_rows=5, affinity_calls=None):
     if affinity_calls is None:
         affinity_calls = []
     monkeypatch.setattr(
@@ -432,7 +431,7 @@ def test_pool_assigns_one_static_shard_per_worker(monkeypatch):
     )
     pool = CpuPartialAttentionPool(
         topology,
-        max_target_rows=MAX_TARGET_ROWS,
+        max_target_rows=5,
         q_heads=16,
         kv_heads=8,
         head_dim=128,

@@ -47,10 +47,25 @@ class TargetAttentionStates:
     final: PartialAttentionState
 
 
-MAX_TARGET_ROWS = 5
+_STATE_COUNT = 5
+
+
+def workspace_storage_bytes(max_target_rows: int, q_heads: int, head_dim: int) -> int:
+    """Flat O(K) bytes of the five partial-state groups (design Section 17)."""
+    return _STATE_COUNT * (
+        max_target_rows * q_heads * head_dim * 4 + q_heads * max_target_rows * 4 + 4
+    )
 
 
 class TargetAttentionWorkspace:
+    """Preallocated flat partial-state storage with prebuilt row views.
+
+    Five state groups (hot, block, cold, gpu_union, final) share flat
+    maximum-size FP32 output/LSE buffers. ``states(rows)`` returns prebuilt
+    row views ``[:rows]`` over the shared storage; only one row count may be
+    leased at a time, so the total footprint is O(K), never O(K^2).
+    """
+
     def __init__(
         self,
         max_target_rows,
@@ -63,27 +78,57 @@ class TargetAttentionWorkspace:
         self.max_target_rows = max_target_rows
         self.max_kv_rows = max_kv_rows
         self.num_kv_groups = num_kv_groups
+        output_flat = [
+            torch.empty(
+                max_target_rows,
+                q_heads,
+                head_dim,
+                dtype=torch.float32,
+                device=device,
+            )
+            for _ in range(_STATE_COUNT)
+        ]
+        # Flat 1-D head-major LSE backing: per-row views must be contiguous,
+        # so each state's lse view is flat[: q_heads * rows].view(q_heads, rows).
+        lse_flat = [
+            torch.empty(
+                q_heads * max_target_rows,
+                dtype=torch.float32,
+                device=device,
+            )
+            for _ in range(_STATE_COUNT)
+        ]
+        status_flat = [
+            torch.empty(1, dtype=torch.int32, device=device)
+            for _ in range(_STATE_COUNT)
+        ]
         self._states = {
             rows: TargetAttentionStates(
-                *(
-                    PartialAttentionState(
-                        torch.empty(
-                            rows,
-                            q_heads,
-                            head_dim,
-                            dtype=torch.float32,
-                            device=device,
-                        ),
-                        torch.empty(
-                            q_heads,
-                            rows,
-                            dtype=torch.float32,
-                            device=device,
-                        ),
-                        torch.empty(1, dtype=torch.int32, device=device),
-                    )
-                    for _ in range(5)
-                )
+                PartialAttentionState(
+                    output_flat[0][:rows],
+                    lse_flat[0][: q_heads * rows].view(q_heads, rows),
+                    status_flat[0],
+                ),
+                PartialAttentionState(
+                    output_flat[1][:rows],
+                    lse_flat[1][: q_heads * rows].view(q_heads, rows),
+                    status_flat[1],
+                ),
+                PartialAttentionState(
+                    output_flat[2][:rows],
+                    lse_flat[2][: q_heads * rows].view(q_heads, rows),
+                    status_flat[2],
+                ),
+                PartialAttentionState(
+                    output_flat[3][:rows],
+                    lse_flat[3][: q_heads * rows].view(q_heads, rows),
+                    status_flat[3],
+                ),
+                PartialAttentionState(
+                    output_flat[4][:rows],
+                    lse_flat[4][: q_heads * rows].view(q_heads, rows),
+                    status_flat[4],
+                ),
             )
             for rows in range(1, max_target_rows + 1)
         }
@@ -554,9 +599,10 @@ def warm_target_attention_kernels(workspace: TargetAttentionWorkspace) -> None:
     """Force Triton compilation and the merge module import out of decode.
 
     Allocates temporary finite FP16 Q/K/V and output tensors during
-    initialization, runs rows 1/4/5, one- and two-span, causal/static,
-    empty-copy, pairwise merge, and value-validation variants, synchronizes,
-    releases every lease, and drops the temporaries before inference.
+    initialization, runs the derived warmup row set (1, 2, and the workspace
+    maximum), one- and two-span, causal/static, empty-copy, pairwise merge,
+    and value-validation variants, synchronizes, releases every lease, and
+    drops the temporaries before inference.
     """
     probe = workspace._states[1].hot
     device = probe.output.device
@@ -569,7 +615,8 @@ def warm_target_attention_kernels(workspace: TargetAttentionWorkspace) -> None:
     scale = head_dim**-0.5
     fp16 = torch.float16
     generator = torch.Generator(device="cuda").manual_seed(0xC0FFEE)
-    for rows in (1, 4, 5):
+    warmup_rows = sorted({1, 2, workspace.max_target_rows})
+    for rows in warmup_rows:
         if rows > workspace.max_target_rows:
             continue
         states = workspace.states(rows)

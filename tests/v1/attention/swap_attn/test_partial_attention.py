@@ -852,7 +852,9 @@ def _make_target_impl(monkeypatch):
     return impl
 
 
-def _make_target_runtime(backend: str, l1: int, l2: int, l3: int):
+def _make_target_runtime(
+    backend: str, l1: int, l2: int, l3: int, max_draft_tokens: int = 0
+):
     """Build an allocated runtime with known tier budgets on CUDA."""
     from vllm.v1.attention.backends.swap_attn.config import (
         SwapAttentionConfig,
@@ -873,7 +875,9 @@ def _make_target_runtime(backend: str, l1: int, l2: int, l3: int):
         l3_backend=backend,
     )
     config.validate()
-    runtime = SwapAttentionRuntime(2, config, metrics_enabled=True)
+    runtime = SwapAttentionRuntime(
+        2, config, max_draft_tokens=max_draft_tokens, metrics_enabled=True
+    )
     topology = None
     if backend == "cpu_sync":
         from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
@@ -1154,7 +1158,9 @@ def test_impl_ast_rejects_legacy_attention_helpers():
 def test_target_partial_attention_k4_rows(backend):
     """K=4 gate: the exact split helper supports four target rows."""
     l1, l2, l3 = 4, 8, 12
-    runtime = _make_target_runtime(backend, l1, l2, l3)
+    # Dynamic-K: four target rows require the draft runtime
+    # (max_target_rows = max_draft_tokens + 1).
+    runtime = _make_target_runtime(backend, l1, l2, l3, max_draft_tokens=3)
     try:
         runtime.add_request("r")
         layer_name = "layer_0"

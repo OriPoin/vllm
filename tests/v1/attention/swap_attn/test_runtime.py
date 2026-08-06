@@ -109,6 +109,7 @@ def _allocated_runtime(
     cpu_topology: CpuTopology | None = None,
     metrics_enabled: bool = False,
     active_layers: list[str] | None = None,
+    max_draft_tokens: int = 0,
 ) -> SwapAttentionRuntime:
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -120,7 +121,10 @@ def _allocated_runtime(
         l3_backend=l3_backend,
     )
     runtime = SwapAttentionRuntime(
-        max_num_reqs, config, metrics_enabled=metrics_enabled
+        max_num_reqs,
+        config,
+        max_draft_tokens=max_draft_tokens,
+        metrics_enabled=metrics_enabled,
     )
     runtime.initialize_pool(
         contract=_fake_contract(),
@@ -335,6 +339,7 @@ def test_disabled_tier_spans_alias_l1_with_fill_zero():
     runtime = _allocated_runtime(
         l3_backend="gpu_sync",
         policy="l1_only",
+        l1_budget=8,
         device=torch.device("cuda"),
     )
     runtime.add_request("req_0")
@@ -534,28 +539,31 @@ class TestPoolSizing:
         assert sizing.gpu_compact_pool_bytes == sizing.l1_tier_bytes
 
     def test_exact_byte_arithmetic(self):
-        config = _make_config(
-            policy="full",
-            l1_budget=4,
-            l2_budget=8,
-            l3_budget=12,
-            l3_backend="gpu_sync",
-        )
+        # Sync runtime: max_draft_tokens=0 -> max_target_rows=1.
         sizing = calculate_swapatt_pool_sizing(
-            config=config,
-            active_layer_count=1,
-            request_capacity=4,
-            q_heads=4,
-            kv_heads=2,
-            head_dim=16,
+            # NOTE (preflight fix): _make_config defaults to l3_backend="gpu_sync",
+            # which zeroes cpu_transfer_lease; the lease assertion below requires
+            # the CPU lease backend. Plan/brief as printed could never pass.
+            _make_config(
+                policy="full",
+                l1_budget=4,
+                l2_budget=8,
+                l3_budget=12,
+                l3_backend="cpu_sync",
+            ),
+            max_target_rows=1,
+            active_layer_count=2,
+            request_capacity=3,
+            q_heads=16,
+            kv_heads=8,
+            head_dim=128,
             dtype=torch.float16,
         )
-        token_kv = 2 * 16 * 2
-        assert sizing.l1_tier_bytes == 1 * 4 * 4 * token_kv * 2
-        assert sizing.l2_tier_bytes == 1 * 4 * 8 * token_kv * 2
-        assert sizing.l3_tier_bytes == 1 * 4 * 12 * token_kv * 2
-        assert sizing.retention_scratch_bytes == 0
-        assert sizing.cpu_transfer_lease_bytes == 0
+        q, d = 16, 128
+        assert sizing.target_workspace_bytes == 5 * (1 * q * d * 4 + q * 4 + 4)
+        assert sizing.cpu_transfer_lease_bytes == (
+            1 * q * d * 2 + 1 * q * d * 4 + 4 + q * 1 * 4
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -589,9 +597,12 @@ class TestPoolInitialization:
         assert runtime._pools["l1_seq"].dtype == torch.int64
 
     def test_l1_only_policy_no_l2_l3_pool(self):
+        # l1_budget=8 keeps max_kv_rows >= the two-span warmup probe fill (5)
+        # under the sync max_target_rows=1 floor (max(3, 8, 0) = 8).
         runtime = _allocated_runtime(
             l3_backend="gpu_sync",
             policy="l1_only",
+            l1_budget=8,
             device=torch.device("cuda"),
         )
         assert "l1_k" in runtime._pools
@@ -1442,6 +1453,7 @@ class TestCpuPartialBridge:
             q_heads=16,
             kv_heads=8,
             head_dim=128,
+            max_draft_tokens=1,
         )
         try:
             runtime.add_request("r")
@@ -1505,6 +1517,7 @@ class TestTargetWorkspace:
         runtime = _allocated_runtime(
             l3_backend="gpu_sync",
             device=torch.device("cuda"),
+            max_draft_tokens=1,
         )
         states = runtime.acquire_target_states(2)
         assert states.hot.output.shape == (2, 4, 16)

@@ -27,7 +27,6 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.cpu_resource_utils import get_allowed_cpu_list
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
-    MAX_TARGET_ROWS,
     PartialAttentionState,
 )
 
@@ -254,11 +253,8 @@ class CpuPartialAttentionPool:
         kv_heads: int,
         head_dim: int,
     ) -> None:
-        if max_target_rows < 1 or max_target_rows > MAX_TARGET_ROWS:
-            raise ValueError(
-                f"max_target_rows must be in [1, {MAX_TARGET_ROWS}], "
-                f"got {max_target_rows}"
-            )
+        if max_target_rows < 1:
+            raise ValueError(f"max_target_rows must be >= 1, got {max_target_rows}")
         n_workers = len(topology.resolved_cpu_ids)
         if n_workers < 1:
             raise ValueError("resolved CPU list must not be empty")
@@ -314,18 +310,16 @@ class CpuPartialAttentionPool:
             (max_target_rows, q_heads, head_dim), torch.float32
         )
         status_buf = self.allocate_pinned((1,), torch.int32)
-        lse_bufs = [
-            self.allocate_pinned((q_heads, rows), torch.float32)
-            for rows in range(1, max_target_rows + 1)
-        ]
-        self.first_touch([query_buf, output_buf, status_buf, *lse_bufs])
+        # Flat 1-D head-major LSE: per-row views must be contiguous.
+        lse_buf = self.allocate_pinned((q_heads * max_target_rows,), torch.float32)
+        self.first_touch([query_buf, output_buf, status_buf, lse_buf])
         self._leases = {
             rows: CpuPartialAttentionLease(
                 rows=rows,
                 query=query_buf[:rows],
                 state=PartialAttentionState(
                     output=output_buf[:rows],
-                    lse=lse_bufs[rows - 1],
+                    lse=lse_buf[: q_heads * rows].view(q_heads, rows),
                     status=status_buf,
                     is_empty=True,
                 ),
