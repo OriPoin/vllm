@@ -179,13 +179,16 @@ class TestL3Bootstrap:
         assert runtime.get_l3_fill("r", LAYER_NAME) == 128
         assert runtime.get_l1_start("r", LAYER_NAME) == 0
 
-        # L3 rows [256, 384) must match the paged cache.
-        l3 = runtime._pools["l3_k"]
+        # L3 rows [256, 384) must match the paged cache. In the exact-coverage
+        # regime L3 arena rows start at the L2 budget (256) and arena row
+        # index == absolute position.
+        l3 = runtime._pools["cold_k"]
         slot, li = runtime._resolve("r", LAYER_NAME)
+        l2_budget = runtime.config.l2_budget
         for row in range(128):
             pos = 256 + row
             torch.testing.assert_close(
-                l3[li, slot, row].float().cpu(),
+                l3[li, slot, l2_budget + row].float().cpu(),
                 kv_cache[block_ids[pos // BLOCK_SIZE], 0, pos % BLOCK_SIZE]
                 .float()
                 .cpu(),
@@ -195,8 +198,8 @@ class TestL3Bootstrap:
 
     def test_commit_one_row_appends_displaced_l1_row_to_l3(self):
         """L2 is exactly full, so the displaced oldest L1 row must append to
-        L3; L2 stays byte-for-byte unchanged and both cold spans keep
-        start == 0."""
+        L3; L2 stays byte-for-byte unchanged and the cold spans keep their
+        fixed starts (L2 at 0, the indexed L3 arena view at the L2 budget)."""
         runtime = _allocated_runtime(l3_backend="gpu_sync")
         runtime.add_request("r")
         runtime.set_phase("r", SwapAttentionPhase.COMPRESSED)
@@ -218,7 +221,7 @@ class TestL3Bootstrap:
         )
         torch.cuda.synchronize()
 
-        l2_k_before = state.l2_span.keys.clone()
+        l2_k_before = state.l2_span.keys[state.l2_span.indices[:256]].clone()
         l3_fill_before = runtime.get_l3_fill("r", LAYER_NAME)
         slot, li = runtime._resolve("r", LAYER_NAME)
         l1_k_before = runtime._pools["l1_k"][li, slot]
@@ -232,14 +235,17 @@ class TestL3Bootstrap:
         torch.cuda.synchronize()
 
         assert runtime.get_l3_fill("r", LAYER_NAME) == l3_fill_before + 1
-        assert torch.equal(state.l2_span.keys, l2_k_before)
+        assert torch.equal(state.l2_span.keys[state.l2_span.indices[:256]], l2_k_before)
         assert state.l2_span.start == 0
-        assert state.l3_span.start == 0
+        assert state.l3_span.start == runtime.config.l2_budget
 
         # The displaced row (absolute 384, the oldest L1 row) now lives at
-        # the end of L3.
-        l3_k = runtime._pools["l3_k"][li, slot]
-        torch.testing.assert_close(l3_k[128].float().cpu(), expected.float().cpu())
+        # arena row l2_budget + 128 (the appended L3 slot).
+        l2_budget = runtime.config.l2_budget
+        l3_k = runtime._pools["cold_k"][li, slot]
+        torch.testing.assert_close(
+            l3_k[l2_budget + 128].float().cpu(), expected.float().cpu()
+        )
 
     def test_cpu_commit_moves_only_displaced_row_through_scratch(self):
         """CPU sync commit crosses the fixed scratch exactly once (one

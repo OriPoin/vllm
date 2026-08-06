@@ -920,27 +920,55 @@ def _make_target_runtime(
 
 
 def _fill_tier_known(runtime, req_id, layer_name, l1_count, l2_count, l3_count, marker):
-    """Fill L1/L2/L3 (and the CPU L2 replica) with row-distinct values."""
+    """Fill L1 and the cold arena (plus the CPU L2 replica) with
+    row-distinct values and bind the scan descriptors."""
     slot, li = runtime._resolve(req_id, layer_name)
-    for pool_name, count in (
-        ("l1_k", l1_count),
-        ("l2_k", l2_count),
-        ("l3_k", l3_count),
-    ):
-        if pool_name not in runtime._pools:
-            continue
-        pool = runtime._pools[pool_name][li, slot]
-        for row in range(count):
-            value = marker + (row + 1) * 0.01
-            pool[row].fill_(value)
-    if "cpu_l2_k" in runtime._pools:
-        canonical = runtime._pools["cpu_l2_k"][li, slot]
+    l2_budget = runtime.config.l2_budget
+    l1_k = runtime._pools["l1_k"][li, slot]
+    cold_k = runtime._pools["cold_k"][li, slot]
+    cold_v = runtime._pools["cold_v"][li, slot]
+    for row in range(l1_count):
+        value = marker + (row + 1) * 0.01
+        l1_k[row].fill_(value)
+    for row in range(l2_count):
+        value = marker + (row + 1) * 0.01
+        cold_k[row].fill_(value)
+        cold_v[row].fill_(value)
+    for row in range(l3_count):
+        value = marker + (row + 1) * 0.01
+        cold_k[l2_budget + row].fill_(value)
+        cold_v[l2_budget + row].fill_(value)
+    if "l2_replica_k" in runtime._pools:
+        replica_k = runtime._pools["l2_replica_k"][li, slot]
+        replica_v = runtime._pools["l2_replica_v"][li, slot]
         for row in range(l2_count):
-            canonical[row].fill_(marker + (row + 1) * 0.01)
+            value = marker + (row + 1) * 0.01
+            replica_k[row].fill_(value)
+            replica_v[row].fill_(value)
+    l2_scan = runtime._pools["l2_scan"][li, slot]
+    l3_scan = runtime._pools["l3_scan"][li, slot]
+    l2_scan[:l2_count].copy_(
+        torch.arange(l2_count, dtype=torch.int64, device=l2_scan.device)
+    )
+    l3_scan[:l3_count].copy_(
+        torch.arange(
+            l2_budget, l2_budget + l3_count, dtype=torch.int64, device=l3_scan.device
+        )
+    )
     runtime.set_l1_fill(req_id, layer_name, l1_count)
     runtime.set_l2_fill(req_id, layer_name, l2_count)
     runtime.set_l3_fill(req_id, layer_name, l3_count)
     runtime.set_l1_start(req_id, layer_name, 0)
+
+
+def _cold_rows(span, fill):
+    """Read the filled logical rows of a cold span (arena-indexed or dense)."""
+    if span.indices is not None:
+        indices = span.indices[:fill]
+        if indices.device != span.keys.device:
+            indices = indices.to(span.keys.device)
+        return span.keys[indices]
+    return span.keys[:fill]
 
 
 @requires_cuda
@@ -981,8 +1009,8 @@ def test_target_partial_attention_matches_union_oracle(backend):
         # L2 (oldest) -> L3 -> L1 -> current block.
         union_k = torch.cat(
             [
-                state.l2_span.keys[:8].float(),
-                state.l3_span.keys[:12].float().cuda(),
+                _cold_rows(state.l2_span, 8).float(),
+                _cold_rows(state.l3_span, 12).float().cuda(),
                 state.l1_span.keys[:4].float(),
                 key_block.float(),
             ],
@@ -990,8 +1018,8 @@ def test_target_partial_attention_matches_union_oracle(backend):
         )
         union_v = torch.cat(
             [
-                state.l2_span.values[:8].float(),
-                state.l3_span.values[:12].float().cuda(),
+                _cold_rows(state.l2_span, 8).float(),
+                _cold_rows(state.l3_span, 12).float().cuda(),
                 state.l1_span.values[:4].float(),
                 value_block.float(),
             ],
@@ -1044,7 +1072,7 @@ def test_target_partial_attention_l3_empty(backend):
         # L3 is empty here, so the chronological union is L2 -> L1 -> block.
         union_k = torch.cat(
             [
-                state.l2_span.keys[:5].float(),
+                _cold_rows(state.l2_span, 5).float(),
                 state.l1_span.keys[:3].float(),
                 key_block.float(),
             ],
@@ -1052,7 +1080,7 @@ def test_target_partial_attention_l3_empty(backend):
         )
         union_v = torch.cat(
             [
-                state.l2_span.values[:5].float(),
+                _cold_rows(state.l2_span, 5).float(),
                 state.l1_span.values[:3].float(),
                 value_block.float(),
             ],
@@ -1107,8 +1135,8 @@ def test_target_partial_attention_l2_partially_filled(backend):
         # L2 -> L3 -> L1 -> block in chronological order.
         union_k = torch.cat(
             [
-                state.l2_span.keys[:3].float(),
-                state.l3_span.keys[:6].float().cuda(),
+                _cold_rows(state.l2_span, 3).float(),
+                _cold_rows(state.l3_span, 6).float().cuda(),
                 state.l1_span.keys[:4].float(),
                 key_block.float(),
             ],
@@ -1116,8 +1144,8 @@ def test_target_partial_attention_l2_partially_filled(backend):
         )
         union_v = torch.cat(
             [
-                state.l2_span.values[:3].float(),
-                state.l3_span.values[:6].float().cuda(),
+                _cold_rows(state.l2_span, 3).float(),
+                _cold_rows(state.l3_span, 6).float().cuda(),
                 state.l1_span.values[:4].float(),
                 value_block.float(),
             ],

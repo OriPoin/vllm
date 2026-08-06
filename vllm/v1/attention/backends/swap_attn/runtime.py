@@ -41,21 +41,22 @@ _TIER_POOL_NAMES = frozenset(
     {
         "l1_k",
         "l1_v",
-        "l2_k",
-        "l2_v",
-        "l3_k",
-        "l3_v",
-        "cpu_l2_k",
-        "cpu_l2_v",
+        "cold_k",
+        "cold_v",
+        "l2_replica_k",
+        "l2_replica_v",
         "l1_fill",
         "l1_start",
         "l1_seq",
         "l2_fill",
-        "l2_seq",
         "l3_fill",
-        "l3_seq",
-        "cpu_l2_seq",
-        "cpu_l2_sink",
+        "cold_seq",
+        "cold_pos",
+        "cold_tier",
+        "cold_valid",
+        "cold_sink",
+        "l2_scan",
+        "l3_scan",
     }
 )
 
@@ -132,9 +133,8 @@ class SwapAttentionPoolSizing:
     max_target_rows: int
     elem_bytes: int
     l1_tier_bytes: int
-    l2_tier_bytes: int
-    l3_tier_bytes: int
-    cpu_l2_replica_bytes: int
+    cold_arena_bytes: int
+    l2_replica_bytes: int
     seq_metadata_bytes: int
     target_workspace_bytes: int
     cpu_transfer_lease_bytes: int
@@ -144,25 +144,28 @@ class SwapAttentionPoolSizing:
     def tier_pool_bytes(self) -> int:
         return (
             self.l1_tier_bytes
-            + self.l2_tier_bytes
-            + self.l3_tier_bytes
-            + self.cpu_l2_replica_bytes
+            + self.cold_arena_bytes
+            + self.l2_replica_bytes
             + self.seq_metadata_bytes
         )
 
     @property
     def gpu_compact_pool_bytes(self) -> int:
-        gpu_l3 = self.l3_tier_bytes if self.config.l3_backend == "gpu_sync" else 0
-        return self.l1_tier_bytes + self.l2_tier_bytes + gpu_l3
+        gpu_cold = self.cold_arena_bytes if self.config.l3_backend == "gpu_sync" else 0
+        n = self.active_layer_count
+        cap = self.request_capacity
+        l2 = self.config.l2_budget if self.config.uses_l2 else 0
+        l3 = self.config.l3_budget if self.config.uses_l3 else 0
+        scan_bytes = n * cap * (l2 + l3) * 8
+        return self.l1_tier_bytes + gpu_cold + self.l2_replica_bytes + scan_bytes
 
     @property
     def cpu_pinned_pool_bytes(self) -> int:
-        pinned_l3 = self.l3_tier_bytes if self.config.l3_backend != "gpu_sync" else 0
+        pinned_cold = (
+            self.cold_arena_bytes if self.config.l3_backend != "gpu_sync" else 0
+        )
         return (
-            self.cpu_l2_replica_bytes
-            + pinned_l3
-            + self.cpu_transfer_lease_bytes
-            + self.retention_scratch_bytes
+            pinned_cold + self.cpu_transfer_lease_bytes + self.retention_scratch_bytes
         )
 
 
@@ -205,18 +208,25 @@ def calculate_swapatt_pool_sizing(
     l3 = config.l3_budget if config.uses_l3 else 0
 
     l1_tier = n * cap * config.l1_budget * token_kv * 2
-    l2_tier = n * cap * l2 * token_kv * 2
-    l3_tier = n * cap * l3 * token_kv * 2
-    cpu_l2_replica = (
-        n * cap * config.l2_budget * token_kv * 2 if config.uses_cpu_l3 else 0
-    )
+    cold_budget = l2 + l3
+    cold_tier = n * cap * cold_budget * token_kv * 2
+    l2_replica = n * cap * config.l2_budget * token_kv * 2 if config.uses_cpu_l3 else 0
     seq_metadata = n * cap * (config.l1_budget * 8 + 4 + 4)
-    if config.uses_l2:
-        seq_metadata += n * cap * (config.l2_budget * 8 + 4)
-    if config.uses_l3:
-        seq_metadata += n * cap * (config.l3_budget * 8 + 4)
-    if config.uses_cpu_l3:
-        seq_metadata += n * cap * (config.l2_budget * 8 + config.l2_budget)
+    seq_metadata += (
+        n
+        * cap
+        * (
+            cold_budget * 8
+            + cold_budget * 8
+            + cold_budget
+            + cold_budget
+            + cold_budget
+            + l2 * 8
+            + l3 * 8
+            + 4
+            + 4
+        )
+    )
     target_workspace = _workspace_bytes_for(max_target_rows, q_heads, head_dim)
     cpu_transfer_lease = (
         _transfer_lease_bytes_for(max_target_rows, q_heads, head_dim)
@@ -235,9 +245,8 @@ def calculate_swapatt_pool_sizing(
         max_target_rows=max_target_rows,
         elem_bytes=elem,
         l1_tier_bytes=l1_tier,
-        l2_tier_bytes=l2_tier,
-        l3_tier_bytes=l3_tier,
-        cpu_l2_replica_bytes=cpu_l2_replica,
+        cold_arena_bytes=cold_tier,
+        l2_replica_bytes=l2_replica,
         seq_metadata_bytes=seq_metadata,
         target_workspace_bytes=target_workspace,
         cpu_transfer_lease_bytes=cpu_transfer_lease,
@@ -343,31 +352,52 @@ class SwapAttentionRuntime:
 
             if self._config.uses_l2:
                 new_pools["l2_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
-                new_pools["l2_seq"] = torch.zeros(nlayers, cap, l2, dtype=torch.int64)
-                l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
-                new_pools["l2_k"] = torch.zeros(l2_shape, dtype=dtype, device=device)
-                new_pools["l2_v"] = torch.zeros(l2_shape, dtype=dtype, device=device)
 
             if self._config.uses_l3:
                 new_pools["l3_fill"] = torch.zeros(nlayers, cap, dtype=torch.int32)
-                new_pools["l3_seq"] = torch.zeros(nlayers, cap, l3, dtype=torch.int64)
-                l3_shape = (nlayers, cap, l3, kv_heads, head_dim)
-                if self._config.l3_backend == "gpu_sync":
-                    new_pools["l3_k"] = torch.zeros(
-                        l3_shape, dtype=dtype, device=device
+
+            cold_budget = (l2 if self._config.uses_l2 else 0) + (
+                l3 if self._config.uses_l3 else 0
+            )
+            cold_shape = (nlayers, cap, cold_budget, kv_heads, head_dim)
+            new_pools["cold_seq"] = torch.zeros(
+                nlayers, cap, cold_budget, dtype=torch.int64
+            )
+            new_pools["cold_pos"] = torch.zeros(
+                nlayers, cap, cold_budget, dtype=torch.int64
+            )
+            new_pools["cold_tier"] = torch.zeros(
+                nlayers, cap, cold_budget, dtype=torch.int8
+            )
+            new_pools["cold_valid"] = torch.zeros(
+                nlayers, cap, cold_budget, dtype=torch.bool
+            )
+            new_pools["cold_sink"] = torch.zeros(
+                nlayers, cap, cold_budget, dtype=torch.bool
+            )
+            scan_l2 = l2 if self._config.uses_l2 else 0
+            scan_l3 = l3 if self._config.uses_l3 else 0
+            new_pools["l2_scan"] = torch.zeros(
+                nlayers, cap, scan_l2, dtype=torch.int64, device=device
+            )
+            new_pools["l3_scan"] = torch.zeros(
+                nlayers, cap, scan_l3, dtype=torch.int64, device=device
+            )
+            if not self._config.uses_cpu_l3:
+                new_pools["cold_k"] = torch.zeros(
+                    cold_shape, dtype=dtype, device=device
+                )
+                new_pools["cold_v"] = torch.zeros(
+                    cold_shape, dtype=dtype, device=device
+                )
+            else:
+                if executor is None:
+                    raise RuntimeError(
+                        "SwapAttention: backend "
+                        f"{self._config.l3_backend} requires a cpu_topology"
                     )
-                    new_pools["l3_v"] = torch.zeros(
-                        l3_shape, dtype=dtype, device=device
-                    )
-                else:
-                    if executor is None:
-                        raise RuntimeError(
-                            "SwapAttention: backend "
-                            f"{self._config.l3_backend} requires a "
-                            "cpu_topology"
-                        )
-                    new_pools["l3_k"] = executor.allocate_pinned(l3_shape, dtype)
-                    new_pools["l3_v"] = executor.allocate_pinned(l3_shape, dtype)
+                new_pools["cold_k"] = executor.allocate_pinned(cold_shape, dtype)
+                new_pools["cold_v"] = executor.allocate_pinned(cold_shape, dtype)
 
             if cpu_l3:
                 if executor is None:
@@ -375,14 +405,12 @@ class SwapAttentionRuntime:
                         "SwapAttention: backend "
                         f"{self._config.l3_backend} requires a cpu_topology"
                     )
-                cpu_l2_shape = (nlayers, cap, l2, kv_heads, head_dim)
-                new_pools["cpu_l2_k"] = executor.allocate_pinned(cpu_l2_shape, dtype)
-                new_pools["cpu_l2_v"] = executor.allocate_pinned(cpu_l2_shape, dtype)
-                new_pools["cpu_l2_seq"] = torch.zeros(
-                    nlayers, cap, l2, dtype=torch.int64
+                replica_shape = (nlayers, cap, l2, kv_heads, head_dim)
+                new_pools["l2_replica_k"] = torch.zeros(
+                    replica_shape, dtype=dtype, device=device
                 )
-                new_pools["cpu_l2_sink"] = torch.zeros(
-                    nlayers, cap, l2, dtype=torch.bool
+                new_pools["l2_replica_v"] = torch.zeros(
+                    replica_shape, dtype=dtype, device=device
                 )
 
             if executor is not None:
@@ -454,15 +482,16 @@ class SwapAttentionRuntime:
         """Precreate one ``SwapAttentionLayerState`` per (layer, slot).
 
         Disabled tiers alias the non-empty L1 storage and permanently carry
-        ``fill=0, start=0``; the producer never reads the alias.
+        ``fill=0, start=0``; the producer never reads the alias. L2/L3 share
+        the cold arena: the L2 span is an indexed arena view for GPU backends
+        (or the dense GPU replica for CPU backends) and the L3 span is always
+        an indexed arena view starting at the L2 budget.
         """
         cap = self._max_num_reqs
         l1_k_pool = self._pools["l1_k"]
         l1_v_pool = self._pools["l1_v"]
-        l2_k_pool = self._pools.get("l2_k")
-        l2_v_pool = self._pools.get("l2_v")
-        l3_k_pool = self._pools.get("l3_k")
-        l3_v_pool = self._pools.get("l3_v")
+        cold_k_pool = self._pools.get("cold_k")
+        cold_v_pool = self._pools.get("cold_v")
         scratch_alias = self._retention_scratch_alias
         self._layer_states = []
         for li in range(len(self._layer_names)):
@@ -470,35 +499,44 @@ class SwapAttentionRuntime:
             for slot in range(cap):
                 l1_k = l1_k_pool[li, slot]
                 l1_v = l1_v_pool[li, slot]
-                if l2_k_pool is not None:
-                    l2_k = l2_k_pool[li, slot]
-                    l2_v = l2_v_pool[li, slot]
+                if cold_k_pool is not None:
+                    cold_k = cold_k_pool[li, slot]
+                    cold_v = cold_v_pool[li, slot]
+                    l2_scan = self._pools["l2_scan"][li, slot]
+                    l3_scan = self._pools["l3_scan"][li, slot]
                 else:
-                    l2_k, l2_v = l1_k, l1_v
-                if l3_k_pool is not None:
-                    l3_k = l3_k_pool[li, slot]
-                    l3_v = l3_v_pool[li, slot]
+                    cold_k = cold_v = l2_scan = l3_scan = None
+                if self._config.uses_l2:
+                    if self._config.uses_cpu_l3:
+                        l2_span = KvSpan(
+                            self._pools["l2_replica_k"][li, slot],
+                            self._pools["l2_replica_v"][li, slot],
+                        )
+                    else:
+                        l2_span = KvSpan(cold_k, cold_v, 0, start=0, indices=l2_scan)
                 else:
-                    l3_k, l3_v = l1_k, l1_v
+                    l2_span = KvSpan(l1_k, l1_v, 0, 0)
+                if self._config.uses_l3:
+                    l3_span = KvSpan(
+                        cold_k,
+                        cold_v,
+                        0,
+                        start=self._config.l2_budget,
+                        indices=l3_scan,
+                    )
+                else:
+                    l3_span = KvSpan(l1_k, l1_v, 0, 0)
                 layer_states.append(
                     SwapAttentionLayerState(
                         phase=SwapAttentionPhase.PREFILLING,
                         l1_span=KvSpan(l1_k, l1_v),
-                        l2_span=(
-                            KvSpan(l2_k, l2_v)
-                            if l2_k_pool is not None
-                            else KvSpan(l1_k, l1_v, 0, 0)
-                        ),
+                        l2_span=l2_span,
                         block_span=(
                             KvSpan(scratch_alias, scratch_alias)
                             if scratch_alias is not None
                             else KvSpan(l1_k, l1_v, 0, 0)
                         ),
-                        l3_span=(
-                            KvSpan(l3_k, l3_v)
-                            if l3_k_pool is not None
-                            else KvSpan(l1_k, l1_v, 0, 0)
-                        ),
+                        l3_span=l3_span,
                     )
                 )
             self._layer_states.append(layer_states)
@@ -544,21 +582,22 @@ class SwapAttentionRuntime:
         for key in ("l1_fill", "l1_start", "l2_fill", "l3_fill"):
             if key in self._pools:
                 self._pools[key][:, slot] = 0
-        for key in ("l1_seq", "l2_seq", "l3_seq", "cpu_l2_seq"):
+        for key in (
+            "l1_seq",
+            "cold_seq",
+            "cold_pos",
+            "l2_scan",
+            "l3_scan",
+        ):
             if key in self._pools:
                 self._pools[key][:, slot] = 0
-        if "cpu_l2_sink" in self._pools:
-            self._pools["cpu_l2_sink"][:, slot] = False
-        for key in (
-            "l1_k",
-            "l1_v",
-            "l2_k",
-            "l2_v",
-            "l3_k",
-            "l3_v",
-            "cpu_l2_k",
-            "cpu_l2_v",
-        ):
+        for key in ("cold_tier",):
+            if key in self._pools:
+                self._pools[key][:, slot] = 0
+        for key in ("cold_valid", "cold_sink"):
+            if key in self._pools:
+                self._pools[key][:, slot] = False
+        for key in ("l1_k", "l1_v", "cold_k", "cold_v", "l2_replica_k", "l2_replica_v"):
             if key in self._pools:
                 self._pools[key][:, slot].zero_()
 
@@ -1006,8 +1045,13 @@ class SwapAttentionRuntime:
             )
             torch.cuda.synchronize(query.device)
 
-            keys = self._pools["l3_k"][layer_idx, slot, :l3_fill]
-            values = self._pools["l3_v"][layer_idx, slot, :l3_fill]
+            l2_budget = self._config.l2_budget
+            keys = self._pools["cold_k"][
+                layer_idx, slot, l2_budget : l2_budget + l3_fill
+            ]
+            values = self._pools["cold_v"][
+                layer_idx, slot, l2_budget : l2_budget + l3_fill
+            ]
             num_kv_groups = self._q_heads // self._kv_heads
             scale = self._head_dim**-0.5
             try:
@@ -1087,10 +1131,10 @@ class SwapAttentionRuntime:
             pool_bytes[name] = nbytes
             if name in _TIER_POOL_NAMES:
                 tier_bytes += nbytes
-                if tensor.device.type == "cuda":
-                    gpu_bytes += nbytes
-                elif tensor.is_pinned():
-                    pinned_bytes += nbytes
+            if tensor.device.type == "cuda":
+                gpu_bytes += nbytes
+            elif tensor.is_pinned():
+                pinned_bytes += nbytes
         scratch_bytes = (
             self._retention_scratch.untyped_storage().nbytes()
             if self._retention_scratch is not None
@@ -1164,6 +1208,11 @@ class SwapAttentionRuntime:
             "prefilling_slots": phase_counts.get("prefilling", 0),
             "ready_slots": phase_counts.get("ready", 0),
             "compressed_slots": phase_counts.get("compressed", 0),
+            "cold_budget": (
+                (self._config.l2_budget if self._config.uses_l2 else 0)
+                + (self._config.l3_budget if self._config.uses_l3 else 0)
+            ),
+            "l2_replica_allocated": "l2_replica_k" in self._pools,
             "l3_backend": self._config.l3_backend,
             "resolved_cpu_threads": (
                 topology.resolved_threads if topology is not None else None
@@ -1255,10 +1304,16 @@ class SwapAttentionRuntime:
                 if "l3_fill" in self._pools
                 else 0
             )
+            cold_valid = (
+                int(self._pools["cold_valid"][li, slot].sum().item())
+                if "cold_valid" in self._pools
+                else 0
+            )
             snapshot[f"fills.{name}"] = {
                 "l1": l1_fill,
                 "l2": l2_fill,
                 "l3": l3_fill,
+                "cold_valid": cold_valid,
             }
         return snapshot
 

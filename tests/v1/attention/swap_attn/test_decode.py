@@ -232,6 +232,37 @@ def _clear_forward_context():
         set_forward_context._forward_context = None
 
 
+def _cold_rows(span, fill):
+    """Read the filled logical rows of a cold span (arena-indexed or dense)."""
+    if span.indices is not None:
+        return span.keys[span.indices[:fill]]
+    return span.keys[:fill]
+
+
+def _fill_tiers_known(runtime, li, slot, l1_count, l2_count, l3_count):
+    """Fill L1 and the cold arena K side with row-distinct marker values and
+    bind the scan descriptors to the filled arena rows."""
+    l1_k = runtime._pools["l1_k"][li, slot]
+    for row in range(l1_count):
+        l1_k[row].fill_(0.01 * (row + 1))
+    cold_k = runtime._pools["cold_k"][li, slot]
+    for row in range(l2_count):
+        cold_k[row].fill_(0.01 * (row + 1))
+    l2_budget = runtime.config.l2_budget
+    for row in range(l3_count):
+        cold_k[l2_budget + row].fill_(0.01 * (row + 1))
+    l2_scan = runtime._pools["l2_scan"][li, slot]
+    l3_scan = runtime._pools["l3_scan"][li, slot]
+    l2_scan[:l2_count].copy_(
+        torch.arange(l2_count, dtype=torch.int64, device=l2_scan.device)
+    )
+    l3_scan[:l3_count].copy_(
+        torch.arange(
+            l2_budget, l2_budget + l3_count, dtype=torch.int64, device=l3_scan.device
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Step 2: duplicate-segment and ordering tests
 # ---------------------------------------------------------------------------
@@ -258,10 +289,7 @@ class TestDisjointSegments:
 
         slot, li = runtime._resolve("req_0", layer := LAYER_NAME)
         # Tiers hold distinctive values.
-        for pool_name, count in (("l1_k", 4), ("l2_k", 8), ("l3_k", 12)):
-            pool = runtime._pools[pool_name][li, slot]
-            for row in range(count):
-                pool[row].fill_(0.01 * (row + 1))
+        _fill_tiers_known(runtime, li, slot, 4, 8, 12)
         runtime.set_l1_fill("req_0", layer, 4)
         runtime.set_l2_fill("req_0", layer, 8)
         runtime.set_l3_fill("req_0", layer, 12)
@@ -319,8 +347,8 @@ class TestDisjointSegments:
 
         union_k = torch.cat(
             [
-                state.l2_span.keys[:8].float(),
-                state.l3_span.keys[:12].float(),
+                state.l2_span.keys[state.l2_span.indices[:8]].float(),
+                state.l3_span.keys[state.l3_span.indices[:12]].float(),
                 state.l1_span.keys[:4].float(),
                 key[0].float().unsqueeze(0),
             ],
@@ -328,8 +356,8 @@ class TestDisjointSegments:
         )
         union_v = torch.cat(
             [
-                state.l2_span.values[:8].float(),
-                state.l3_span.values[:12].float(),
+                state.l2_span.values[state.l2_span.indices[:8]].float(),
+                state.l3_span.values[state.l3_span.indices[:12]].float(),
                 state.l1_span.values[:4].float(),
                 value[0].float().unsqueeze(0),
             ],
@@ -396,10 +424,7 @@ class TestDisjointSegments:
         """_target_partial_attention alone must not move tier fills."""
         runtime, state, impl = self._prepare()
         slot, li = runtime._resolve("req_0", layer := LAYER_NAME)
-        for pool_name, count in (("l1_k", 4), ("l2_k", 8), ("l3_k", 12)):
-            pool = runtime._pools[pool_name][li, slot]
-            for row in range(count):
-                pool[row].fill_(0.01 * (row + 1))
+        _fill_tiers_known(runtime, li, slot, 4, 8, 12)
         runtime.set_l1_fill("req_0", layer, 4)
         runtime.set_l2_fill("req_0", layer, 8)
         runtime.set_l3_fill("req_0", layer, 12)
@@ -467,7 +492,7 @@ class TestDisjointSegments:
         assert runtime.get_l3_fill("req_0", layer) == 128
         assert runtime.get_l1_start("req_0", layer) == 0
 
-        l2_k_before = state.l2_span.keys.clone()
+        l2_k_before = _cold_rows(state.l2_span, 256).clone()
         l3_fill_before = runtime.get_l3_fill("req_0", layer)
 
         key_row = torch.randn(KV_HEADS, HEAD_DIM, device="cuda").half()
@@ -479,18 +504,18 @@ class TestDisjointSegments:
 
         # Oldest L1 row (absolute position 384) moved to L3.
         assert runtime.get_l3_fill("req_0", layer) == l3_fill_before + 1
-        assert torch.equal(state.l2_span.keys, l2_k_before)
+        assert torch.equal(_cold_rows(state.l2_span, 256), l2_k_before)
         assert state.l2_span.start == 0
-        assert state.l3_span.start == 0
+        assert state.l3_span.start == runtime.config.l2_budget
 
         slot, li = runtime._resolve("req_0", layer)
         l1_seq = runtime._pools["l1_seq"][li, slot]
-        l2_seq = runtime._pools["l2_seq"][li, slot]
-        l3_seq = runtime._pools["l3_seq"][li, slot]
+        cold_seq = runtime._pools["cold_seq"][li, slot]
+        l2_budget = runtime.config.l2_budget
         all_seqs = (
             list(l1_seq[:128].tolist())
-            + list(l2_seq[:256].tolist())
-            + list(l3_seq[:129].tolist())
+            + list(cold_seq[:256].tolist())
+            + list(cold_seq[l2_budget : l2_budget + 129].tolist())
         )
         assert len(all_seqs) == len(set(all_seqs))
         assert sorted(all_seqs) == list(range(513))
@@ -592,14 +617,14 @@ class TestBootstrapExactCoverage:
 
         slot, li = runtime._resolve("req_0", layer)
         l1_seq = runtime._pools["l1_seq"][li, slot]
-        l2_seq = runtime._pools["l2_seq"][li, slot]
-        l3_seq = runtime._pools["l3_seq"][li, slot]
+        cold_seq = runtime._pools["cold_seq"][li, slot]
         l1_fill = runtime.get_l1_fill("req_0", layer)
         l2_fill = runtime.get_l2_fill("req_0", layer)
         l3_fill = runtime.get_l3_fill("req_0", layer)
+        l2_budget = runtime.config.l2_budget
         all_seqs = (
-            list(l2_seq[:l2_fill].tolist())
-            + list(l3_seq[:l3_fill].tolist())
+            list(cold_seq[:l2_fill].tolist())
+            + list(cold_seq[l2_budget : l2_budget + l3_fill].tolist())
             + list(l1_seq[:l1_fill].tolist())
         )
         assert len(all_seqs) == num_history
@@ -729,8 +754,10 @@ class TestBootstrapExactCoverage:
         assert len(multi_row) == 1 and multi_row[0] == (16, 4)
 
         slot, li = runtime._resolve("req_0", layer)
-        canonical_l3 = runtime._pools["l3_k"][li, slot]
-        # Canonical L3 is pinned CPU and equals the paged rows.
+        l2_budget = runtime.config.l2_budget
+        canonical_l3 = runtime._pools["cold_k"][li, slot, l2_budget:]
+        # Canonical L3 is pinned CPU and equals the paged rows; L3 arena row
+        # l2_budget + (pos - l2_count) holds absolute position pos.
         for pos in range(8, 16):
             block_id = block_ids[pos // BLOCK_SIZE]
             off = pos % BLOCK_SIZE
@@ -768,8 +795,8 @@ class TestBootstrapExactCoverage:
         torch.cuda.synchronize()
 
         slot, li = runtime._resolve("req_0", layer)
-        canonical_l2 = runtime._pools["cpu_l2_k"][li, slot]
-        replica = runtime._pools["l2_k"][li, slot]
+        canonical_l2 = runtime._pools["cold_k"][li, slot, :8]
+        replica = runtime._pools["l2_replica_k"][li, slot]
         for row in range(8):
             torch.testing.assert_close(
                 replica[row].float().cpu(), canonical_l2[row].float().cpu()
@@ -825,10 +852,7 @@ class TestMixedPrefillDecode:
         ).cuda()
 
         slot, li = runtime._resolve("req_decode", layer := LAYER_NAME)
-        for pool_name, count in (("l1_k", 4), ("l2_k", 8)):
-            pool = runtime._pools[pool_name][li, slot]
-            for row in range(count):
-                pool[row].fill_(0.01 * (row + 1))
+        _fill_tiers_known(runtime, li, slot, 4, 8, 0)
         runtime.set_l1_fill("req_decode", layer, 4)
         runtime.set_l2_fill("req_decode", layer, 8)
 
@@ -912,10 +936,7 @@ class TestCompactOnlySkipsNative:
         monkeypatch.setattr(SwapAttentionImpl, "do_kv_cache_update", tracking_kv_update)
 
         slot, li = runtime._resolve("req_0", layer := LAYER_NAME)
-        for pool_name, count in (("l1_k", 4), ("l2_k", 8)):
-            pool = runtime._pools[pool_name][li, slot]
-            for row in range(count):
-                pool[row].fill_(0.01 * (row + 1))
+        _fill_tiers_known(runtime, li, slot, 4, 8, 0)
         runtime.set_l1_fill("req_0", layer, 4)
         runtime.set_l2_fill("req_0", layer, 8)
 

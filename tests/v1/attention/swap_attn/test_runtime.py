@@ -325,12 +325,17 @@ def test_layer_state_precreated_descriptors():
     state = runtime.get_layer_state("req_0", "layer_0")
     assert isinstance(state, SwapAttentionLayerState)
     assert state.l1_span.keys.shape == (4, 2, 16)
-    assert state.l2_span.keys.shape == (8, 2, 16)
-    assert state.l3_span.keys.shape == (12, 2, 16)
+    # L2/L3 spans share the full cold arena (cold_budget = 8 + 12) as
+    # indexed arena views; the L3 span starts at the L2 budget.
+    assert state.l2_span.keys.shape == (20, 2, 16)
+    assert state.l2_span.indices is not None
+    assert state.l3_span.keys.shape == (20, 2, 16)
+    assert state.l3_span.indices is not None
+    assert state.l3_span.start == 8
     assert state.phase == SwapAttentionPhase.PREFILLING
     assert state.l1_span.fill == 0
     assert state.l1_span.capacity == 4
-    assert state.l3_span.capacity == 12
+    assert state.l3_span.capacity == 20
     assert runtime.require_layer_state("req_0", "layer_0") is state
 
 
@@ -484,23 +489,24 @@ class TestPoolSizing:
         )
         assert isinstance(sizing, SwapAttentionPoolSizing)
         assert sizing.l1_tier_bytes > 0
-        assert sizing.l2_tier_bytes > 0
-        assert sizing.l3_tier_bytes > 0
+        assert sizing.cold_arena_bytes > 0
+        assert sizing.l2_replica_bytes == 0
         assert sizing.target_workspace_bytes > 0
         assert sizing.cpu_transfer_lease_bytes == 0
         assert sizing.retention_scratch_bytes == 0
         assert sizing.tier_pool_bytes == (
             sizing.l1_tier_bytes
-            + sizing.l2_tier_bytes
-            + sizing.l3_tier_bytes
-            + sizing.cpu_l2_replica_bytes
+            + sizing.cold_arena_bytes
+            + sizing.l2_replica_bytes
             + sizing.seq_metadata_bytes
         )
+        # CUDA pools: L1 + the cold arena plus the on-CUDA scan descriptors.
         assert sizing.gpu_compact_pool_bytes == (
-            sizing.l1_tier_bytes + sizing.l2_tier_bytes + sizing.l3_tier_bytes
+            sizing.l1_tier_bytes + sizing.cold_arena_bytes + 2 * 4 * (64 + 128) * 8
         )
+        assert sizing.cpu_pinned_pool_bytes == 0
 
-    def test_cpu_sync_moves_l3_to_pinned_and_adds_cpu_l2(self):
+    def test_cpu_sync_moves_cold_arena_to_pinned_and_adds_replica(self):
         config = _make_config(policy="full", l3_backend="cpu_sync")
         sizing = calculate_swapatt_pool_sizing(
             config=config,
@@ -511,19 +517,19 @@ class TestPoolSizing:
             head_dim=16,
             dtype=torch.float16,
         )
-        assert sizing.cpu_l2_replica_bytes > 0
+        assert sizing.l2_replica_bytes > 0
         assert sizing.cpu_pinned_pool_bytes > 0
         assert sizing.cpu_pinned_pool_bytes == (
-            sizing.l3_tier_bytes
-            + sizing.cpu_l2_replica_bytes
+            sizing.cold_arena_bytes
             + sizing.cpu_transfer_lease_bytes
             + sizing.retention_scratch_bytes
         )
+        # CUDA pools: L1 + the dense replica plus the on-CUDA scan descriptors.
         assert sizing.gpu_compact_pool_bytes == (
-            sizing.l1_tier_bytes + sizing.l2_tier_bytes
+            sizing.l1_tier_bytes + sizing.l2_replica_bytes + 1 * 4 * (64 + 128) * 8
         )
 
-    def test_l1_only_has_no_l2_l3(self):
+    def test_l1_only_has_no_cold_arena(self):
         config = _make_config(policy="l1_only")
         sizing = calculate_swapatt_pool_sizing(
             config=config,
@@ -534,8 +540,8 @@ class TestPoolSizing:
             head_dim=16,
             dtype=torch.float16,
         )
-        assert sizing.l2_tier_bytes == 0
-        assert sizing.l3_tier_bytes == 0
+        assert sizing.cold_arena_bytes == 0
+        assert sizing.l2_replica_bytes == 0
         assert sizing.gpu_compact_pool_bytes == sizing.l1_tier_bytes
 
     def test_exact_byte_arithmetic(self):
@@ -584,17 +590,23 @@ class TestPoolInitialization:
         )
         assert runtime._pools["l1_k"].shape == (1, 4, 4, 2, 16)
         assert runtime._pools["l1_v"].shape == (1, 4, 4, 2, 16)
-        assert runtime._pools["l2_k"].shape == (1, 4, 8, 2, 16)
-        assert runtime._pools["l2_v"].shape == (1, 4, 8, 2, 16)
-        assert runtime._pools["l3_k"].shape == (1, 4, 12, 2, 16)
-        assert runtime._pools["l3_v"].shape == (1, 4, 12, 2, 16)
+        assert runtime._pools["cold_k"].shape == (1, 4, 20, 2, 16)
+        assert runtime._pools["cold_v"].shape == (1, 4, 20, 2, 16)
+        assert runtime._pools["cold_seq"].shape == (1, 4, 20)
+        assert runtime._pools["cold_pos"].shape == (1, 4, 20)
+        assert runtime._pools["cold_tier"].shape == (1, 4, 20)
+        assert runtime._pools["cold_valid"].shape == (1, 4, 20)
+        assert runtime._pools["cold_sink"].shape == (1, 4, 20)
+        assert runtime._pools["l2_scan"].shape == (1, 4, 8)
+        assert runtime._pools["l3_scan"].shape == (1, 4, 12)
         assert runtime._pools["l1_fill"].shape == (1, 4)
         assert runtime._pools["l1_start"].shape == (1, 4)
         assert runtime._pools["l1_seq"].shape == (1, 4, 4)
-        assert runtime._pools["l2_seq"].shape == (1, 4, 8)
-        assert runtime._pools["l3_seq"].shape == (1, 4, 12)
         assert runtime._pools["l1_fill"].dtype == torch.int32
         assert runtime._pools["l1_seq"].dtype == torch.int64
+        assert runtime._pools["l2_fill"].dtype == torch.int32
+        assert runtime._pools["cold_tier"].dtype == torch.int8
+        assert runtime._pools["cold_valid"].dtype == torch.bool
 
     def test_l1_only_policy_no_l2_l3_pool(self):
         # l1_budget=8 keeps max_kv_rows >= the two-span warmup probe fill (5)
@@ -606,8 +618,9 @@ class TestPoolInitialization:
             device=torch.device("cuda"),
         )
         assert "l1_k" in runtime._pools
-        assert "l2_k" not in runtime._pools
-        assert "l3_k" not in runtime._pools
+        assert runtime._pools["cold_k"].shape[2] == 0
+        assert runtime._pools["l2_scan"].shape[2] == 0
+        assert "l2_replica_k" not in runtime._pools
         assert "l3_staging" not in runtime._pools
 
     def test_l1_only_degenerate_budget_warmup_probe(self):
@@ -622,8 +635,8 @@ class TestPoolInitialization:
         )
         assert runtime.target_workspace.max_kv_rows >= 5
         assert "l1_k" in runtime._pools
-        assert "l2_k" not in runtime._pools
-        assert "l3_k" not in runtime._pools
+        assert runtime._pools["cold_k"].numel() == 0
+        assert "l2_replica_k" not in runtime._pools
         runtime.close()
         _assert_no_swapatt_threads()
 
@@ -634,10 +647,13 @@ class TestPoolInitialization:
             cpu_topology=_fake_topology(),
         )
         assert "l3_staging" not in runtime._pools
-        assert "cpu_l2_k" in runtime._pools
-        assert runtime._pools["cpu_l2_k"].is_pinned()
-        assert runtime._pools["cpu_l2_seq"].dtype == torch.int64
-        assert runtime._pools["cpu_l2_sink"].dtype == torch.bool
+        assert "cold_k" in runtime._pools
+        assert runtime._pools["cold_k"].is_pinned()
+        assert runtime._pools["cold_v"].is_pinned()
+        assert runtime._pools["l2_replica_k"].device.type == "cuda"
+        assert runtime._pools["l2_replica_v"].device.type == "cuda"
+        assert runtime._pools["cold_tier"].dtype == torch.int8
+        assert runtime._pools["cold_valid"].dtype == torch.bool
         runtime.close()
         _assert_no_swapatt_threads()
 
@@ -648,8 +664,8 @@ class TestPoolInitialization:
         )
         pool_bytes = runtime.snapshot()["pool_bytes"]
         assert "l3_staging" not in pool_bytes
-        assert "l3_k" in pool_bytes
-        assert pool_bytes["l3_k"] == runtime._pools["l3_k"].numel() * 2
+        assert "cold_k" in pool_bytes
+        assert pool_bytes["cold_k"] == runtime._pools["cold_k"].numel() * 2
 
     def test_memory_categories_sum_without_alias_double_count(self):
         runtime = _allocated_runtime(
@@ -844,8 +860,8 @@ class TestInitializationOrder:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pool placement")
 def test_gpu_sync_l3_is_canonical_on_gpu():
     runtime = _allocated_runtime(l3_backend="gpu_sync", device=torch.device("cuda"))
-    assert runtime._pools["l3_k"].device.type == "cuda"
-    assert runtime._pools["l3_v"].device.type == "cuda"
+    assert runtime._pools["cold_k"].device.type == "cuda"
+    assert runtime._pools["cold_v"].device.type == "cuda"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned CPU pool")
@@ -855,9 +871,9 @@ def test_cpu_sync_l3_is_pinned_and_has_no_complete_transfer_workspace():
         device=torch.device("cuda"),
         cpu_topology=_fake_topology(),
     )
-    assert runtime._pools["l3_k"].device.type == "cpu"
-    assert runtime._pools["l3_k"].is_pinned()
-    assert runtime._pools["l3_v"].is_pinned()
+    assert runtime._pools["cold_k"].device.type == "cpu"
+    assert runtime._pools["cold_k"].is_pinned()
+    assert runtime._pools["cold_v"].is_pinned()
     assert "l3_staging" not in runtime._pools
     assert not any(name.startswith("pending_") for name in runtime._pools)
     runtime.close()
@@ -992,6 +1008,10 @@ class TestSnapshot:
             assert key in snapshot
         assert snapshot["retention_scratch_bytes"] == 2 * 8 * 128 * 2
         assert snapshot["cpu_transfer_lease_bytes"] > 0
+        assert snapshot["cold_budget"] == (
+            runtime.config.l2_budget + runtime.config.l3_budget
+        )
+        assert snapshot["l2_replica_allocated"] is True
         runtime.close()
 
     def test_request_snapshot_includes_fills(self):
@@ -1008,6 +1028,7 @@ class TestSnapshot:
         assert snap["fills.layer_0"]["l1"] == 2
         assert snap["fills.layer_0"]["l2"] == 3
         assert snap["fills.layer_0"]["l3"] == 0
+        assert snap["fills.layer_0"]["cold_valid"] == 0
 
     def test_request_snapshot_no_cadence_fields(self):
         runtime = _allocated_runtime(
@@ -1428,9 +1449,10 @@ class TestCpuPartialBridge:
         try:
             runtime.add_request("r")
             li, slot = 0, runtime._req_id_to_slot["r"][0]
+            l2_budget = runtime.config.l2_budget
             runtime._pools["l3_fill"][li, slot] = 4
-            runtime._pools["l3_k"][li, slot, :4].fill_(2.0)
-            runtime._pools["l3_v"][li, slot, :4].fill_(3.0)
+            runtime._pools["cold_k"][li, slot, l2_budget : l2_budget + 4].fill_(2.0)
+            runtime._pools["cold_v"][li, slot, l2_budget : l2_budget + 4].fill_(3.0)
 
             fake = _FakeExecutor()
             runtime._cpu_executor = fake
@@ -1475,9 +1497,10 @@ class TestCpuPartialBridge:
         try:
             runtime.add_request("r")
             li, slot = 0, runtime._req_id_to_slot["r"][0]
+            l2_budget = runtime.config.l2_budget
             runtime._pools["l3_fill"][li, slot] = 4
-            runtime._pools["l3_k"][li, slot, :4].fill_(2.0)
-            runtime._pools["l3_v"][li, slot, :4].fill_(3.0)
+            runtime._pools["cold_k"][li, slot, l2_budget : l2_budget + 4].fill_(2.0)
+            runtime._pools["cold_v"][li, slot, l2_budget : l2_budget + 4].fill_(3.0)
             query = torch.ones(2, 16, 128, dtype=torch.float16, device="cuda")
             destination = _cuda_cold_state(2, 16, 128)
             runtime.compute_cpu_l3_partial_into("r", "layer_0", query, destination)
