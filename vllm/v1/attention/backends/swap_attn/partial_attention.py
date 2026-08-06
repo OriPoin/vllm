@@ -32,6 +32,7 @@ class KvSpan:
     values: torch.Tensor
     fill: int = 0
     start: int = 0
+    indices: torch.Tensor | None = None
 
     @property
     def capacity(self) -> int:
@@ -283,6 +284,8 @@ def _partial_attention_kernel(
     value0,
     key1,
     value1,
+    indices0,
+    indices1,
     output,
     lse,
     status,
@@ -301,6 +304,8 @@ def _partial_attention_kernel(
     causal: tl.constexpr,
     max_kv_rows: tl.constexpr,
     block_kv: tl.constexpr,
+    use_indices0: tl.constexpr,
+    use_indices1: tl.constexpr,
 ):
     row = tl.program_id(0)
     query_head = tl.program_id(1)
@@ -320,8 +325,16 @@ def _partial_attention_kernel(
             valid &= token <= row
         first = token < fill0
         logical = tl.where(first, token, token - fill0)
-        local0 = (start0 + logical) % capacity0
-        local1 = (start1 + logical) % capacity1
+        local0 = tl.where(
+            use_indices0,
+            tl.load(indices0 + logical, mask=first, other=0).to(tl.int64),
+            (start0 + logical) % capacity0,
+        )
+        local1 = tl.where(
+            use_indices1,
+            tl.load(indices1 + logical, mask=~first, other=0).to(tl.int64),
+            (start1 + logical) % capacity1,
+        )
         k0 = tl.load(
             key0 + (local0[:, None] * kv_heads + kv_head) * head_dim + dims[None, :],
             mask=valid[:, None] & first[:, None],
@@ -438,6 +451,15 @@ def _validate_cuda_producer_inputs(
         raise ValueError(
             f"span0 fill ({span0.fill}) exceeds capacity ({span0.capacity})"
         )
+    if span0.indices is not None and (
+        span0.indices.dtype != torch.int64
+        or span0.indices.device != query.device
+        or span0.indices.ndim != 1
+        or span0.indices.numel() != span0.fill
+    ):
+        raise ValueError(
+            "span0 indices must be rank-1 int64 on CUDA with numel == fill"
+        )
     if span1 is not None:
         if span1.keys.ndim != 3 or span1.keys.shape != span1.values.shape:
             raise ValueError("key/value shape mismatch")
@@ -454,6 +476,15 @@ def _validate_cuda_producer_inputs(
         if span1.fill < 0 or span1.fill > span1.capacity:
             raise ValueError(
                 f"span1 fill ({span1.fill}) exceeds capacity ({span1.capacity})"
+            )
+        if span1.indices is not None and (
+            span1.indices.dtype != torch.int64
+            or span1.indices.device != query.device
+            or span1.indices.ndim != 1
+            or span1.indices.numel() != span1.fill
+        ):
+            raise ValueError(
+                "span1 indices must be rank-1 int64 on CUDA with numel == fill"
             )
     if max_kv_rows < 1:
         raise ValueError(f"max_kv_rows must be >= 1, got {max_kv_rows}")
@@ -480,9 +511,12 @@ def cuda_partial_attention_into(
 
     The kernel traverses logical span 0 then logical span 1, mapping each ring
     through ``(start + logical_row) % capacity`` so chronological order is
-    preserved without shifting or concatenating K/V. When ``span1`` is absent
-    the first span's pointers are reused with fill 0; no empty tensor is
-    created. Empty segments must call ``empty_partial_state_()`` instead.
+    preserved without shifting or concatenating K/V. A span whose ``indices``
+    descriptor is set maps logical row ``i`` to physical row ``indices[i]``
+    instead, so retained cold K/V is never physically reordered. When
+    ``span1`` is absent the first span's pointers are reused with fill 0; no
+    empty tensor is created. Empty segments must call ``empty_partial_state_()``
+    instead.
     """
     if not HAS_TRITON:
         raise RuntimeError("Triton is required for CUDA partial attention")
@@ -506,12 +540,20 @@ def cuda_partial_attention_into(
             f"(fill={total_fill}, rows={rows})"
         )
     state.status.zero_()
+    indices0 = span0.indices if span0.indices is not None else span0.keys
+    indices1 = (
+        span1.indices
+        if span1 is not None and span1.indices is not None
+        else (span1.keys if span1 is not None else span0.keys)
+    )
     _partial_attention_kernel[(rows, heads)](
         query,
         span0.keys,
         span0.values,
         span0.keys if span1 is None else span1.keys,
         span0.values if span1 is None else span1.values,
+        indices0,
+        indices1,
         state.output,
         state.lse,
         state.status,
@@ -530,6 +572,8 @@ def cuda_partial_attention_into(
         causal,
         max_kv_rows,
         block_kv=1,
+        use_indices0=span0.indices is not None,
+        use_indices1=span1 is not None and span1.indices is not None,
     )
     state.is_empty = False
     if state.status.item() != 0:
@@ -669,6 +713,16 @@ def warm_target_attention_kernels(workspace: TargetAttentionWorkspace) -> None:
         cuda_partial_attention_into(
             query,
             KvSpan(keys, values, rows),
+            None,
+            states.cold,
+            num_kv_groups,
+            scale,
+            workspace.max_kv_rows,
+            causal=True,
+        )
+        cuda_partial_attention_into(
+            query,
+            KvSpan(keys, values, rows, indices=torch.arange(rows, device=device)),
             None,
             states.cold,
             num_kv_groups,

@@ -183,6 +183,7 @@ class _WorkerJob:
         "kv_fill",
         "num_kv_groups",
         "scale",
+        "row_indices",
         "work_range",
         "tensors",
         "touch_start",
@@ -205,6 +206,7 @@ class _WorkerJob:
         self.kv_fill: int = 0
         self.num_kv_groups: int = 1
         self.scale: float = 1.0
+        self.row_indices: torch.Tensor | None = None
         self.work_range: range = range(0)
         self.tensors: tuple[torch.Tensor, ...] = ()
         self.touch_start: int = 0
@@ -387,6 +389,7 @@ class CpuPartialAttentionPool:
         fill: int,
         num_kv_groups: int,
         scale: float,
+        row_indices: torch.Tensor | None = None,
     ) -> None:
         """Compute the partial attention for ``lease`` over K/V rows.
 
@@ -394,7 +397,15 @@ class CpuPartialAttentionPool:
         marks the lease state non-empty only after every shard succeeds. The
         status is zeroed before publication; a failed generation is
         permanently poisoned and the first worker exception is re-raised.
+        When ``row_indices`` is set, worker logical row ``i`` reads physical
+        row ``row_indices[i]`` instead of the contiguous prefix, so retained
+        cold K/V is never physically reordered.
         """
+        if row_indices is not None:
+            if row_indices.dtype != torch.int64 or row_indices.ndim != 1:
+                raise ValueError("row_indices must be rank-1 int64")
+            if row_indices.numel() != fill:
+                raise ValueError("row_indices numel must equal fill")
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
@@ -415,6 +426,7 @@ class CpuPartialAttentionPool:
                 job.kv_fill = fill
                 job.num_kv_groups = num_kv_groups
                 job.scale = scale
+                job.row_indices = row_indices
                 job.work_range = partition[index]
             self._publish("compute", self._n_workers)
             self._wait_completion()
@@ -520,10 +532,19 @@ class CpuPartialAttentionPool:
             assert job.values is not None
             assert job.output is not None
             assert job.lse is not None
+            if job.row_indices is not None:
+                # Logical row i reads physical row row_indices[i]: gather the
+                # indexed rows into the contiguous prefix the native kernel
+                # consumes (it owns the finite check and the accumulation).
+                keys = job.keys[job.row_indices]
+                values = job.values[job.row_indices]
+            else:
+                keys = job.keys
+                values = job.values
             cpu_partial_attention(
                 job.query,
-                job.keys,
-                job.values,
+                keys,
+                values,
                 job.kv_fill,
                 job.num_kv_groups,
                 job.scale,

@@ -594,3 +594,34 @@ def test_pool_closed_raises_on_lease_alloc_touch_and_compute(monkeypatch):
             128**-0.5,
         )
     pool.close()
+
+
+def test_cpu_indexed_rows_match_dense_bits(monkeypatch):
+    import torch
+
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        reference_fp32_partial_attention,
+    )
+
+    pool = _pool(1, monkeypatch, max_rows=4)
+    g = torch.Generator().manual_seed(21)
+    query = torch.randn(2, 16, 128, generator=g).half()
+    keys = torch.randn(9, 8, 128, generator=g).half()
+    values = torch.randn_like(keys)
+    indices = torch.tensor([7, 2, 5], dtype=torch.int64)
+    dense = keys[indices]
+    dense_v = values[indices]
+    expected = reference_fp32_partial_attention(
+        query, dense, dense_v, 2, 128**-0.5, causal=False
+    )
+    lease = pool.lease(2)
+    lease.query.copy_(query)
+    try:
+        pool.compute_into(lease, keys, values, 3, 2, 128**-0.5, row_indices=indices)
+    finally:
+        pool.release(lease)
+    torch.testing.assert_close(
+        lease.state.output, expected.output, atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(lease.state.lse, expected.lse, atol=1e-5, rtol=1e-5)
+    pool.close()

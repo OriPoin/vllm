@@ -18,6 +18,7 @@ import torch
 import vllm
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
     KvSpan,
+    PartialAttentionState,
     allocate_target_attention_workspace,
     cuda_partial_attention_into,
     empty_partial_state_,
@@ -1194,3 +1195,97 @@ def test_target_partial_attention_k4_rows(backend):
         assert not torch.allclose(output_block, torch.zeros_like(output_block))
     finally:
         runtime.close()
+
+
+@requires_cuda
+def test_indexed_span_matches_dense_bits_after_shuffle():
+    """Shuffled physical rows in logical order must match dense bits."""
+    import torch
+
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        KvSpan,
+        cuda_partial_attention_into,
+        reference_fp32_partial_attention,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(11)
+    rows, kv_heads, head_dim = 8, 8, 128
+    query = torch.randn(3, 16, head_dim, generator=g, device="cuda").half()
+    keys = torch.randn(rows, kv_heads, head_dim, generator=g, device="cuda").half()
+    values = torch.randn_like(keys)
+    permutation = torch.randperm(rows, generator=g, device="cuda")
+    logical_order = torch.argsort(permutation)
+    indices = torch.gather(permutation, 0, logical_order)
+
+    dense = reference_fp32_partial_attention(
+        query, keys, values, 2, 128**-0.5, causal=False
+    )
+    state = PartialAttentionState(
+        output=torch.zeros(3, 16, head_dim, dtype=torch.float32, device="cuda"),
+        lse=torch.zeros(16, 3, dtype=torch.float32, device="cuda"),
+        status=torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+    shuffled = torch.empty_like(keys)
+    for i, src in enumerate(indices.tolist()):
+        shuffled[i].copy_(keys[src])
+    shuffled_v = torch.empty_like(values)
+    for i, src in enumerate(indices.tolist()):
+        shuffled_v[i].copy_(values[src])
+    cuda_partial_attention_into(
+        query,
+        KvSpan(shuffled, shuffled_v, rows, indices=indices),
+        None,
+        state,
+        2,
+        128**-0.5,
+        16,
+        causal=False,
+    )
+    torch.testing.assert_close(state.output, dense.output, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(state.lse, dense.lse, atol=2e-3, rtol=2e-3)
+
+
+@requires_cuda
+def test_indexed_two_span_l2_then_l1_ring():
+    """L2 arena rows (indexed) followed by the L1 ring (ring-mapped)."""
+    import torch
+
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        KvSpan,
+        cuda_partial_attention_into,
+        reference_fp32_partial_attention,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(12)
+    head_dim = 128
+    query = torch.randn(2, 16, head_dim, generator=g, device="cuda").half()
+    arena = torch.randn(10, 8, head_dim, generator=g, device="cuda").half()
+    arena_v = torch.randn_like(arena)
+    l1 = torch.randn(6, 8, head_dim, generator=g, device="cuda").half()
+    l1_v = torch.randn_like(l1)
+    # Arena L2 rows [0, 3) in logical order, physically scattered.
+    arena_perm = torch.tensor([5, 1, 8], dtype=torch.int64, device="cuda")
+    dense_cold = arena[arena_perm]
+    dense_cold_v = arena_v[arena_perm]
+    dense = torch.cat([dense_cold, l1[2:5]], dim=0)
+    dense_v = torch.cat([dense_cold_v, l1_v[2:5]], dim=0)
+    expected = reference_fp32_partial_attention(
+        query, dense, dense_v, 2, 128**-0.5, causal=False
+    )
+    state = PartialAttentionState(
+        output=torch.zeros(2, 16, head_dim, dtype=torch.float32, device="cuda"),
+        lse=torch.zeros(16, 2, dtype=torch.float32, device="cuda"),
+        status=torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+    cuda_partial_attention_into(
+        query,
+        KvSpan(arena, arena_v, 3, indices=arena_perm),
+        KvSpan(l1, l1_v, 3, start=2),
+        state,
+        2,
+        128**-0.5,
+        16,
+        causal=False,
+    )
+    torch.testing.assert_close(state.output, expected.output, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(state.lse, expected.lse, atol=2e-3, rtol=2e-3)
