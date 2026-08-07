@@ -21,12 +21,21 @@ from tests.v1.e2e.swap_attn.conftest import (
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
+    speculative_generate,
     worker_snapshot,
 )
 from vllm import LLM, SamplingParams
 
 PROMPT_LEN = 512
 MAX_TOKENS = 128
+
+
+def _spec_config(k: int) -> dict:
+    return {
+        "method": "swapatt_self",
+        "num_speculative_tokens": k,
+        "draft_sample_method": "greedy",
+    }
 
 
 def _cleanup():
@@ -95,3 +104,39 @@ def test_cpu_sync_gpu_sync_exact_token_parity():
     assert cpu_snapshot["resolved_cpu_threads"] >= 1
     assert cpu_snapshot["resolved_cpu_ids"]
     assert cpu_snapshot["active_slots"] == 0
+
+
+@pytest.mark.cpu_l3_e2e
+def test_gpu_async_sync_and_native_exact_token_parity():
+    """gpu_async (swapatt_self K=4) must match gpu_sync and native full
+    paged attention token for token under exact coverage (spec 16.1/21.5).
+
+    cpu_async joins the matrix in Subproject D; the four-backend sync pair
+    is gated by ``test_cpu_sync_gpu_sync_exact_token_parity``.
+    """
+    model_path = resolve_model_path()
+    prompt_ids = exact_prompt_token_ids(PROMPT_LEN)
+
+    async_ids, async_snapshot = speculative_generate(
+        model_path,
+        prompt_ids,
+        MAX_TOKENS,
+        "gpu_async",
+        _spec_config(4),
+        snapshot=True,
+    )
+    sync_ids, _ = speculative_generate(
+        model_path, prompt_ids, MAX_TOKENS, "gpu_sync", None, snapshot=True
+    )
+    native_ids = speculative_generate(model_path, prompt_ids, MAX_TOKENS, None, None)
+
+    assert len(async_ids) == MAX_TOKENS, (
+        f"expected {MAX_TOKENS} gpu_async tokens, got {len(async_ids)}"
+    )
+    assert async_ids == sync_ids == native_ids, (
+        "gpu_async diverged from gpu_sync/native under exact coverage"
+    )
+    assert async_snapshot is not None
+    assert async_snapshot["l3_backend"] == "gpu_async"
+    assert async_snapshot["custom_draft_target_kv_blocks"] == 0
+    assert async_snapshot["active_slots"] == 0

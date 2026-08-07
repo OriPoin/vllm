@@ -286,9 +286,14 @@ class TestVllmConfigGates:
 
     def test_gate_speculative_decoding(self, monkeypatch):
         config = _make_passable_config(monkeypatch)
-        config.speculative_config = MagicMock()
+        config.speculative_config = MagicMock(use_swapatt_self=lambda: False)
         with pytest.raises(ValueError, match="speculative decoding"):
             _get_validate_gates()(config)
+
+    def test_gate_allows_swapatt_self_speculative(self, monkeypatch):
+        config = _make_passable_config(monkeypatch)
+        config.speculative_config = MagicMock(use_swapatt_self=lambda: True)
+        _get_validate_gates()(config)
 
     def test_gate_kv_connector(self, monkeypatch):
         config = _make_passable_config(monkeypatch)

@@ -128,11 +128,22 @@ def selected_l3_backend(policy: str) -> str:
     return requested if policy == "full" else "gpu_sync"
 
 
-def swap_attention_config(policy: str = "full") -> dict[str, object]:
+def swap_attention_config(
+    policy: str = "full", speculative_config: dict | None = None
+) -> dict[str, object]:
+    """Return the SwapAttention ``attention_config`` dict.
+
+    A non-None ``speculative_config`` (swapatt_self) selects the
+    ``gpu_async`` L3 backend; the engine is then constructed with
+    ``speculative_config=...`` by the caller.
+    """
+    backend = (
+        "gpu_async" if speculative_config is not None else selected_l3_backend(policy)
+    )
     return {
         "backend": "SWAP_ATT",
         "swap_policy": policy,
-        "swap_l3_backend": selected_l3_backend(policy),
+        "swap_l3_backend": backend,
         "swap_l3_cpu_threads": int(os.environ.get("SWAPATT_L3_CPU_THREADS", "0")),
     }
 

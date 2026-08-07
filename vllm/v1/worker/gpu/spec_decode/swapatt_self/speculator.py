@@ -269,9 +269,15 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         return False
 
     def init_cudagraph_manager(self, cudagraph_mode: Any) -> None:
-        raise RuntimeError(
-            "swapatt_self requires eager execution; CUDA graphs are unsupported"
-        )
+        # Eager-only backend: accept the NONE mode that enforce_eager
+        # resolves to (initialize_kv_cache calls this unconditionally) and
+        # fail closed on any real CUDA graph mode.
+        from vllm.config.compilation import CUDAGraphMode
+
+        if cudagraph_mode != CUDAGraphMode.NONE:
+            raise RuntimeError(
+                "swapatt_self requires eager execution; CUDA graphs are unsupported"
+            )
 
     def capture(self, attn_states: Any) -> None:
         raise RuntimeError("swapatt_self does not support CUDA graph capture")
@@ -458,19 +464,19 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             dtype=torch.int64,
             device=device,
         )
+        # Last-sampled tokens are [max_num_reqs, 1]; reduce to the packed
+        # [num_packed, 1] row for the input assembly below.
+        sampled_row = self._last_sampled[request_state_index].reshape(-1, 1)
         last_positions = torch.tensor(
             [self._round_draft_start[req_id] + step - 1 for req_id in req_ids],
             dtype=torch.int64,
             device=device,
         )
         if step == 1:
-            input_ids = self._last_sampled[request_state_index].unsqueeze(1)
+            input_ids = sampled_row
         else:
             prior = self.draft_tokens[batch_gpu, : step - 1]
-            input_ids = torch.cat(
-                [self._last_sampled[request_state_index].unsqueeze(1), prior],
-                dim=1,
-            )
+            input_ids = torch.cat([sampled_row, prior], dim=1)
         row_offsets = torch.arange(step, dtype=torch.int64, device=device).unsqueeze(0)
         positions = last_positions.unsqueeze(1) - (step - 1) + row_offsets
         input_ids = input_ids.reshape(-1)
@@ -692,16 +698,18 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         positions stay RESERVED (spec Section 10.3).
         """
         self._assert_no_kv_allocation()
+        req_ids = input_batch.req_ids
+        num_reqs = len(req_ids)
+        if num_reqs == 0 or dummy_run:
+            # Profile dummy runs precede bind_execution_state (memory
+            # profiling happens before KV-cache allocation), so a dummy
+            # run must not require bound execution state.
+            return self.draft_tokens[:num_reqs]
         assert self._bound_execution, "bind_execution_state must be called first"
         self.draft_token_lengths.fill(0)
         self._proposal_lengths.fill(0)
         self._first_trigger_step.fill(0)
         self._last_sampled = last_sampled
-
-        req_ids = input_batch.req_ids
-        num_reqs = len(req_ids)
-        if num_reqs == 0 or dummy_run:
-            return self.draft_tokens
 
         active = np.zeros(num_reqs, dtype=np.bool_)
         p_by_batch = np.full(num_reqs, -1, dtype=np.int64)
@@ -723,7 +731,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             active[i] = True
         self._active_mask[:num_reqs] = active
         if not np.any(active):
-            return self.draft_tokens
+            return self.draft_tokens[:num_reqs]
 
         for step in range(1, self.num_speculative_steps + 1):
             if not np.any(active):
@@ -788,7 +796,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         # Publish per-request lengths; inactive suffix slots stay RESERVED.
         self.draft_token_lengths[:num_reqs] = self._proposal_lengths[:num_reqs]
         self._record_interruption_evidence()
-        return self.draft_tokens
+        # The batch occupies the first num_reqs rows of the preallocated
+        # [max_num_reqs, K] buffer; return the batch-sized view for the
+        # runner's per-request assignment.
+        return self.draft_tokens[:num_reqs]
 
     def _stub_proposal_token(self, req_index: int, step: int) -> int:
         return step * 1000 + req_index

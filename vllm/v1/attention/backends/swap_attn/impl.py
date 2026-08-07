@@ -178,7 +178,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 )
                 if l3_fill == 0:
                     empty_partial_state_(states.cold)
-                elif runtime.config.l3_backend == "gpu_sync":
+                elif runtime.config.uses_cpu_l3:
+                    runtime.compute_cpu_l3_partial_into(
+                        req_id, layer_name, query_block, states.cold
+                    )
+                else:
                     assert state.l3_span is not None
                     cuda_partial_attention_into(
                         query_block,
@@ -189,10 +193,6 @@ class SwapAttentionImpl(TritonAttentionImpl):
                         self.scale,
                         runtime.target_workspace.max_kv_rows,
                         causal=False,
-                    )
-                else:
-                    runtime.compute_cpu_l3_partial_into(
-                        req_id, layer_name, query_block, states.cold
                     )
 
             merge_target_states_into(output_block, states)
@@ -212,10 +212,12 @@ class SwapAttentionImpl(TritonAttentionImpl):
         swapatt_ctx: SwapAttentionBatchContext,
     ) -> torch.Tensor:
         # One row per active request: hot L1+L2 plus the causal provisional
-        # row for the current draft input. Cold (L3) segment is omitted;
-        # L3 values are never read. Draft writes are provisional and never
-        # committed to the tiers (tier commit is exclusively the target
-        # branch's job).
+        # row for the current draft input. CPU L3 backends keep a dense L2
+        # replica that already covers every cold row, so their draft omits
+        # the L3 segment; GPU L3 (gpu_async) has no replica, so the draft
+        # must read the L3 rows for exact history coverage. Draft writes
+        # are provisional and never committed to the tiers (tier commit is
+        # exclusively the target branch's job).
         runtime.increment_counter("draft_l3_read_rows", 0)
         req_ids = swapatt_ctx.req_ids
         q_start_np = swapatt_ctx.query_start_loc_np
@@ -229,11 +231,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 state,
                 req_id,
                 layer_name,
-                query[q_start:q_end],
-                key[q_start:q_end],
-                value[q_start:q_end],
+                query[q_start:q_end].contiguous(),
+                key[q_start:q_end].contiguous(),
+                value[q_start:q_end].contiguous(),
                 output[q_start:q_end],
-                include_cold=False,
+                include_cold=not runtime.config.uses_cpu_l3,
             )
         # GPU promotion-trigger scoring (Task 6): one layer-local trigger bit
         # per request from the post-RoPE query row of the current draft token.
@@ -586,9 +588,28 @@ class SwapAttentionImpl(TritonAttentionImpl):
             ):
                 runtime.mark_layer_ready(req_id, layer_name)
 
+        frozen_rounds = ctx.additional_kwargs.get("swapatt_rounds") or {}
         for i in direct_spans:
             req_id = req_ids[i]
             state = runtime.require_layer_state(req_id, layer_name)
+            if req_id in frozen_rounds:
+                # Async flow: the runner's reordered commit owns this
+                # request's live frozen round; the sync per-token commit
+                # would conflict with it. Only the exact split target
+                # attention runs here.
+                q_start = int(q_start_np[i])
+                q_end = q_start + int(num_scheduled[i])
+                self._target_partial_attention(
+                    runtime,
+                    state,
+                    req_id,
+                    layer_name,
+                    query[q_start:q_end].contiguous(),
+                    key[q_start:q_end].contiguous(),
+                    value[q_start:q_end].contiguous(),
+                    output[q_start:q_end],
+                )
+                continue
             self._direct_decode_span(
                 runtime,
                 state,
@@ -603,6 +624,31 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 q_start_np,
                 i,
                 num_computed,
+            )
+
+        # Exact split target attention for the remaining decode rows (the
+        # draft-verification and new-token rows of the swapatt target
+        # forward, spec Section 6.6/13). These rows must read the retained
+        # L1+L2+L3 union plus the causal target block only; the paged cache
+        # at the draft positions still holds the provisional draft K/V of
+        # the previous step, which native attention would wrongly attend.
+        # The native batch result above (if any) is overwritten for these
+        # rows.
+        for i, req_id in enumerate(req_ids):
+            if swapatt_ctx.is_prefilling[i] or i in direct_spans:
+                continue
+            state = runtime.require_layer_state(req_id, layer_name)
+            q_start = int(q_start_np[i])
+            q_end = q_start + int(num_scheduled[i])
+            self._target_partial_attention(
+                runtime,
+                state,
+                req_id,
+                layer_name,
+                query[q_start:q_end].contiguous(),
+                key[q_start:q_end].contiguous(),
+                value[q_start:q_end].contiguous(),
+                output[q_start:q_end],
             )
 
         # B2 P7: record every active-layer target query row and publish the

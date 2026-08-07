@@ -561,6 +561,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config,
                 self.swapatt_runtime,
             )
+            self.swapatt_runtime.bind_paged_kv(kv_caches_dict)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1808,6 +1809,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.speculator.seed_next_input_position(
                         req_id, int(input_batch.prefill_len_np[i])
                     )
+                    # Spec 11.3: final-prefill bootstrap before the first
+                    # proposal fills every active layer's cold arena from
+                    # the paged prompt history.
+                    num_history = int(input_batch.prefill_len_np[i])
+                    assert attn_metadata is not None
+                    block_table = attn_metadata[
+                        self.swapatt_runtime.active_layer_names[0]
+                    ].block_table[i]
+                    block_size = None
+                    for layer_name in self.swapatt_runtime.active_layer_names:
+                        kv_cache = self.swapatt_runtime.paged_kv_cache(layer_name)
+                        if block_size is None:
+                            block_size = kv_cache.shape[2]
+                        plan = self.swapatt_runtime.build_bootstrap_plan(
+                            req_id,
+                            layer_name,
+                            kv_cache,
+                            block_table,
+                            num_history,
+                            block_size,
+                        )
+                        plan.validate()
+                        self.swapatt_runtime.apply_bootstrap_plan(
+                            plan, kv_cache, block_table, block_size
+                        )
         # 6. Propose only after the new generation is visible and all old
         #    C-owned round identities are gone (step 11).
         assert self.sampler is not None
@@ -2088,6 +2114,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         model_runner_output.kv_connector_output = kv_connector_output
 
         if self.swapatt_runtime is not None:
+            if swapatt_active:
+                # The async target forward never runs the sync per-token
+                # decode mark for multi-row steps; commit the READY ->
+                # COMPRESSED barrier for every READY decode request (direct
+                # spans are already marked by the impl and skipped).
+                self.swapatt_runtime.mark_decode_requests_compressed()
             compressed = self.swapatt_runtime.finish_step()
             if compressed:
                 model_runner_output.compressed_req_ids = compressed

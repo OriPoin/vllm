@@ -1203,6 +1203,16 @@ def _get_kv_cache_groups_uniform_page_size(
         group_size = max_num_layers
     grouped_layers = []
     for layers in same_type_layers.values():
+        # Local import: kv_cache_utils sits below the attention backends.
+        from vllm.v1.attention.backends.swap_attn.spec import SwapAttentionSpec
+
+        layer_spec = kv_cache_spec[layers[0]]
+        if isinstance(layer_spec, SwapAttentionSpec):
+            # SwapAttention active layers form exactly one KV cache group:
+            # the async C design resolves one physical-slot vector for the
+            # target commit (speculator bind fails closed otherwise).
+            grouped_layers.append(list(layers))
+            continue
         num_padding_layers = group_size - len(layers) % group_size
         if num_padding_layers != group_size:
             logger.warning(

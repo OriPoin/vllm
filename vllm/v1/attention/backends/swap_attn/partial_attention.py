@@ -672,8 +672,9 @@ def warm_target_attention_kernels(workspace: TargetAttentionWorkspace) -> None:
             device=device,
             dtype=fp16,
         )
+        probe_rows = max(warmup_rows[-1], 3)
         keys = torch.randn(
-            8,
+            probe_rows,
             kv_heads,
             head_dim,
             generator=generator,
@@ -682,7 +683,7 @@ def warm_target_attention_kernels(workspace: TargetAttentionWorkspace) -> None:
         )
         values = torch.randn_like(keys)
         keys2 = torch.randn(
-            8,
+            probe_rows,
             kv_heads,
             head_dim,
             generator=generator,

@@ -139,6 +139,7 @@ class SwapAttentionRuntimeCounters:
     draft_tokens_proposed: int = 0
     draft_tokens_accepted: int = 0
     draft_tokens_rejected: int = 0
+    evictions: int = 0
 
 
 @dataclass
@@ -410,6 +411,7 @@ class SwapAttentionRuntime:
         self._target_workspace: TargetAttentionWorkspace | None = None
         self._retention_scratch: torch.Tensor | None = None
         self._retention_scratch_alias: torch.Tensor | None = None
+        self._paged_kv_cache: dict[str, torch.Tensor] | None = None
         self._batch_ctx: SwapAttentionBatchContext | None = None
         self._step_layer_ready: dict[str, set[int]] = {}
         self._step_layer_compressed: dict[str, set[int]] = {}
@@ -1646,6 +1648,7 @@ class SwapAttentionRuntime:
             "draft_tokens_proposed",
             "draft_tokens_accepted",
             "draft_tokens_rejected",
+            "evictions",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -1681,6 +1684,34 @@ class SwapAttentionRuntime:
                 layer_name,
                 "request is not in the current model step",
             )
+
+    def mark_decode_requests_compressed(self) -> None:
+        """Mark READY decode requests' layers COMPRESSED (async flow).
+
+        The sync per-token mark only runs for 1-row direct spans
+        (``_direct_decode_span``); multi-row target steps never mark, so
+        the runner commits the READY -> COMPRESSED barrier uniformly for
+        every READY decode request not already marked by the impl. Without
+        a live step batch there is nothing to mark (``finish_step``
+        enforces the barrier on real steps).
+        """
+        if self._batch_ctx is None:
+            return
+        for i, req_id in enumerate(self._batch_ctx.req_ids):
+            if self._batch_ctx.is_prefilling[i]:
+                continue
+            entry = self._req_id_to_slot.get(req_id)
+            if entry is None:
+                continue
+            slot, _generation = entry
+            if self._phases[slot].item() != SwapAttentionPhase.READY.value:
+                continue
+            if any(slot in marks for marks in self._step_layer_compressed.values()):
+                continue  # direct span already marked by the impl
+            for layer_name in self._layer_names:
+                self._record_layer_mark(
+                    self._step_layer_compressed, req_id, layer_name, slot
+                )
 
     def _record_layer_mark(
         self,
@@ -2179,6 +2210,13 @@ class SwapAttentionRuntime:
                     "budget_discards": counters.budget_discards,
                     "stale_results_discarded": (counters.stale_results_discarded),
                     "retention_score_calls": counters.retention_score_calls,
+                    "promotion_interruptions": counters.promotion_interruptions,
+                    "max_k_completions": counters.max_k_completions,
+                    "direct_target_tails": counters.direct_target_tails,
+                    "draft_tokens_proposed": counters.draft_tokens_proposed,
+                    "draft_tokens_accepted": counters.draft_tokens_accepted,
+                    "draft_tokens_rejected": counters.draft_tokens_rejected,
+                    "evictions": counters.evictions,
                 }
                 if self._metrics_enabled
                 else None
@@ -2448,13 +2486,18 @@ class SwapAttentionRuntime:
                 "num_rejected must be shaped [num_reqs]"
             )
         query_len = int(all_query_lens[req_index])
-        if query_len != record.proposal_length + 1:
+        if query_len < record.proposal_length + 1:
             raise SwapAttentionTransactionError(
-                "target rows must equal proposal_length + 1"
+                "target rows must cover proposal_length + 1"
             )
         rejected = int(all_num_rejected[req_index])
-        if rejected < 0 or rejected > record.proposal_length:
+        if rejected < 0 or rejected > query_len - 1:
             raise SwapAttentionTransactionError("invalid num_rejected")
+        accepted_count = query_len - rejected
+        if accepted_count > record.proposal_length + 1:
+            raise SwapAttentionTransactionError(
+                "accepted prefix exceeds proposal_length + 1"
+            )
         start = int(input_batch.query_start_loc_np[req_index])
         end = int(input_batch.query_start_loc_np[req_index + 1])
         positions = input_batch.positions[start:end].cpu().numpy().astype(np.int64)
@@ -2530,14 +2573,12 @@ class SwapAttentionRuntime:
         partition = self._current_partition(
             layer_idx, slot, record.generations[layer_name]
         )
-        sink_positions = self._sink_positions()
-        if target is None:
-            # Journal-only sync flow: sink protection applies only to the
-            # cold rows the selection actually sees (an empty pre-bootstrap
-            # cold arena has no sink rows to protect).
-            sink_positions = sink_positions & (
-                set(partition.l2_positions) | set(partition.l3_positions)
-            )
+        sink_positions = self._sink_positions() & (
+            set(partition.l2_positions) | set(partition.l3_positions)
+        )
+        # Sink protection applies only to the cold rows the selection
+        # actually sees: a pre-bootstrap cold arena (first async commit,
+        # journal-only sync flow) has no sink rows to protect yet.
         selector = ArenaReplayScoreSelector(self, req_id, layer_name)
         result = replay_accepted_queries(
             partition,
@@ -2570,9 +2611,11 @@ class SwapAttentionRuntime:
             raise SwapAttentionTransactionError(
                 "postprocess marker requires a PLANNED round"
             )
-        if set(record.tier_plans or {}) != set(record.generations):
+        journaled = set(record.journal_spans or {})
+        planned = set(record.tier_plans or {})
+        if planned != journaled:
             raise SwapAttentionTransactionError(
-                "every active layer requires a validated tier plan"
+                "every journaled active layer requires a validated tier plan"
             )
         assert record.tier_plans is not None
         if not all(plan.validated for plan in record.tier_plans.values()):
@@ -2620,6 +2663,7 @@ class SwapAttentionRuntime:
         # before accepted target rows overwrite the L1 ring.
         for move in plan.moves:
             if move.destination is TierDisposition.EVICTED:
+                self.increment_counter("evictions", 1)
                 continue
             destination_row = move.destination_row
             cold_tier[destination_row] = (
@@ -2744,7 +2788,7 @@ class SwapAttentionRuntime:
             raise SwapAttentionTransactionError(
                 "commit_barrier before mark_target_postprocess_done"
             )
-        expected_layers = set(record.generations)
+        expected_layers = set(record.journal_spans or {})
         if record.applied_layers != expected_layers:
             raise SwapAttentionTransactionError("not all tier writes applied")
         if record.published_layers != expected_layers:
@@ -2847,6 +2891,15 @@ class SwapAttentionRuntime:
         out: list[float] = []
         for cand in candidates:
             if cand.source is CandidateSource.COLD:
+                ring_slot = self._try_ring_slot_of(layer_idx, slot, cand.abs_position)
+                if ring_slot is not None:
+                    # The replay's in-flight partition moved a displaced L1
+                    # row into cold before the commit; physically it still
+                    # lives in the ring, so score it from there.
+                    out.append(
+                        self._score_ring_row(query_row, layer_idx, slot, ring_slot)
+                    )
+                    continue
                 if cold_budget == 0:
                     raise SwapAttentionTransactionError(
                         "COLD candidate without a cold arena"
@@ -2856,35 +2909,7 @@ class SwapAttentionRuntime:
                 out.append(float(arena_scores[row].item()))
             elif cand.source is CandidateSource.L1:
                 ring_slot = self._ring_slot_of(layer_idx, slot, cand.abs_position)
-                l1_k = self._pools["l1_k"][layer_idx, slot]
-                if self._config.uses_cpu_l3:
-                    alias = self._retention_scratch_alias
-                    scratch = self._retention_scratch
-                    assert alias is not None and scratch is not None
-                    l1_v = self._pools["l1_v"][layer_idx, slot]
-                    copy_ring_row_to_transfer_scratch(
-                        l1_k, l1_v, alias[0], alias[1], ring_slot
-                    )
-                    torch.cuda.synchronize()
-                    cpu_retention_scores_into(
-                        row_scores,
-                        query_row,
-                        scratch[0:1, : self._kv_heads, : self._head_dim],
-                        IndexedKeySpan(0, 1),
-                        scale,
-                        2,
-                    )
-                else:
-                    cuda_retention_scores_into(
-                        row_scores,
-                        query_row,
-                        l1_k[ring_slot : ring_slot + 1],
-                        IndexedKeySpan(0, 1),
-                        scale,
-                        2,
-                        status=self._replay_status,
-                    )
-                out.append(float(row_scores[0].item()))
+                out.append(self._score_ring_row(query_row, layer_idx, slot, ring_slot))
             elif cand.source is CandidateSource.TARGET:
                 out.append(
                     self._score_paged_target_row(
@@ -2933,6 +2958,51 @@ class SwapAttentionRuntime:
             if int(l1_seq[ring_slot].item()) == position:
                 return ring_slot
         raise SwapAttentionTransactionError(f"position {position} not in the L1 ring")
+
+    def _try_ring_slot_of(self, layer_idx: int, slot: int, position: int) -> int | None:
+        l1_seq = self._pools["l1_seq"][layer_idx, slot]
+        l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
+        l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
+        budget = l1_seq.shape[0]
+        for j in range(l1_fill):
+            ring_slot = (l1_start + j) % budget
+            if int(l1_seq[ring_slot].item()) == position:
+                return ring_slot
+        return None
+
+    def _score_ring_row(
+        self, query_row: torch.Tensor, layer_idx: int, slot: int, ring_slot: int
+    ) -> float:
+        l1_k = self._pools["l1_k"][layer_idx, slot]
+        row_scores = self._replay_row_scores
+        assert row_scores is not None
+        scale = self._head_dim**-0.5
+        if self._config.uses_cpu_l3:
+            alias = self._retention_scratch_alias
+            scratch = self._retention_scratch
+            assert alias is not None and scratch is not None
+            l1_v = self._pools["l1_v"][layer_idx, slot]
+            copy_ring_row_to_transfer_scratch(l1_k, l1_v, alias[0], alias[1], ring_slot)
+            torch.cuda.synchronize()
+            cpu_retention_scores_into(
+                row_scores,
+                query_row,
+                scratch[0:1, : self._kv_heads, : self._head_dim],
+                IndexedKeySpan(0, 1),
+                scale,
+                2,
+            )
+        else:
+            cuda_retention_scores_into(
+                row_scores,
+                query_row,
+                l1_k[ring_slot : ring_slot + 1],
+                IndexedKeySpan(0, 1),
+                scale,
+                2,
+                status=self._replay_status,
+            )
+        return float(row_scores[0].item())
 
     def _score_paged_target_row(
         self,
@@ -3326,10 +3396,26 @@ class SwapAttentionRuntime:
             if span.position_start != int(plan.absolute_positions[0]):
                 raise SwapAttentionTransactionError("journal position range mismatch")
 
+    def bind_paged_kv(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Bind the scheduler paged-KV caches for the async commit path.
+
+        ``apply_tier_writes(plan)`` without ``source_rows`` (async flow)
+        reads the accepted target rows from the scheduler paged cache.
+        """
+        self._paged_kv_cache = kv_caches
+
+    def paged_kv_cache(self, layer_name: str) -> torch.Tensor:
+        """Return the bound scheduler paged-KV cache of one active layer."""
+        if self._paged_kv_cache is None:
+            raise RuntimeError("SwapAttention: paged KV not bound")
+        return self._paged_kv_cache[layer_name]
+
     def _paged_row_kv(self, source_physical: int, layer_idx: int, slot: int):
-        raise SwapAttentionTransactionError(
-            "PAGED_SLOT rows require a scheduler paged-KV binding (Subprojects C/D)"
-        )
+        kv_cache = self._paged_kv_cache[self._layer_names[layer_idx]]
+        block_size = kv_cache.shape[2]
+        block_id = source_physical // block_size
+        offset = source_physical % block_size
+        return kv_cache[block_id, 0, offset], kv_cache[block_id, 1, offset]
 
     def _copy_paged_row_into(
         self,
@@ -3339,9 +3425,9 @@ class SwapAttentionRuntime:
         layer_idx: int,
         slot: int,
     ) -> None:
-        raise SwapAttentionTransactionError(
-            "paged ring writes require a scheduler paged-KV binding (Subprojects C/D)"
-        )
+        k, v = self._paged_row_kv(paged_slot, layer_idx, slot)
+        k_dest.copy_(k)
+        v_dest.copy_(v)
 
     def _paged_slot_of(self, plan: TierCommitPlan, sequence: int) -> int:
         record = self._require_round(plan.round)

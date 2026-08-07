@@ -47,6 +47,26 @@ RESOURCE_MAX_NUM_SEQS = 8
 ALLOCATED_MEMORY_LIMIT_MIB = 64
 RESERVED_MEMORY_LIMIT_MIB = 256
 
+RESOURCE_SPEC_K = 4
+
+ZERO_LIVE_COUNTS = {
+    "rounds": 0,
+    "journals": 0,
+    "target_plans": 0,
+    "tier_plans": 0,
+    "overlays": 0,
+    "publications": 0,
+    "leases": 0,
+}
+
+
+def _spec_config(k: int) -> dict:
+    return {
+        "method": "swapatt_self",
+        "num_speculative_tokens": k,
+        "draft_sample_method": "greedy",
+    }
+
 
 def _snapshot_counter(snapshot: dict | None, counter_name: str) -> int:
     if snapshot is None:
@@ -138,6 +158,67 @@ def _get_gpu_memory_mib():
     free_bytes, total_bytes = torch.cuda.mem_get_info()
     used = total_bytes - free_bytes
     return used // (1024 * 1024)
+
+
+# ---------------------------------------------------------------------------
+#  gpu_async resource evidence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.swapatt_e2e
+def test_gpu_async_zero_live_resources_after_every_request():
+    """gpu_async: zero live resources and no custom KV after every request.
+
+    Runs with the resource budgets (B = 32+64+96 = 192 tokens) so the
+    256-token prompts sit in the bounded-retention regime; the transaction
+    lifecycle must still return to zero live rounds/journals/plans/overlays
+    after each request and the engine must shut down cleanly.
+    """
+    _check_hardware_prerequisites()
+    model_path = resolve_model_path()
+
+    mpatch = pytest.MonkeyPatch()
+    mpatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+
+    spec_config = _spec_config(RESOURCE_SPEC_K)
+    kwargs = _make_resource_engine_kwargs(model_path)
+    kwargs["attention_config"] = {
+        **swap_attention_config("full", speculative_config=spec_config),
+        "swap_l1_budget": RESOURCE_L1_BUDGET,
+        "swap_l2_budget": RESOURCE_L2_BUDGET,
+        "swap_l3_budget": RESOURCE_L3_BUDGET,
+        "swap_num_sink_tokens": RESOURCE_SINK,
+    }
+    kwargs["speculative_config"] = spec_config
+    llm = LLM(**kwargs)
+    try:
+        sampling_params = SamplingParams(
+            temperature=0, max_tokens=8, ignore_eos=True
+        )
+        for wave in range(2):
+            for i in range(2):
+                llm.generate(
+                    {
+                        "prompt_token_ids": exact_prompt_token_ids(
+                            256, identity=wave * 10 + i
+                        )
+                    },
+                    sampling_params,
+                )
+            _synchronize_and_collect()
+            after_snap = worker_snapshot(llm)
+            assert after_snap is not None, f"wave {wave}: worker snapshot is None"
+            assert after_snap.get("active_slots", -1) == 0, (
+                f"wave {wave}: active_slots={after_snap.get('active_slots', -1)}"
+            )
+            assert after_snap["live_counts"] == ZERO_LIVE_COUNTS, (
+                f"wave {wave}: live_counts={after_snap['live_counts']}"
+            )
+            assert after_snap["custom_draft_target_kv_blocks"] == 0
+    finally:
+        del llm
+        mpatch.undo()
+        _synchronize_and_collect()
 
 
 # ---------------------------------------------------------------------------

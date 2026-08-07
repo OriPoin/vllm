@@ -2095,6 +2095,7 @@ class VllmConfig:
                 "mtp",
                 "dflash",
                 "dspark",
+                "swapatt_self",
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
@@ -2390,7 +2391,10 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
             "--no-enable-prefix-caching."
         )
 
-    if vllm_config.speculative_config is not None:
+    if (
+        vllm_config.speculative_config is not None
+        and not vllm_config.speculative_config.use_swapatt_self()
+    ):
         raise ValueError(
             "SwapAttention backend is incompatible with speculative decoding."
         )

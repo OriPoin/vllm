@@ -6,6 +6,7 @@ Provides deterministic exact-length prompt generation, condition polling,
 snapshot collection, and a CLI for generating the checked-in seed fixture.
 """
 
+import gc
 import hashlib
 import json
 import os
@@ -14,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 
+from tests.v1.e2e.swap_attn.conftest import (
+    _check_hardware_prerequisites,
+    swap_attention_config,
+)
 from vllm.v1.metrics.reader import (
     Counter,
     Gauge,
@@ -279,6 +285,85 @@ def wait_for_condition(
 # ---------------------------------------------------------------------------
 #  Snapshot helpers
 # ---------------------------------------------------------------------------
+
+
+def _cleanup() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
+def speculative_generate(
+    model_path: Path,
+    prompt_ids: list[int],
+    max_tokens: int,
+    backend: str | None,
+    spec_config: dict | None,
+    snapshot: bool = False,
+):
+    """Run one greedy generation with the selected L3 backend.
+
+    Mirrors ``_generate`` in ``test_cpu_l3_parity.py``: V2 model runner,
+    float16, enforce_eager, gpu_memory_utilization 0.70, max_model_len
+    16384, max_num_seqs 8, no prefix cache, SwapAttention metrics on, and
+    ``async_scheduling`` at its V2 default of False.
+
+    Args:
+        model_path: Resolved model directory.
+        prompt_ids: Exact prompt token IDs.
+        max_tokens: Maximum output tokens (ignore_eos=True).
+        backend: L3 backend ("gpu_sync"/"cpu_sync"/"gpu_async") or None
+            for native full-paged attention.
+        spec_config: ``swapatt_self`` speculative config dict, or None.
+        snapshot: Return ``(token_ids, worker_snapshot)`` when true.
+
+    Returns:
+        Token IDs, or the ``(token_ids, snapshot)`` tuple when *snapshot*.
+    """
+    _check_hardware_prerequisites()
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    from vllm import LLM, SamplingParams
+
+    kwargs = {
+        "model": str(model_path),
+        "dtype": "float16",
+        "enforce_eager": True,
+        "gpu_memory_utilization": 0.70,
+        "max_model_len": 16384,
+        "max_num_seqs": 8,
+        "enable_prefix_caching": False,
+        "swap_attention_metrics": True,
+    }
+    if spec_config is not None or backend is not None:
+        kwargs["attention_config"] = swap_attention_config(
+            "full", speculative_config=spec_config
+        )
+        if backend is not None:
+            kwargs["attention_config"] = {
+                **kwargs["attention_config"],
+                "swap_l3_backend": backend,
+            }
+    if spec_config is not None:
+        kwargs["speculative_config"] = spec_config
+    llm = LLM(**kwargs)
+    try:
+        output = llm.generate(
+            [{"prompt_token_ids": prompt_ids}],
+            SamplingParams(
+                temperature=0.0, max_tokens=max_tokens, ignore_eos=True
+            ),
+            use_tqdm=False,
+        )[0]
+        token_ids = list(output.outputs[0].token_ids)
+        if not snapshot:
+            return token_ids
+        return token_ids, worker_snapshot(llm)
+    finally:
+        del llm
+        monkeypatch.undo()
+        _cleanup()
 
 
 def worker_snapshot(engine) -> dict[str, object] | None:
