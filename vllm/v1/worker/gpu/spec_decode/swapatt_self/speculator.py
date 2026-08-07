@@ -343,6 +343,23 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         """C-owned accessor: the frozen SpecRound of the current round."""
         return self._rounds[req_id]
 
+    def discarded_proposal_overlays(
+        self, req_id: str, d: int
+    ) -> list[tuple[str, int, int, int]]:
+        """Return (layer, group, position, slot) for all d DRAFT inputs."""
+        if d <= 0 or self._round_proposal_length.get(req_id) != d:
+            raise RuntimeError("discard length does not match frozen proposal")
+        p = self._round_draft_start[req_id]
+        result = []
+        slots = self._draft_slot_by_layer_position[req_id]
+        for position in range(p, p + d):
+            for layer_name, cache_group in self.swapatt_layer_to_cache_group.items():
+                recorded_group, slot = slots[(layer_name, position)]
+                if recorded_group != cache_group:
+                    raise RuntimeError("discard cache-group identity mismatch")
+                result.append((layer_name, cache_group, position, slot))
+        return result
+
     def drop_request(self, req_id: str) -> None:
         """Clear all C-owned round/start/slot/next-position metadata.
 

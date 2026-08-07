@@ -18,6 +18,10 @@ import numpy as np
 import torch
 
 from vllm.v1.attention.backend import AttentionLayer
+from vllm.v1.attention.backends.swap_attn.transaction import (
+    OverlayState,
+    SlotOverlay,
+)
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
     TritonAttentionMetadata,
@@ -235,9 +239,17 @@ class SwapAttentionImpl(TritonAttentionImpl):
         # per request from the post-RoPE query row of the current draft token.
         # Runs on the compute stream with no host read; the speculator
         # resolves both statuses at the token boundary after the forward.
+        # The draft forward feeds the full causal prefix (s rows at step s,
+        # current row last, spec Section 10.1), so the trigger row is the
+        # last row of the request's query span (Task 7 handoff).
         scorer = runtime.draft_trigger_scorer()
         for i, req_id in enumerate(req_ids):
-            scorer.enqueue_layer(runtime, req_id, layer_name, query[int(q_start_np[i])])
+            scorer.enqueue_layer(
+                runtime,
+                req_id,
+                layer_name,
+                query[int(q_start_np[i]) + int(num_scheduled[i]) - 1],
+            )
         return output
 
     def _bootstrap_sync_exact_coverage(
@@ -592,6 +604,59 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 i,
                 num_computed,
             )
+
+        # B2 P7: record every active-layer target query row and publish the
+        # per-row overlay transition (DRAFT -> TARGET for already-drafted
+        # positions, RESERVED -> TARGET for the final proposed row) before
+        # the query activation expires (2026-08-03 spec Section 14 / B2 item
+        # 3). The frozen SpecRound and the layer->kv-cache-group binding
+        # arrive through the forward context (Task 7 prepare_target_rounds;
+        # Task 8 swapatt_cache_groups). Requests without a round (sync
+        # backends, prefills) are skipped.
+        target_rounds = ctx.additional_kwargs.get("swapatt_rounds") or {}
+        if target_rounds:
+            cache_groups = ctx.additional_kwargs.get("swapatt_cache_groups") or {}
+            for i, req_id in enumerate(req_ids):
+                if swapatt_ctx.is_prefilling[i]:
+                    continue
+                round_identity = target_rounds.get(req_id)
+                if round_identity is None:
+                    continue
+                q_start = int(q_start_np[i])
+                rows = int(num_scheduled[i])
+                if not 1 <= rows <= runtime.max_target_rows:
+                    raise RuntimeError(
+                        f"SwapAttention: target rows {rows} outside "
+                        f"[1, {runtime.max_target_rows}] for req_id={req_id} "
+                        f"layer={layer_name}"
+                    )
+                cache_group = cache_groups.get(layer_name)
+                if cache_group is None:
+                    raise RuntimeError(
+                        f"SwapAttention: no cache group bound for layer {layer_name}"
+                    )
+                start_position = int(num_computed[i])
+                slots = attn_metadata.slot_mapping[q_start : q_start + rows]
+                runtime.record_target_query_journal(
+                    round_identity,
+                    req_id,
+                    layer_name,
+                    query_block=query[q_start : q_start + rows],
+                    position_start=start_position,
+                )
+                for r in range(rows):
+                    runtime.set_overlay(
+                        SlotOverlay(
+                            request_slot=round_identity.request_slot,
+                            request_generation=round_identity.request_generation,
+                            round_id=round_identity.round_id,
+                            cache_group=cache_group,
+                            layer_name=layer_name,
+                            absolute_position=start_position + r,
+                            physical_slot=int(slots[r]),
+                            state=OverlayState.TARGET,
+                        )
+                    )
 
         return result
 

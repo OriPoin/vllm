@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the synchronous SwapAttention runtime."""
 
+import contextlib
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -137,6 +138,43 @@ def _allocated_runtime(
         cpu_topology=cpu_topology,
     )
     return runtime
+
+
+def _gpu_async_runtime() -> SwapAttentionRuntime:
+    """Allocated full/gpu_async runtime with one live request (Task 8)."""
+    runtime = _allocated_runtime(
+        l3_backend="gpu_async",
+        max_draft_tokens=4,
+        q_heads=16,
+        kv_heads=8,
+        head_dim=128,
+    )
+    runtime.add_request("req_0")
+    return runtime
+
+
+def test_journal_span_identity_and_shape():
+    from vllm.v1.attention.backends.swap_attn.transaction import JournalSpan
+
+    runtime = _gpu_async_runtime()
+    round_identity = runtime.freeze_round(0, 0, req_id="req_0")
+    span = runtime.record_target_query_journal(
+        round_identity,
+        "req_0",
+        "layer_0",
+        torch.zeros(3, 16, 128),  # d+1 = 3 target rows
+        position_start=100,
+    )
+    assert isinstance(span, JournalSpan)
+    assert span.rows == 3
+    assert span.position_start == 100
+    assert span.request_slot == round_identity.request_slot
+    assert span.round_id == round_identity.round_id
+    assert span.partition_generation == 0
+    runtime.abort_round(round_identity, reason="test")
+    assert runtime.live_counts()["journals"] == 0
+    runtime.remove_request("req_0")
+    runtime.close()
 
 
 class _FakeExecutor:
@@ -1601,3 +1639,141 @@ def test_close_restores_saved_torch_threads(monkeypatch):
     runtime.save_torch_threads(7)
     runtime.close()
     assert calls == [7]
+
+
+def _target_mode_impl():
+    from vllm.v1.attention.backends.swap_attn.impl import SwapAttentionImpl
+
+    impl = SwapAttentionImpl.__new__(SwapAttentionImpl)
+    impl.scale = 128**-0.5
+    impl.num_heads = 16
+    impl.num_kv_heads = 8
+    return impl
+
+
+def test_target_forward_journal_position_matches_batch_semantics(monkeypatch):
+    """Lock the Task 8 position_start adjudication: the target-mode impl
+    records the journal against the batch's committed position
+    (``num_computed``), which equals ``positions[q_start]`` by the vLLM
+    ``prepare_pos_seq_lens`` construction, and publishes the TARGET overlay
+    at that position for the row's physical slot."""
+    from vllm.forward_context import override_forward_context
+    from vllm.v1.attention.backends.swap_attn.transaction import OverlayState
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+    def _parent(
+        self_,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        output.fill_(0)
+        return output
+
+    monkeypatch.setattr(TritonAttentionImpl, "forward", _parent)
+
+    runtime = _gpu_async_runtime()
+    slot, generation = runtime._req_id_to_slot["req_0"]
+    round_identity = runtime.freeze_round(slot, generation, req_id="req_0")
+    impl = _target_mode_impl()
+    device = runtime._pools["l1_k"].device
+    query = torch.randn(1, 16, 128, device=device).half()
+    key = torch.randn(1, 8, 128, device=device).half()
+    value = torch.randn(1, 8, 128, device=device).half()
+    output = torch.zeros(1, 16, 128, device=device).half()
+    kv_cache = torch.zeros(10, 2, 4, 8, 128, device=device, dtype=torch.float16)
+    batch_ctx = SwapAttentionBatchContext(
+        req_ids=("req_0",),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_computed_tokens=np.array([100], dtype=np.int32),
+        prefill_lens=np.array([100], dtype=np.int32),
+        is_prefilling=np.zeros(1, dtype=bool),
+        runtime=runtime,
+    )
+    attn_metadata = MagicMock()
+    attn_metadata.block_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    attn_metadata.slot_mapping = torch.tensor([42], dtype=torch.int64, device=device)
+    vllm_config = MagicMock()
+    vllm_config.compilation_config.static_forward_context = {}
+    fwd_ctx = create_forward_context(
+        attn_metadata={"layer_0": MagicMock()},
+        vllm_config=vllm_config,
+        additional_kwargs={
+            "swapatt": batch_ctx,
+            "swapatt_mode": "target",
+            "swapatt_rounds": {"req_0": round_identity},
+            "swapatt_cache_groups": {"layer_0": 0},
+        },
+    )
+    layer = MagicMock()
+    layer.layer_name = "layer_0"
+    runtime.begin_step(batch_ctx)
+    try:
+        with override_forward_context(fwd_ctx):
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                output=output,
+            )
+    finally:
+        with contextlib.suppress(RuntimeError):
+            runtime.finish_step()
+    span = runtime._rounds[round_identity].journal_spans["layer_0"]
+    assert span.position_start == 100
+    assert span.rows == 1
+    overlay = runtime._overlays[slot][(0, "layer_0", 100)]
+    assert overlay.state is OverlayState.TARGET
+    assert overlay.physical_slot == 42
+    runtime.remove_request("req_0")
+    runtime.close()
+
+
+def test_journal_position_mismatch_fails_closed():
+    """The commit plan validates the recorded journal position_start against
+    the scheduled positions and fails closed on any divergence, so the impl
+    recording choice can never silently corrupt the tier commit."""
+    from vllm.v1.attention.backends.swap_attn.transaction import (
+        SwapAttentionTransactionError,
+    )
+
+    runtime = _gpu_async_runtime()
+    slot, generation = runtime._req_id_to_slot["req_0"]
+    round_identity = runtime.freeze_round(slot, generation, req_id="req_0")
+    runtime.set_proposal_length("req_0", 0)
+    device = runtime._pools["l1_k"].device
+    runtime.record_target_query_journal(
+        round_identity,
+        "req_0",
+        "layer_0",
+        torch.zeros(1, 16, 128, device=device),
+        position_start=100,
+    )
+    batch = SimpleNamespace(
+        req_ids=["req_0"],
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        positions=torch.tensor([101], dtype=torch.int64),
+    )
+    sampler_output = SimpleNamespace(num_rejected=torch.tensor([0], dtype=torch.int32))
+    slot_mapping = torch.tensor([42], dtype=torch.int64)
+    with pytest.raises(SwapAttentionTransactionError, match="position range mismatch"):
+        runtime.build_target_commit_plan(
+            round_identity, batch, sampler_output, slot_mapping
+        )
+    batch.positions = torch.tensor([100], dtype=torch.int64)
+    plan = runtime.build_target_commit_plan(
+        round_identity, batch, sampler_output, slot_mapping
+    )
+    assert int(plan.absolute_positions[0]) == 100
+    runtime.remove_request("req_0")
+    runtime.close()

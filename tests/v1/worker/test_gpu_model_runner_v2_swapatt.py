@@ -4,6 +4,7 @@
 """Tests for SwapAttention integration in the V2 GPU Model Runner."""
 
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -15,6 +16,10 @@ from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import CpuTopology
 from vllm.v1.attention.backends.swap_attn.model_contract import Qwen3ModelContract
 from vllm.v1.attention.backends.swap_attn.runtime import SwapAttentionRuntime
+from vllm.v1.attention.backends.swap_attn.transaction import OverlayState, SpecRound
+from vllm.v1.worker.gpu.spec_decode.swapatt_self.speculator import (
+    SwapAttentionSelfSpeculator,
+)
 
 
 def _fake_contract() -> Qwen3ModelContract:
@@ -1260,3 +1265,252 @@ class _ClearingList(list):
         if self._on_clear is not None:
             self._on_clear()
         super().clear()
+
+
+# ---------------------------------------------------------------------------
+# SwapAttention self-speculation target-commit branch (Task 8)
+# ---------------------------------------------------------------------------
+
+
+def _spec_round() -> SpecRound:
+    return SpecRound(request_slot=0, request_generation=0, round_id=7)
+
+
+def _sample_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+        return (mock.Mock(), mock.Mock(), mock.Mock())
+
+    return _wrapped
+
+
+def _plan_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+        return mock.MagicMock()
+
+    return _wrapped
+
+
+def _postprocess_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+
+    return _wrapped
+
+
+def _mark_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+
+    return _wrapped
+
+
+def _apply_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+
+    return _wrapped
+
+
+def _replica_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+
+    return _wrapped
+
+
+def _barrier_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+
+    return _wrapped
+
+
+def _propose_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+        return mock.MagicMock()
+
+    return _wrapped
+
+
+@pytest.fixture
+def runner_fixture(monkeypatch):
+    """SwapAttention full/gpu_async runner with every commit stage mocked.
+
+    The speculator is a real ``SwapAttentionSelfSpeculator`` instance so the
+    C-owned isinstance gates hold; its propose/complete_round metadata
+    methods are pre-mocked because the branch tests drive every stage with
+    ``None`` argument values (ordering only). ``emitted_budget_discards`` is
+    the plain attribute the discard gate publishes into.
+    """
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    vllm_config = _make_vllm_config()
+    vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
+    vllm_config.attention_config.swap_policy = "full"
+    vllm_config.attention_config.swap_l3_backend = "gpu_async"
+    vllm_config.speculative_config = SimpleNamespace(
+        method="swapatt_self", use_swapatt_self=lambda: True
+    )
+
+    runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner.dtype = torch.float16
+    runner.device = torch.device("cpu")
+    runner.vllm_config = vllm_config
+    runner.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+
+    runner.swapatt_runtime = SwapAttentionRuntime(
+        runner.max_num_reqs, SwapAttentionConfig.from_vllm_config(vllm_config)
+    )
+    runner.swapatt_runtime._layer_names = ["layer_0"]
+    runner.swapatt_runtime._layer_idx = {"layer_0": 0}
+    runner._swapatt_rounds = {"req_0": _spec_round()}
+    runner.emitted_budget_discards = {}
+
+    spec = SwapAttentionSelfSpeculator.__new__(SwapAttentionSelfSpeculator)
+    spec._rounds = {"req_0": _spec_round()}
+    spec._round_draft_start = {}
+    spec._round_batch_index = {}
+    spec._round_request_state_index = {}
+    spec._round_proposal_length = {}
+    spec._draft_slot_by_layer_position = {}
+    spec._next_input_position = {}
+    spec.complete_round = mock.Mock()
+    spec.seed_next_input_position = mock.Mock()
+    spec.propose = mock.Mock(return_value=mock.Mock())
+    runner.speculator = spec
+
+    runner.sample = mock.Mock(return_value=(None, None, None))
+    runner.postprocess_sampled = mock.Mock()
+    runner.swapatt_runtime.build_target_commit_plan = mock.Mock(
+        return_value=mock.Mock()
+    )
+    runner.swapatt_runtime.build_tier_commit_plan = mock.Mock()
+    runner.swapatt_runtime.mark_target_postprocess_done = mock.Mock()
+    runner.swapatt_runtime.apply_tier_writes = mock.Mock()
+    runner.swapatt_runtime.publish_l2_replica = mock.Mock()
+    runner.swapatt_runtime.commit_barrier = mock.Mock()
+    runner.swapatt_runtime.abort_round = mock.Mock()
+    runner.req_states = mock.Mock()
+    runner.sampler = mock.Mock()
+    return runner
+
+
+def test_swapatt_commit_branch_orders_plans_before_postprocess(runner_fixture):
+    """The swapatt-only branch reorders to sample -> build/validate plans ->
+    postprocess -> mark_target_postprocess_done -> per-plan writes/replica
+    -> commit_barrier -> propose. Non-swapatt paths keep their original
+    ordering."""
+    runner = runner_fixture  # configured with swap_policy=full, gpu_async
+    events: list[str] = []
+    runner.sample = _sample_that_appends(events, "sample")
+    runner.postprocess_sampled = _postprocess_that_appends(events, "postprocess")
+    runner.swapatt_runtime.build_target_commit_plan = _plan_that_appends(
+        events, "plans"
+    )
+    runner.swapatt_runtime.build_tier_commit_plan = _plan_that_appends(
+        events, "tier_plan"
+    )
+    runner.swapatt_runtime.mark_target_postprocess_done = _mark_that_appends(
+        events, "mark_done"
+    )
+    runner.swapatt_runtime.apply_tier_writes = _apply_that_appends(events, "writes")
+    runner.swapatt_runtime.publish_l2_replica = _replica_that_appends(events, "replica")
+    runner.swapatt_runtime.commit_barrier = _barrier_that_appends(events, "barrier")
+    runner.speculator.propose = _propose_that_appends(events, "propose")
+    # Every stage is mocked, so argument values are irrelevant to ordering.
+    runner._run_swapatt_target_commit(
+        input_batch=None,
+        sampler_output=None,
+        num_sampled=None,
+        num_rejected=None,
+        slot_mapping=None,
+    )
+    assert events == [
+        "sample",
+        "plans",
+        "tier_plan",
+        "postprocess",
+        "mark_done",
+        "writes",
+        "replica",
+        "barrier",
+        "propose",
+    ]
+
+
+def test_swapatt_plan_build_failure_aborts_round(runner_fixture):
+    runner = runner_fixture  # swap_policy=full, gpu_async
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("invalid plan")
+
+    runner.swapatt_runtime.build_tier_commit_plan = _boom
+    runner.swapatt_runtime.abort_round = mock.Mock()
+    round_identity = _spec_round()
+    with pytest.raises(RuntimeError, match="invalid plan"):
+        runner._run_swapatt_target_commit(
+            input_batch=None,
+            sampler_output=None,
+            num_sampled=None,
+            num_rejected=None,
+            slot_mapping=None,
+        )
+    runner.swapatt_runtime.abort_round.assert_called_once_with(
+        round_identity, reason="plan_build_failed"
+    )
+
+
+def test_discard_consumption_emits_evidence_and_resets_overlays(
+    runner_fixture,
+):
+    runner = runner_fixture  # swap_policy=full, gpu_async
+    runner.swapatt_runtime.set_overlay = mock.Mock()
+    runner.swapatt_runtime.set_proposal_length = mock.Mock()
+    runner.swapatt_runtime.increment_counter = mock.Mock()
+    spec = runner.speculator
+    spec.frozen_round = mock.Mock(return_value=_spec_round())
+    spec.discarded_proposal_overlays = mock.Mock(
+        return_value=[
+            ("layer_0", 0, 100, 40),
+            ("layer_1", 0, 100, 40),
+            ("layer_0", 0, 101, 41),
+            ("layer_1", 0, 101, 41),
+            ("layer_0", 0, 102, 42),
+            ("layer_1", 0, 102, 42),
+        ]
+    )
+    runner._consume_discarded_proposals({"req_0": 3})
+    # BudgetDiscardEvidence is emitted with the frozen round identity.
+    evidence = runner.emitted_budget_discards["req_0"]
+    assert evidence.discarded_draft_count == 3
+    assert evidence.round_id == _spec_round().round_id
+    # The discarded proposal's DRAFT overlays return to RESERVED via
+    # set_overlay, and the round becomes a direct target (d = 0).
+    states = [
+        call.args[0].state for call in runner.swapatt_runtime.set_overlay.call_args_list
+    ]
+    assert states == [OverlayState.RESERVED] * 6
+    spec.frozen_round.assert_called_once_with("req_0")
+    spec.discarded_proposal_overlays.assert_called_once_with("req_0", 3)
+    runner.swapatt_runtime.set_proposal_length.assert_called_once_with("req_0", 0)
+    runner.swapatt_runtime.increment_counter.assert_any_call("budget_discards", 1)
+
+
+def test_discard_consumption_tolerates_missing_round(runner_fixture):
+    """PRIORITY preemption leaves ``discarded_spec_proposals`` entries for a
+    request whose round was removed this step (Task 2 Minor 2). The consumer
+    treats the entry as tolerated: no evidence, no overlay, no counter."""
+    runner = runner_fixture
+    runner.swapatt_runtime.set_overlay = mock.Mock()
+    runner.swapatt_runtime.set_proposal_length = mock.Mock()
+    runner.swapatt_runtime.increment_counter = mock.Mock()
+    spec = runner.speculator
+    spec.frozen_round = mock.Mock(side_effect=KeyError("req_0"))
+    runner._consume_discarded_proposals({"req_0": 3})
+    assert runner.emitted_budget_discards == {}
+    runner.swapatt_runtime.set_overlay.assert_not_called()
+    runner.swapatt_runtime.set_proposal_length.assert_not_called()
+    runner.swapatt_runtime.increment_counter.assert_not_called()

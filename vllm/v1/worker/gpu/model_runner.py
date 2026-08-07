@@ -67,6 +67,14 @@ from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionRuntime,
     calculate_swapatt_pool_sizing,
 )
+from vllm.v1.attention.backends.swap_attn.transaction import (
+    BudgetDiscardEvidence,
+    OverlayState,
+    SlotOverlay,
+    SpecRound,
+    TargetCommitPlan,
+    TierCommitPlan,
+)
 from vllm.v1.core.sched.output import GrammarOutput, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -277,6 +285,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
+
+        # SwapAttention budget-discard evidence gate (Task 8): populated by
+        # _consume_discarded_proposals and read by the observability layer.
+        self.emitted_budget_discards: dict[str, BudgetDiscardEvidence] = {}
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
@@ -1415,6 +1427,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
+            self._consume_discarded_proposals(scheduler_output.discarded_spec_proposals)
             self.block_tables.apply_staged_writes()
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
@@ -1619,6 +1632,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "swapatt_mode": "target",
                     "swapatt_rounds": self._swapatt_rounds,
                 }
+                # Task 8: the impl's target-row overlays publish against
+                # each active layer's bound kv cache group. Unbound
+                # (dummy/profile) speculators carry no mapping.
+                cache_groups = getattr(
+                    getattr(self, "speculator", None),
+                    "swapatt_layer_to_cache_group",
+                    None,
+                )
+                if cache_groups is not None:
+                    swapatt_kwargs["swapatt_cache_groups"] = cache_groups
 
             with set_forward_context(
                 attn_metadata,
@@ -1675,6 +1698,202 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return output_intermediate_tensors
         return None
 
+    def _record_draft_acceptance_evidence(self, target_plan: TargetCommitPlan) -> None:
+        """Record the per-round draft acceptance evidence (spec Section 20)."""
+        assert self.swapatt_runtime is not None
+        for i, req_id in enumerate(target_plan.req_ids):
+            d = int(target_plan.query_lens[i]) - 1  # ragged proposal length
+            rejected = int(target_plan.num_rejected[i])  # SamplerOutput (P8)
+            self.swapatt_runtime.increment_counter("draft_tokens_proposed", d)
+            self.swapatt_runtime.increment_counter("draft_tokens_rejected", rejected)
+            self.swapatt_runtime.increment_counter(
+                "draft_tokens_accepted", d - rejected
+            )
+
+    def _run_swapatt_target_commit(
+        self,
+        input_batch: InputBatch,
+        sampler_output: SamplerOutput | None,
+        num_sampled: int | None,
+        num_rejected: int | None,
+        slot_mapping: torch.Tensor | None,
+        hidden_states: torch.Tensor | None = None,
+        grammar_output: GrammarOutput | None = None,
+        attn_metadata: dict[str, Any] | None = None,
+        slot_mappings_by_layer: dict[str, torch.Tensor] | None = None,
+        aux_hidden_states: list[torch.Tensor] | None = None,
+    ) -> tuple[SamplerOutput, int, int]:
+        """Reordered swapatt-only target commit (2026-08-03 spec Section 18).
+
+        Runs the full swapatt-only sequence for the active path: sample ->
+        build/validate TargetCommitPlan and per-layer TierCommitPlans ->
+        target postprocess -> mark_target_postprocess_done -> per-plan
+        apply_tier_writes/publish_l2_replica -> commit_barrier -> release
+        the C-owned round identities (complete_round) and seed final-prefill
+        requests -> propose. Returns the fresh sampler output triple. Every
+        other path keeps the original sample -> postprocess -> propose order.
+        """
+        assert self.swapatt_runtime is not None
+        assert self.speculator is not None
+        # 1. sample (step 1).
+        sampler_output, num_sampled, num_rejected = self.sample(
+            hidden_states, input_batch, grammar_output
+        )
+        # 2. build and validate the commit plans from the journal and
+        #    SamplerOutput.num_rejected (B2 P7/P8/P9; steps 1-5). One round
+        #    per frozen request; the singular build_tier_commit_plan runs
+        #    once per active layer (P9 ordered accepted-query replay, P4).
+        round_plans: dict[SpecRound, tuple[TargetCommitPlan, list[TierCommitPlan]]] = {}
+        try:
+            for req_id, round_identity in self._swapatt_rounds.items():
+                target_plan = self.swapatt_runtime.build_target_commit_plan(
+                    round_identity, input_batch, sampler_output, slot_mapping
+                )
+                tier_plans = [
+                    self.swapatt_runtime.build_tier_commit_plan(
+                        round_identity, req_id, layer_name
+                    )
+                    for layer_name in self.swapatt_runtime.active_layer_names
+                ]
+                round_plans[round_identity] = (target_plan, tier_plans)
+                self._record_draft_acceptance_evidence(target_plan)
+        except Exception:
+            # On any plan-build exception before postprocess, abort every
+            # frozen round (canonical generation g stays unchanged) and
+            # release the C-owned identities, then re-raise.
+            for req_id, round_identity in self._swapatt_rounds.items():
+                self.swapatt_runtime.abort_round(
+                    round_identity, reason="plan_build_failed"
+                )
+                self.speculator.complete_round(req_id, round_identity)
+            raise
+        # 3. vLLM target postprocess and synchronize its eager GPU work
+        #    (step 6), then the fail-closed boundary.
+        self.postprocess_sampled(
+            input_batch.idx_mapping if input_batch is not None else None,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            input_batch.query_start_loc if input_batch is not None else None,
+        )
+        for round_identity in round_plans:
+            self.swapatt_runtime.mark_target_postprocess_done(round_identity)
+        # 4. physical commit (steps 7-9): every per-plan method runs for
+        #    every TierCommitPlan; commit_barrier then atomically advances
+        #    generations, publishes ACCEPTED_PAGED/RESERVED overlays,
+        #    releases journals/plans, and zeroes the round's live counts
+        #    (step 10).
+        for round_identity, (target_plan, tier_plans) in round_plans.items():
+            for plan in tier_plans:
+                self.swapatt_runtime.apply_tier_writes(plan)  # async: no source_rows
+            for plan in tier_plans:
+                self.swapatt_runtime.publish_l2_replica(plan)
+            self.swapatt_runtime.commit_barrier(round_identity)
+        # 5. Release the C-owned round identity and derive the next uncomputed
+        #    input position from the accepted target-input prefix. Then seed
+        #    final-prefill requests, which had no target transaction this step.
+        for round_identity, (target_plan, _tier_plans) in round_plans.items():
+            req_id = target_plan.req_ids[0]
+            next_input_position = int(target_plan.absolute_positions[0]) + int(
+                target_plan.accepted_target_input_counts[0]
+            )
+            self.speculator.complete_round(req_id, round_identity, next_input_position)
+        if input_batch is not None:
+            for i, req_id in enumerate(input_batch.req_ids):
+                if bool(input_batch.is_prefilling_np[i]) and int(
+                    input_batch.num_computed_tokens_np[i]
+                ) + int(input_batch.num_scheduled_tokens[i]) == int(
+                    input_batch.prefill_len_np[i]
+                ):
+                    self.speculator.seed_next_input_position(
+                        req_id, int(input_batch.prefill_len_np[i])
+                    )
+        # 6. Propose only after the new generation is visible and all old
+        #    C-owned round identities are gone (step 11).
+        assert self.sampler is not None
+        draft_tokens = self.speculator.propose(
+            input_batch,
+            attn_metadata if attn_metadata is not None else {},
+            (
+                slot_mappings_by_layer
+                if slot_mappings_by_layer is not None
+                else {
+                    layer_name: slot_mapping
+                    for layer_name in self.swapatt_runtime.active_layer_names
+                }
+            ),
+            hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            self.req_states.last_sampled_tokens,
+            self.req_states.next_prefill_tokens,
+            self.sampler.sampling_states.temperature.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            mm_inputs=None,
+        )
+        if input_batch is not None:
+            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            self.req_states.draft_token_lengths[input_batch.idx_mapping_np] = (
+                self.speculator.draft_token_lengths[: input_batch.num_reqs]
+            )
+        return sampler_output, num_sampled, num_rejected
+
+    def _consume_discarded_proposals(self, discarded: dict[str, int]) -> None:
+        """Consume SchedulerOutput.discarded_spec_proposals (B2 Section 10.3).
+
+        Every discard emits a BudgetDiscardEvidence, returns all d DRAFT
+        proposal-input overlays of every active layer to RESERVED, keeps the
+        same frozen round/generation, marks it a direct target
+        (set_proposal_length(req_id, 0)) and counts ``budget_discards``.
+        """
+        for req_id, d in discarded.items():
+            if self.speculator is None or not isinstance(
+                self.speculator, SwapAttentionSelfSpeculator
+            ):
+                continue
+            assert self.swapatt_runtime is not None
+            try:
+                round_identity = self.speculator.frozen_round(req_id)
+            except KeyError:
+                # PRIORITY preemption leaves a same-step discard entry for a
+                # request whose round was already removed by finish_requests;
+                # nothing C-owned remains to return (Task 2 Minor 2).
+                continue
+            evidence = BudgetDiscardEvidence(
+                req_id=req_id,
+                request_slot=round_identity.request_slot,
+                request_generation=round_identity.request_generation,
+                round_id=round_identity.round_id,
+                discarded_draft_count=d,
+            )
+            self.emitted_budget_discards[req_id] = evidence
+            # Atomic budget discard: return all d provisional input rows
+            # p..p+d-1 for every active layer to RESERVED. The same frozen
+            # round then runs a one-row direct target at p via
+            # RESERVED -> TARGET.
+            for (
+                layer_name,
+                cache_group,
+                pos,
+                slot,
+            ) in self.speculator.discarded_proposal_overlays(req_id, d):
+                self.swapatt_runtime.set_overlay(
+                    SlotOverlay(
+                        request_slot=round_identity.request_slot,
+                        request_generation=round_identity.request_generation,
+                        round_id=round_identity.round_id,
+                        cache_group=cache_group,
+                        layer_name=layer_name,
+                        absolute_position=pos,
+                        physical_slot=slot,
+                        state=OverlayState.RESERVED,
+                    )
+                )
+            # The round continues as a one-row direct target (d = 0).
+            self.swapatt_runtime.set_proposal_length(req_id, 0)
+            self.swapatt_runtime.increment_counter("budget_discards", 1)
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
@@ -1711,9 +1930,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Last rank: sample tokens
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+        swapatt_active = (
+            self.swapatt_runtime is not None
+            and self.speculative_config is not None
+            and self.speculative_config.use_swapatt_self()
         )
+        if swapatt_active:
+            # Reordered swapatt-only branch (2026-08-03 spec Section 18):
+            # sampling is the branch's step 1, followed by plan building,
+            # target postprocess, the physical commit, C-owned round
+            # release and finally propose. The common sample/postprocess/
+            # propose sequence below is skipped for this path; the branch
+            # returns the fresh sampler output for the common output
+            # construction.
+            sampler_output, num_sampled, num_rejected = self._run_swapatt_target_commit(
+                input_batch,
+                None,
+                None,
+                None,
+                slot_mappings_by_layer[self.swapatt_runtime.active_layer_names[0]],
+                hidden_states,
+                grammar_output,
+                attn_metadata,
+                slot_mappings_by_layer,
+                aux_hidden_states,
+            )
+        else:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -1762,56 +2007,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
-        # Postprocess results and update request states.
-        # NOTE: This is intentionally done after creating the AsyncOutput,
-        # ensuring that `copy_event` is recorded before calling postprocess.
-        # This sequencing may slightly reduce latency as async D2H copy does not
-        # need to wait for the postprocess to finish.
-        self.postprocess_sampled(
-            input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
-            num_sampled,
-            num_rejected,
-            input_batch.query_start_loc,
-        )
-
-        if self.speculator is not None:
-            assert self.sampler is not None
-            # Let the target override the hidden state fed to the drafter
-            # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
-            # target returns a persistent buffer sized at max_num_batched_tokens;
-            # slice to the active token count that propose() expects.
-            spec_hidden_states = hidden_states
-            if hasattr(self.model, "get_mtp_target_hidden_states"):
-                pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
-                spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
-            if isinstance(self.speculator, SwapAttentionSelfSpeculator):
-                assert self.speculator.draft_token_lengths[
-                    : input_batch.num_reqs
-                ].max() <= (self.num_speculative_steps)
-            draft_tokens = self.speculator.propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings_by_layer,
-                spec_hidden_states,
-                aux_hidden_states,
+        if not swapatt_active:
+            # Postprocess results and update request states.
+            # NOTE: This is intentionally done after creating the AsyncOutput,
+            # ensuring that `copy_event` is recorded before calling postprocess.
+            # This sequencing may slightly reduce latency as async D2H copy does not
+            # need to wait for the postprocess to finish.
+            self.postprocess_sampled(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
                 num_sampled,
                 num_rejected,
-                self.req_states.last_sampled_tokens,
-                self.req_states.next_prefill_tokens,
-                self.sampler.sampling_states.temperature.gpu,
-                self.sampler.sampling_states.seeds.gpu,
-                mm_inputs=mm_inputs,
+                input_batch.query_start_loc,
             )
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            # Ragged length sidecar: only the first d entries per request
-            # publish. Only speculators that expose per-request lengths
-            # (swapatt_self, Task 7) update it; other speculators keep the
-            # full K initialized in RequestState.add_request.
-            if hasattr(self.speculator, "draft_token_lengths"):
-                self.req_states.draft_token_lengths[input_batch.idx_mapping_np] = (
-                    self.speculator.draft_token_lengths[: input_batch.num_reqs]
+
+            if self.speculator is not None:
+                assert self.sampler is not None
+                # Let the target override the hidden state fed to the drafter
+                # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
+                # target returns a persistent buffer sized at max_num_batched_tokens;
+                # slice to the active token count that propose() expects.
+                spec_hidden_states = hidden_states
+                if hasattr(self.model, "get_mtp_target_hidden_states"):
+                    pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
+                    spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+                if isinstance(self.speculator, SwapAttentionSelfSpeculator):
+                    assert self.speculator.draft_token_lengths[
+                        : input_batch.num_reqs
+                    ].max() <= (self.num_speculative_steps)
+                draft_tokens = self.speculator.propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    spec_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    self.req_states.last_sampled_tokens,
+                    self.req_states.next_prefill_tokens,
+                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                    mm_inputs=mm_inputs,
                 )
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+                # Ragged length sidecar: only the first d entries per request
+                # publish. Only speculators that expose per-request lengths
+                # (swapatt_self, Task 7) update it; other speculators keep the
+                # full K initialized in RequestState.add_request.
+                if hasattr(self.speculator, "draft_token_lengths"):
+                    self.req_states.draft_token_lengths[input_batch.idx_mapping_np] = (
+                        self.speculator.draft_token_lengths[: input_batch.num_reqs]
+                    )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

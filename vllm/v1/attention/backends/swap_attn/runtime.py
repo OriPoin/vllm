@@ -136,6 +136,9 @@ class SwapAttentionRuntimeCounters:
     direct_target_tails: int = 0
     promotion_interruptions: int = 0
     max_k_completions: int = 0
+    draft_tokens_proposed: int = 0
+    draft_tokens_accepted: int = 0
+    draft_tokens_rejected: int = 0
 
 
 @dataclass
@@ -1640,6 +1643,9 @@ class SwapAttentionRuntime:
             "direct_target_tails",
             "promotion_interruptions",
             "max_k_completions",
+            "draft_tokens_proposed",
+            "draft_tokens_accepted",
+            "draft_tokens_rejected",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
