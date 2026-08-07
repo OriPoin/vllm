@@ -995,6 +995,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.swapatt_runtime.remove_request(
                     req_id, preempted=req_id in preempted_req_ids
                 )
+            if isinstance(
+                getattr(self, "speculator", None), SwapAttentionSelfSpeculator
+            ):
+                self.speculator.drop_request(req_id)
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
@@ -1261,10 +1265,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
-        max_seq_len_np = None
-        if self.use_pp:
-            # max_seq_len is only consumed by the PP `compute_need_sampled_mask`
-            max_seq_len_np = self.req_states.max_seq_len[idx_mapping_np]
+        # Proposer eligibility honors each request's prompt_len + max_tokens
+        # (also consumed by the PP `compute_need_sampled_mask`).
+        max_seq_len_np = self.req_states.max_seq_len[idx_mapping_np]
 
         prompt_lens = None
         if self.model_config.rswa_window is not None:
@@ -1514,6 +1517,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
+        # Reuse each proposal round for the target forward, or open a direct
+        # d=0 round for a scheduled decode request with no proposal. The frozen
+        # rounds travel through the forward context for the target impl.
+        if self.speculative_config is not None and isinstance(
+            self.speculator, SwapAttentionSelfSpeculator
+        ):
+            self._swapatt_rounds = self.speculator.prepare_target_rounds(input_batch)
+        else:
+            self._swapatt_rounds = {}
         if self.supports_mm_inputs and self.is_first_pp_rank:
             # Run MM encoder (if needed) and get multimodal embeddings.
             # Only first PP rank prepares multimodal embeddings.
@@ -1601,6 +1613,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 swapatt_kwargs = {
                     "swapatt": batch_ctx,
                     "swapatt_mode": "target",
+                    "swapatt_rounds": self._swapatt_rounds,
                 }
 
             with set_forward_context(
@@ -1768,6 +1781,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if hasattr(self.model, "get_mtp_target_hidden_states"):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
                 spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+            if isinstance(self.speculator, SwapAttentionSelfSpeculator):
+                assert self.speculator.draft_token_lengths[
+                    : input_batch.num_reqs
+                ].max() <= (self.num_speculative_steps)
             draft_tokens = self.speculator.propose(
                 input_batch,
                 attn_metadata,

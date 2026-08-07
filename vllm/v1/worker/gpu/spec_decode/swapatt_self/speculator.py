@@ -6,13 +6,119 @@ Implements the 2026-08-03 async draft-interruption design, Subproject C.
 This file is expanded across Tasks 4 and 7 of the C plan.
 """
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 
 from vllm.config import VllmConfig
+from vllm.forward_context import set_forward_context
+from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backends.swap_attn.runtime import (
+    SwapAttentionBatchContext,
+)
+from vllm.v1.attention.backends.swap_attn.transaction import (
+    OverlayState,
+    SlotOverlay,
+    SpecRound,
+)
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.worker.gpu.attn_utils import (
+    build_attn_metadata,
+    build_slot_mappings_by_layer,
+    init_attn_backend,
+)
+from vllm.v1.worker.gpu.buffer_utils import _load_ptr
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+from vllm.v1.worker.gpu.spec_decode.swapatt_self.trigger import (
+    resolve_token_boundary,
+)
+
+
+@dataclass(frozen=True)
+class _PackedDraft:
+    """Packed active-set arrays for one draft step (spec Section 10.2)."""
+
+    indices: np.ndarray
+    req_ids: list[str]
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    attn_metadata: dict[str, Any]
+    slot_mapping_by_layer: dict[str, torch.Tensor]
+    request_state_index: torch.Tensor
+    query_start_loc_np: np.ndarray
+    num_scheduled: np.ndarray
+    num_computed: np.ndarray
+    prefill_lens: np.ndarray
+    is_prefilling: np.ndarray
+    num_tokens: int
+
+
+@triton.jit
+def _fill_lookahead_slots_kernel(
+    idx_mapping,  # [num_reqs] int32: batch -> request-state index
+    block_table_ptrs,  # [num_groups] uint64
+    block_table_strides,  # [num_groups] int64
+    block_sizes,  # [num_groups] int32
+    num_blocks_ptr,  # [num_groups, max_num_reqs] int32
+    num_blocks_stride,
+    positions,  # [num_reqs] int64: draft start p per batch
+    out,  # [num_groups, max_num_reqs, K+1] int64
+    out_group_stride,
+    out_req_stride,
+    K1: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    group_id = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    req_state = tl.load(idx_mapping + batch_idx)
+    p = tl.load(positions + batch_idx)
+    stride = tl.load(block_table_strides + group_id)
+    block_size = tl.load(block_sizes + group_id)
+    num_blocks = tl.load(num_blocks_ptr + group_id * num_blocks_stride + req_state)
+    src_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
+    row_ptr = src_ptr + req_state * stride
+    out_ptr = out + group_id * out_group_stride + batch_idx * out_req_stride
+    for i in range(0, K1, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        mask = offset < K1
+        pos = p + offset
+        block_indices = pos // block_size
+        block_offsets = pos % block_size
+        valid = mask & (block_indices >= 0) & (block_indices < num_blocks)
+        block_numbers = tl.load(row_ptr + block_indices, mask=valid, other=0)
+        slots = block_numbers * block_size + block_offsets
+        slots = tl.where(valid, slots, PAD_ID)
+        tl.store(out_ptr + offset, slots, mask=mask)
+
+
+@triton.jit
+def _fill_trigger_boundary_kernel(
+    packed_req_state,  # [num_packed] int64
+    trigger_ptrs,  # [NUM_LAYERS, MAX_REQS] uint64
+    score_status_ptrs,  # [NUM_LAYERS, MAX_REQS] uint64
+    selection_status_ptrs,  # [NUM_LAYERS, MAX_REQS] uint64
+    results,  # [MAX_REQS, 2] int64
+    results_stride,
+    NUM_LAYERS: tl.constexpr,
+    MAX_REQS: tl.constexpr,
+):
+    j = tl.program_id(0)
+    req_state = tl.load(packed_req_state + j)
+    trigger = tl.full((), 0, tl.int64)
+    status = tl.full((), 0, tl.int64)
+    for li in range(NUM_LAYERS):
+        base = li * MAX_REQS + req_state
+        trigger |= tl.load(_load_ptr(trigger_ptrs + base, tl.int64))
+        score = tl.load(_load_ptr(score_status_ptrs + base, tl.int32))
+        selection = tl.load(_load_ptr(selection_status_ptrs + base, tl.int32))
+        status |= score.to(tl.int64) | selection.to(tl.int64)
+    row = j.to(tl.int64) * results_stride
+    tl.store(results + row, trigger)
+    tl.store(results + row + 1, status)
 
 
 class SwapAttentionSelfSpeculator(BaseSpeculator):
@@ -31,6 +137,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         assert self.speculative_config.use_swapatt_self()
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        self.max_model_len = vllm_config.model_config.max_model_len
         self._model: torch.nn.Module | None = None
         self._bound_execution = False
         k = self.num_speculative_steps
@@ -46,6 +153,22 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_ids = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._request_generations = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._first_trigger_step = np.zeros(self.max_num_reqs, dtype=np.int32)
+        # Per-request round and draft metadata (C-owned).
+        self._rounds: dict[str, SpecRound] = {}
+        self._round_draft_start: dict[str, int] = {}
+        self._round_batch_index: dict[str, int] = {}
+        self._round_request_state_index: dict[str, int] = {}
+        self._round_proposal_length: dict[str, int] = {}
+        self._draft_slot_by_layer_position: dict[
+            str, dict[tuple[str, int], tuple[int, int]]
+        ] = {}
+        self._next_input_position: dict[str, int] = {}
+        self._last_sampled: torch.Tensor | None = None
+        # Built lazily at the first token boundary (workspaces exist only
+        # after the runtime pool is initialized, which follows binding).
+        self._trigger_ptr_tables: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
         # No parameter or KV storage is ever owned by the speculator.
         self._owned_parameters: list[torch.Tensor] = []
         self._kv_allocator_calls = 0
@@ -76,6 +199,55 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self.kv_cache_config = kv_cache_config
         self.swapatt_runtime = swapatt_runtime
         self._bound_execution = True
+        self._bind_layer_cache_groups(kv_cache_config, swapatt_runtime)
+        self.attn_groups, _, _ = init_attn_backend(
+            kv_cache_config, self.vllm_config, self.device
+        )
+        k = self.num_speculative_steps
+        num_groups = len(kv_cache_config.kv_cache_groups)
+        # Non-KV scheduler-owned lookahead slot grid for positions p..p+K.
+        self._lookahead_slots_gpu = torch.zeros(
+            (num_groups, self.max_num_reqs, k + 1),
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._lookahead_slots_host = torch.zeros(
+            (num_groups, self.max_num_reqs, k + 1),
+            dtype=torch.int64,
+            pin_memory=True,
+        )
+        self._lookahead_positions = torch.zeros(
+            self.max_num_reqs, dtype=torch.int64, device=self.device
+        )
+        self._lookahead_sync_event = torch.cuda.Event()
+
+    def _bind_layer_cache_groups(
+        self, kv_cache_config: object, swapatt_runtime: object
+    ) -> None:
+        """Map every active layer to its unique kv cache group (one group)."""
+        active = set(swapatt_runtime.active_layer_names)
+        mapping: dict[str, int] = {}
+        for group_index, group in enumerate(kv_cache_config.kv_cache_groups):
+            for layer_name in group.layer_names:
+                if layer_name in active:
+                    if layer_name in mapping:
+                        raise RuntimeError(
+                            f"swapatt_self active layer {layer_name} appears in "
+                            "multiple kv cache groups"
+                        )
+                    mapping[layer_name] = group_index
+        missing = active - set(mapping)
+        if missing:
+            raise RuntimeError(
+                "swapatt_self active layers missing from kv cache groups: "
+                f"{sorted(missing)}"
+            )
+        shared_groups = {mapping[name] for name in mapping}
+        if len(shared_groups) != 1:
+            raise RuntimeError(
+                "swapatt_self active layers must share one kv cache group"
+            )
+        self.swapatt_layer_to_cache_group = mapping
 
     def _assert_no_kv_allocation(self) -> None:
         assert self._kv_allocator_calls == 0, (
@@ -104,5 +276,519 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
     def capture(self, attn_states: Any) -> None:
         raise RuntimeError("swapatt_self does not support CUDA graph capture")
 
-    def propose(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        raise NotImplementedError("propose is implemented in Task 7")
+    def prepare_target_rounds(self, input_batch: InputBatch) -> dict[str, SpecRound]:
+        """Reuse proposal rounds; open d=0 rounds only for direct targets."""
+        target_rounds: dict[str, SpecRound] = {}
+        for i, req_id in enumerate(input_batch.req_ids):
+            if bool(input_batch.is_prefilling_np[i]):
+                continue
+            round_identity = self._rounds.get(req_id)
+            if round_identity is None:
+                snapshot = self.swapatt_runtime.request_snapshot(req_id)
+                round_identity = self.swapatt_runtime.freeze_round(
+                    int(snapshot["request_slot"]),
+                    int(snapshot["request_generation"]),
+                    req_id,
+                )
+                self._rounds[req_id] = round_identity
+                self.swapatt_runtime.set_proposal_length(req_id, 0)
+            target_rounds[req_id] = round_identity
+        return target_rounds
+
+    def _start_proposal_round(
+        self, req_id: str, batch_index: int, request_state_index: int, p: int
+    ) -> SpecRound:
+        """Freeze generation g after the preceding target commit, before draft."""
+        if req_id in self._rounds:
+            raise RuntimeError(f"live round already exists for {req_id}")
+        snapshot = self.swapatt_runtime.request_snapshot(req_id)
+        round_identity = self.swapatt_runtime.freeze_round(
+            int(snapshot["request_slot"]),
+            int(snapshot["request_generation"]),
+            req_id,
+        )
+        self._rounds[req_id] = round_identity
+        self._round_draft_start[req_id] = p
+        self._round_batch_index[req_id] = batch_index
+        self._round_request_state_index[req_id] = request_state_index
+        self._draft_slot_by_layer_position[req_id] = {}
+        self.swapatt_runtime.prepare_draft_trigger_round(round_identity, req_id)
+        return round_identity
+
+    def complete_round(
+        self,
+        req_id: str,
+        round_identity: SpecRound,
+        next_input_position: int | None = None,
+    ) -> None:
+        """Drop only the committed/aborted identity and save the next draft p."""
+        if self._rounds.get(req_id) != round_identity:
+            raise RuntimeError(f"round identity mismatch for {req_id}")
+        del self._rounds[req_id]
+        self._round_draft_start.pop(req_id, None)
+        self._round_batch_index.pop(req_id, None)
+        self._round_request_state_index.pop(req_id, None)
+        self._round_proposal_length.pop(req_id, None)
+        self._draft_slot_by_layer_position.pop(req_id, None)
+        if next_input_position is not None:
+            self._next_input_position[req_id] = next_input_position
+
+    def seed_next_input_position(self, req_id: str, position: int) -> None:
+        """Seed p after a final-prefill postprocess that had no B2 target round."""
+        if req_id in self._rounds or position < 0:
+            raise RuntimeError(f"cannot seed next input position for {req_id}")
+        self._next_input_position[req_id] = position
+
+    def frozen_round(self, req_id: str) -> SpecRound:
+        """C-owned accessor: the frozen SpecRound of the current round."""
+        return self._rounds[req_id]
+
+    def drop_request(self, req_id: str) -> None:
+        """Clear all C-owned round/start/slot/next-position metadata.
+
+        B2 ``remove_request`` must have aborted any live runtime round first.
+        """
+        self._rounds.pop(req_id, None)
+        self._round_draft_start.pop(req_id, None)
+        self._round_batch_index.pop(req_id, None)
+        self._round_request_state_index.pop(req_id, None)
+        self._round_proposal_length.pop(req_id, None)
+        self._draft_slot_by_layer_position.pop(req_id, None)
+        self._next_input_position.pop(req_id, None)
+
+    def _prepare_lookahead_slots(
+        self, input_batch: InputBatch, p_by_batch: np.ndarray
+    ) -> None:
+        """Resolve every position p..p+K to a scheduler-owned slot on GPU.
+
+        Writes ``PAD_SLOT_ID`` for unallocated block indices, copies the fixed
+        prefix to pinned host memory, and synchronizes once.
+        """
+        num_reqs = len(p_by_batch)
+        self._lookahead_positions[:num_reqs].copy_(
+            torch.from_numpy(p_by_batch.astype(np.int64))
+        )
+        num_groups = self._lookahead_slots_gpu.shape[0]
+        _fill_lookahead_slots_kernel[(num_groups, num_reqs)](
+            input_batch.idx_mapping,
+            self.block_tables.block_table_ptrs,
+            self.block_tables.block_table_strides,
+            self.block_tables.block_sizes_tensor,
+            self.block_tables.num_blocks.gpu,
+            self.block_tables.num_blocks.gpu.stride(0),
+            self._lookahead_positions,
+            self._lookahead_slots_gpu,
+            self._lookahead_slots_gpu.stride(0),
+            self._lookahead_slots_gpu.stride(1),
+            K1=self.num_speculative_steps + 1,
+            PAD_ID=PAD_SLOT_ID,
+            TRITON_BLOCK_SIZE=1024,  # type: ignore
+        )
+        self._lookahead_slots_host[:, :num_reqs, :].copy_(
+            self._lookahead_slots_gpu[:, :num_reqs, :]
+        )
+        self._lookahead_sync_event.record()
+        self._lookahead_sync_event.synchronize()
+
+    def _slot_for_position(
+        self, req_id: str, cache_group: int, position: int
+    ) -> int | None:
+        """Read one slot from the precomputed pinned p..p+K grid."""
+        offset = position - self._round_draft_start[req_id]
+        if not 0 <= offset <= self.num_speculative_steps:
+            return None
+        slot = int(
+            self._lookahead_slots_host[
+                cache_group, self._round_batch_index[req_id], offset
+            ]
+        )
+        return None if slot == PAD_SLOT_ID else slot
+
+    def _request_can_draft(
+        self, req_id: str, batch_index: int, p: int, request_max_seq_len: int
+    ) -> bool:
+        """Require every active-layer mapping for p..p+K and output headroom."""
+        k = self.num_speculative_steps
+        if p + k >= min(self.max_model_len, request_max_seq_len):
+            return False
+        for layer_name, group in self.swapatt_layer_to_cache_group.items():
+            for offset in range(k + 1):
+                if (
+                    self._lookahead_slots_host[group, batch_index, offset]
+                    == PAD_SLOT_ID
+                ):
+                    return False
+        return True
+
+    def _pack_active(self, input_batch: InputBatch, active: np.ndarray, step: int):
+        """Pack the active requests for one shared-model draft forward."""
+        indices = np.flatnonzero(active)
+        num_packed = len(indices)
+        if num_packed == 0:
+            return None
+        req_ids = [input_batch.req_ids[i] for i in indices]
+        device = self.device
+        batch_gpu = torch.from_numpy(indices).to(device)
+        assert self._last_sampled is not None
+        request_state_index = torch.tensor(
+            [self._round_request_state_index[req_id] for req_id in req_ids],
+            dtype=torch.int64,
+            device=device,
+        )
+        last_positions = torch.tensor(
+            [self._round_draft_start[req_id] + step - 1 for req_id in req_ids],
+            dtype=torch.int64,
+            device=device,
+        )
+        if step == 1:
+            input_ids = self._last_sampled[request_state_index].unsqueeze(1)
+        else:
+            prior = self.draft_tokens[batch_gpu, : step - 1]
+            input_ids = torch.cat(
+                [self._last_sampled[request_state_index].unsqueeze(1), prior],
+                dim=1,
+            )
+        row_offsets = torch.arange(step, dtype=torch.int64, device=device).unsqueeze(0)
+        positions = last_positions.unsqueeze(1) - (step - 1) + row_offsets
+        input_ids = input_ids.reshape(-1)
+        positions = positions.reshape(-1)
+        num_tokens = num_packed * step
+        lookahead = self._lookahead_slots_gpu  # [groups, max_num_reqs, K+1]
+        slot_rows = [
+            lookahead[g][batch_gpu, :step].reshape(-1)
+            for g in range(lookahead.shape[0])
+        ]
+        slot_mappings = torch.stack(slot_rows)
+        slot_mapping_by_layer = build_slot_mappings_by_layer(
+            slot_mappings, self.kv_cache_config
+        )
+        block_tables = self.block_tables.gather_block_tables(
+            request_state_index.to(torch.int32), num_packed
+        )
+        seq_lens = (last_positions + 1).to(torch.int32)
+        query_start_loc_gpu = (
+            torch.arange(num_packed + 1, dtype=torch.int32, device=device) * step
+        )
+        query_start_loc_cpu = np.arange(num_packed + 1, dtype=np.int32) * step
+        attn_metadata = build_attn_metadata(
+            attn_groups=self.attn_groups,
+            num_reqs=num_packed,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=query_start_loc_gpu,
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=step,
+            seq_lens=seq_lens,
+            max_seq_len=self.max_model_len,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=self.kv_cache_config,
+            causal=True,
+        )
+        return _PackedDraft(
+            indices=indices,
+            req_ids=req_ids,
+            input_ids=input_ids,
+            positions=positions,
+            attn_metadata=attn_metadata,
+            slot_mapping_by_layer=slot_mapping_by_layer,
+            request_state_index=request_state_index,
+            query_start_loc_np=query_start_loc_cpu,
+            num_scheduled=np.full(num_packed, step, dtype=np.int32),
+            num_computed=np.zeros(num_packed, dtype=np.int32),
+            prefill_lens=np.zeros(num_packed, dtype=np.int32),
+            is_prefilling=np.zeros(num_packed, dtype=bool),
+            num_tokens=num_tokens,
+        )
+
+    def _run_one_draft_step(self, packed: _PackedDraft, step: int) -> torch.Tensor:
+        """Run one shared-model draft forward and sample greedily."""
+        batch_ctx = SwapAttentionBatchContext(
+            req_ids=tuple(packed.req_ids),
+            query_start_loc_np=packed.query_start_loc_np,
+            num_scheduled_tokens=packed.num_scheduled,
+            num_computed_tokens=packed.num_computed,
+            prefill_lens=packed.prefill_lens,
+            is_prefilling=packed.is_prefilling,
+            runtime=self.swapatt_runtime,
+        )
+        with set_forward_context(
+            packed.attn_metadata,
+            self.vllm_config,
+            num_tokens=packed.num_tokens,
+            slot_mapping=packed.slot_mapping_by_layer,
+            additional_kwargs={"swapatt": batch_ctx, "swapatt_mode": "draft"},
+        ):
+            hidden_states = self.model(
+                input_ids=packed.input_ids, positions=packed.positions
+            )
+        last_rows = hidden_states.reshape(
+            len(packed.req_ids), step, hidden_states.shape[-1]
+        )[:, -1]
+        logits = self.model.compute_logits(last_rows)
+        return logits.argmax(dim=-1)
+
+    def _build_trigger_ptr_tables(self) -> None:
+        """Cache per-(layer, request) data pointers for the boundary kernel."""
+        workspaces = self.swapatt_runtime._draft_trigger_workspaces
+        if not workspaces:
+            raise RuntimeError(
+                "swapatt_self draft trigger workspaces require l3_backend=gpu_async"
+            )
+        device = self.device
+
+        def make_pointer_table(getter):
+            rows = [
+                torch.tensor(
+                    [getter(workspace) for workspace in layer_workspaces],
+                    dtype=torch.uint64,
+                    device=device,
+                )
+                for layer_workspaces in workspaces
+            ]
+            return torch.stack(rows)
+
+        self._trigger_ptr_tables = (
+            make_pointer_table(lambda w: w.trigger.data_ptr()),
+            make_pointer_table(lambda w: w.score_status.data_ptr()),
+            make_pointer_table(lambda w: w.selection_status.data_ptr()),
+        )
+
+    def _token_boundary_bits(self, packed: _PackedDraft) -> np.ndarray:
+        """OR-reduce layer trigger/status bits and copy the packed prefix D2H."""
+        results_gpu = self.swapatt_runtime._trigger_request_results_gpu
+        results_pinned = self.swapatt_runtime._trigger_request_results_pinned
+        boundary_event = self.swapatt_runtime._trigger_boundary_event
+        if results_gpu is None or results_pinned is None or boundary_event is None:
+            raise RuntimeError("swapatt_self trigger boundary requires gpu_async")
+        if self._trigger_ptr_tables is None:
+            self._build_trigger_ptr_tables()
+        trigger_ptrs, score_status_ptrs, selection_status_ptrs = (
+            self._trigger_ptr_tables
+        )
+        num_packed = len(packed.req_ids)
+        _fill_trigger_boundary_kernel[(num_packed,)](
+            packed.request_state_index,
+            trigger_ptrs,
+            score_status_ptrs,
+            selection_status_ptrs,
+            results_gpu,
+            results_gpu.stride(0),
+            NUM_LAYERS=len(self.swapatt_layer_to_cache_group),
+            MAX_REQS=self.max_num_reqs,
+        )
+        copied_view = results_pinned[:num_packed]
+        copied_view.copy_(results_gpu[:num_packed])
+        self._record_trigger_status_copy(copied_view)
+        boundary_event.record()
+        boundary_event.synchronize()
+        status = copied_view[:, 1].numpy()
+        bad = np.flatnonzero(status)
+        if bad.size:
+            for j in bad:
+                req_id = packed.req_ids[int(j)]
+                round_identity = self._rounds.pop(req_id)
+                self.swapatt_runtime.abort_round(round_identity, "trigger_status")
+            raise RuntimeError(
+                f"swapatt_self draft trigger status nonzero for {bad.tolist()}"
+            )
+        return copied_view[:, 0].numpy()
+
+    def _record_trigger_status_copy(self, copied_view: torch.Tensor) -> None:
+        if copied_view.dtype != torch.int64 or copied_view.ndim != 2:
+            raise RuntimeError("invalid trigger/status D2H view")
+        if copied_view.shape[1] != 2 or not copied_view.is_contiguous():
+            raise RuntimeError("invalid trigger/status D2H layout")
+        self.swapatt_runtime.increment_counter(
+            "draft_trigger_status_d2h_bytes",
+            copied_view.numel() * copied_view.element_size(),
+        )
+
+    def _compact_active(self, active: np.ndarray, bits: np.ndarray) -> np.ndarray:
+        """Remove requests whose trigger bit is set; keep all others.
+
+        ``bits`` covers either the packed active set (propose loop) or the
+        full request space (model-free tests); both are in active-set order.
+        """
+        out = active.copy()
+        packed = np.flatnonzero(active)
+        if bits.shape[0] == active.shape[0]:
+            out[packed[bits[packed] != 0]] = False
+        else:
+            out[packed[bits != 0]] = False
+        return out
+
+    def _record_interruption_evidence(self) -> None:
+        self.swapatt_runtime.increment_counter(
+            "promotion_interruptions",
+            int(np.count_nonzero(self._first_trigger_step)),
+        )
+        self.swapatt_runtime.increment_counter(
+            "max_k_completions",
+            int(np.count_nonzero(self._proposal_lengths == self.num_speculative_steps)),
+        )
+
+    def _abort_active_rounds(self, active: np.ndarray, reason: str) -> None:
+        for req_id in list(self._rounds):
+            round_identity = self._rounds.pop(req_id)
+            self.swapatt_runtime.abort_round(round_identity, reason)
+            self._round_draft_start.pop(req_id, None)
+            self._round_batch_index.pop(req_id, None)
+            self._round_request_state_index.pop(req_id, None)
+            self._round_proposal_length.pop(req_id, None)
+            self._draft_slot_by_layer_position.pop(req_id, None)
+
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        num_tokens_across_dp: torch.Tensor | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+    ) -> torch.Tensor:
+        """Run the ragged same-model greedy proposal for one round.
+
+        The preceding target rounds were committed and removed before this call.
+        Eligible requests freeze a new generation-g round here, then run up to K
+        draft-mode forwards on the shrinking active set. Request-local
+        interruption: VERIFY_PROMOTION stops the request after its complete
+        current token forward and retains the triggering proposal token;
+        VERIFY_LIMIT stops at step K. Returns the preallocated
+        [max_num_reqs, K] token buffer and fills the draft_token_lengths
+        sidecar. Only the first d entries publish DRAFT overlays; suffix
+        positions stay RESERVED (spec Section 10.3).
+        """
+        self._assert_no_kv_allocation()
+        assert self._bound_execution, "bind_execution_state must be called first"
+        self.draft_token_lengths.fill(0)
+        self._proposal_lengths.fill(0)
+        self._first_trigger_step.fill(0)
+        self._last_sampled = last_sampled
+
+        req_ids = input_batch.req_ids
+        num_reqs = len(req_ids)
+        if num_reqs == 0 or dummy_run:
+            return self.draft_tokens
+
+        active = np.zeros(num_reqs, dtype=np.bool_)
+        p_by_batch = np.full(num_reqs, -1, dtype=np.int64)
+        for i, req_id in enumerate(req_ids):
+            if req_id in self._next_input_position:
+                p_by_batch[i] = self._next_input_position[req_id]
+        self._prepare_lookahead_slots(input_batch, p_by_batch)
+        for i, req_id in enumerate(req_ids):
+            p = self._next_input_position.pop(req_id, None)
+            if p is None:
+                continue  # non-final prefill or a request removed during postprocess
+            request_state_index = int(input_batch.idx_mapping_np[i])
+            if not self._request_can_draft(
+                req_id, i, p, int(input_batch.max_seq_len_np[i])
+            ):
+                self.swapatt_runtime.increment_counter("direct_target_tails", 1)
+                continue
+            self._start_proposal_round(req_id, i, request_state_index, p)
+            active[i] = True
+        self._active_mask[:num_reqs] = active
+        if not np.any(active):
+            return self.draft_tokens
+
+        for step in range(1, self.num_speculative_steps + 1):
+            if not np.any(active):
+                break
+            packed = self._pack_active(input_batch, active, step)
+            if packed is None:
+                # Eligibility validated every p..p+K slot before freezing. A
+                # missing mapping now is an identity/owner violation, not a tail.
+                self._abort_active_rounds(active, "draft_slot_mapping_changed")
+                raise RuntimeError("swapatt_self draft slot mapping changed")
+            # Publish the DRAFT overlay for this step's draft input position
+            # p+step-1 (B2 P7 set_overlay; RESERVED -> DRAFT).
+            for j, idx in enumerate(packed.indices):
+                req_id = packed.req_ids[j]
+                round_identity = self._rounds[req_id]
+                position = self._round_draft_start[req_id] + step - 1
+                for (
+                    layer_name,
+                    cache_group,
+                ) in self.swapatt_layer_to_cache_group.items():
+                    physical_slot = self._slot_for_position(
+                        req_id, cache_group, position
+                    )
+                    if physical_slot is None:
+                        self._abort_active_rounds(active, "draft_slot_mapping_changed")
+                        raise RuntimeError("swapatt_self draft slot missing")
+                    self.swapatt_runtime.set_overlay(
+                        SlotOverlay(
+                            request_slot=round_identity.request_slot,
+                            request_generation=round_identity.request_generation,
+                            round_id=round_identity.round_id,
+                            cache_group=cache_group,
+                            layer_name=layer_name,
+                            absolute_position=position,
+                            physical_slot=physical_slot,
+                            state=OverlayState.DRAFT,
+                        )
+                    )
+                    self._draft_slot_by_layer_position[req_id][
+                        (layer_name, position)
+                    ] = (cache_group, physical_slot)
+            tokens = self._run_one_draft_step(packed, step)
+            self.draft_tokens[packed.indices, step - 1] = tokens
+
+            # Token boundary: OR-reduce layer trigger bits per request, copy the
+            # bounded bitset D2H, synchronize, then resolve the state machine.
+            bits = self._token_boundary_bits(packed)
+            lengths, first_triggers = resolve_token_boundary(
+                packed.req_ids, bits, self.num_speculative_steps, step
+            )
+            for j, idx in enumerate(packed.indices):
+                if lengths[j]:
+                    self._proposal_lengths[idx] = lengths[j]
+                    self._first_trigger_step[idx] = first_triggers[j]
+                    self._round_proposal_length[packed.req_ids[j]] = int(lengths[j])
+                    # Ragged length before target scheduling (B2 P7).
+                    self.swapatt_runtime.set_proposal_length(
+                        packed.req_ids[j], int(lengths[j])
+                    )
+            active = self._compact_active(active, bits)
+
+        # Publish per-request lengths; inactive suffix slots stay RESERVED.
+        self.draft_token_lengths[:num_reqs] = self._proposal_lengths[:num_reqs]
+        self._record_interruption_evidence()
+        return self.draft_tokens
+
+    def _stub_proposal_token(self, req_index: int, step: int) -> int:
+        return step * 1000 + req_index
+
+    def _run_propose_steps(self, num_reqs: int, k: int):
+        """Test hook: drives the per-step loop with scripted trigger bits."""
+        lengths = np.zeros(num_reqs, dtype=np.int32)
+        active = np.ones(num_reqs, dtype=np.bool_)
+        for step in range(1, k + 1):
+            bits = np.asarray(
+                self._trigger_bits_per_step[step][:num_reqs], dtype=np.int64
+            )
+            packed_indices = np.flatnonzero(active)
+            packed_bits = bits[packed_indices]
+            for idx in packed_indices:
+                self.draft_tokens[idx, step - 1] = self._stub_proposal_token(
+                    int(idx), step
+                )
+            step_lengths, _ = resolve_token_boundary(
+                [f"req_{i}" for i in packed_indices], packed_bits, k, step
+            )
+            for packed_i, idx in enumerate(packed_indices):
+                if step_lengths[packed_i]:
+                    lengths[idx] = step_lengths[packed_i]
+                    active[idx] = False
+        return lengths, self.draft_tokens

@@ -132,6 +132,10 @@ class SwapAttentionRuntimeCounters:
     retention_score_calls: int = 0
     draft_attn_layer_calls: int = 0
     draft_l3_read_rows: int = 0
+    draft_trigger_status_d2h_bytes: int = 0
+    direct_target_tails: int = 0
+    promotion_interruptions: int = 0
+    max_k_completions: int = 0
 
 
 @dataclass
@@ -1632,6 +1636,10 @@ class SwapAttentionRuntime:
             "retention_score_calls",
             "draft_attn_layer_calls",
             "draft_l3_read_rows",
+            "draft_trigger_status_d2h_bytes",
+            "direct_target_tails",
+            "promotion_interruptions",
+            "max_k_completions",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -2175,7 +2183,7 @@ class SwapAttentionRuntime:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
             raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
-        slot, _gen = entry
+        slot, gen = entry
         phase = SwapAttentionPhase(int(self._phases[slot].item())).name
         live = self._live_round_by_slot.get(slot)
         snapshot: dict[str, object] = {
@@ -2185,6 +2193,8 @@ class SwapAttentionRuntime:
             "proposal_length": (
                 self._rounds[live].proposal_length if live is not None else 0
             ),
+            "request_slot": slot,
+            "request_generation": gen,
         }
         for name, li in self._layer_idx.items():
             l1_fill = (
