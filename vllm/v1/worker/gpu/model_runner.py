@@ -1519,9 +1519,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         inputs_embeds = None
         # Reuse each proposal round for the target forward, or open a direct
         # d=0 round for a scheduled decode request with no proposal. The frozen
-        # rounds travel through the forward context for the target impl.
-        if self.speculative_config is not None and isinstance(
-            self.speculator, SwapAttentionSelfSpeculator
+        # rounds travel through the forward context for the target impl. Never
+        # run for dummy/profile batches: their fake req_ids carry no runtime
+        # state (InputBatch.make_dummy builds non-prefill placeholder ids).
+        if (
+            not dummy_run
+            and self.speculative_config is not None
+            and isinstance(self.speculator, SwapAttentionSelfSpeculator)
         ):
             self._swapatt_rounds = self.speculator.prepare_target_rounds(input_batch)
         else:

@@ -407,12 +407,18 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
     def _request_can_draft(
         self, req_id: str, batch_index: int, p: int, request_max_seq_len: int
     ) -> bool:
-        """Require every active-layer mapping for p..p+K and output headroom."""
+        """Require every active-layer mapping for p..p+K-1 and output headroom.
+
+        The scheduler lookahead guarantees blocks only for the K draft input
+        positions p..p+K-1; the target-only slot at p+K is allocated by the
+        next scheduler step and covered by the target forward's slot mapping,
+        so it must not gate eligibility here (2026-08-03 spec Section 7).
+        """
         k = self.num_speculative_steps
         if p + k >= min(self.max_model_len, request_max_seq_len):
             return False
         for layer_name, group in self.swapatt_layer_to_cache_group.items():
-            for offset in range(k + 1):
+            for offset in range(k):
                 if (
                     self._lookahead_slots_host[group, batch_index, offset]
                     == PAD_SLOT_ID

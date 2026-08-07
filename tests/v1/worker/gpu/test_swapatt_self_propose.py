@@ -17,7 +17,17 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import (
+    AttentionConfig,
+    ModelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
+from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
+from vllm.v1.attention.backends.swap_attn.runtime import SwapAttentionRuntime
 from vllm.v1.attention.backends.swap_attn.transaction import SpecRound
+from vllm.v1.worker.gpu import model_runner as mrv2
+from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.swapatt_self.speculator import (
     SwapAttentionSelfSpeculator,
 )
@@ -184,3 +194,103 @@ def test_complete_round_removes_only_matching_identity():
         spec.complete_round("req_0", SpecRound(1, 4, 9))
     spec.complete_round("req_0", current)
     assert "req_0" not in spec._rounds
+
+
+def _make_profile_runner():
+    """Minimal GPUModelRunner exercising the dummy/profile execute_model path."""
+    speculative_config = SpeculativeConfig(
+        method="swapatt_self",
+        num_speculative_tokens=4,
+        draft_sample_method="greedy",
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model="facebook/opt-125m",
+            runner="generate",
+            tokenizer="facebook/opt-125m",
+            trust_remote_code=True,
+            dtype="float16",
+            seed=42,
+            max_model_len=2048,
+        ),
+        speculative_config=speculative_config,
+        attention_config=AttentionConfig(
+            swap_policy="full", swap_l3_backend="gpu_async"
+        ),
+    )
+    runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.dtype = torch.float16
+    runner.vllm_config = vllm_config
+    runner.speculative_config = vllm_config.speculative_config
+    runner.speculator = SwapAttentionSelfSpeculator(vllm_config, torch.device("cpu"))
+    runner.swapatt_runtime = SwapAttentionRuntime(
+        8, SwapAttentionConfig.from_vllm_config(vllm_config)
+    )
+    runner.speculator.swapatt_runtime = runner.swapatt_runtime
+    runner.input_buffers = InputBuffers(8, 16, torch.device("cpu"))
+    runner.cudagraph_manager = None
+    runner.dp_size = 1
+    runner.dp_rank = 0
+    runner.is_encoder_decoder = False
+    runner.lora_config = None
+    runner.kv_connector = mock.Mock()
+    runner.req_states = mock.Mock()
+    runner.model_state = types.SimpleNamespace(prepare_inputs=lambda *a, **k: {})
+    runner.supports_mm_inputs = False
+    runner.is_first_pp_rank = True
+    runner.eplb = mock.Mock()
+    runner.model_config = mock.Mock()
+    runner.is_last_pp_rank = True
+    runner.use_aux_hidden_state_outputs = False
+    runner.model = mock.Mock(return_value=torch.zeros(4, 4))
+    return runner
+
+
+def test_profile_dummy_run_skips_target_round_preparation():
+    # profile_run -> _dummy_run(is_profile=True) -> execute_model(dummy_run=True)
+    # feeds a dummy InputBatch whose fake req_ids carry no SwapAttention
+    # runtime state; target round preparation must not run for dummy runs.
+    runner = _make_profile_runner()
+    scheduler_output = types.SimpleNamespace(
+        num_scheduled_tokens={"_dummy_req_0": 4},
+        total_num_scheduled_tokens=4,
+        finished_req_ids=set(),
+    )
+    runner.execute_model(
+        scheduler_output,
+        dummy_run=True,
+        skip_attn_for_dummy_run=True,
+        is_profile=True,
+    )
+    assert runner._swapatt_rounds == {}
+
+
+def test_eligibility_requires_only_draft_positions():
+    # The scheduler lookahead guarantees blocks only for the K draft input
+    # positions p..p+K-1; the target-only slot at p+K may still be
+    # unallocated at propose time and must not gate eligibility.
+    spec = _make_speculator(4)
+    spec.max_model_len = 1024
+    spec.swapatt_layer_to_cache_group = {"L0": 0}
+    grid = np.full((1, 16, 5), -1, dtype=np.int64)
+    grid[0, 0, :4] = [400, 401, 402, 403]
+    spec._lookahead_slots_host = grid
+    assert spec._request_can_draft(
+        "req_0", batch_index=0, p=10, request_max_seq_len=100
+    )
+    grid[0, 0, 2] = -1
+    assert not spec._request_can_draft(
+        "req_0", batch_index=0, p=10, request_max_seq_len=100
+    )
+
+
+def test_eligibility_output_headroom():
+    spec = _make_speculator(4)
+    spec.max_model_len = 1024
+    spec.swapatt_layer_to_cache_group = {"L0": 0}
+    grid = np.zeros((1, 16, 5), dtype=np.int64)
+    spec._lookahead_slots_host = grid
+    assert spec._request_can_draft("req_0", 0, 10, 100)
+    assert not spec._request_can_draft("req_0", 0, 96, 100)
+    assert not spec._request_can_draft("req_0", 0, 10, 13)
