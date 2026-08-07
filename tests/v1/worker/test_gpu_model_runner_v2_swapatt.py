@@ -1499,6 +1499,14 @@ def test_discard_consumption_emits_evidence_and_resets_overlays(
     runner.swapatt_runtime.increment_counter.assert_any_call("budget_discards", 1)
 
 
+def _logprobs_that_appends(events, name):
+    def _wrapped(*args, **kwargs):
+        events.append(name)
+        return {}
+
+    return _wrapped
+
+
 def test_discard_consumption_tolerates_missing_round(runner_fixture):
     """PRIORITY preemption leaves ``discarded_spec_proposals`` entries for a
     request whose round was removed this step (Task 2 Minor 2). The consumer
@@ -1514,3 +1522,75 @@ def test_discard_consumption_tolerates_missing_round(runner_fixture):
     runner.swapatt_runtime.set_overlay.assert_not_called()
     runner.swapatt_runtime.set_proposal_length.assert_not_called()
     runner.swapatt_runtime.increment_counter.assert_not_called()
+
+
+def test_swapatt_prompt_logprobs_run_before_target_postprocess(runner_fixture):
+    """Reviewer finding C8-I1: the prompt-logprob kernel reads
+    ``req_states.num_computed_tokens.gpu`` live (prompt_logprob.py:167-176),
+    and the swapatt commit branch's ``postprocess_sampled`` advances it in
+    place. The swapatt-only path must therefore compute the prompt logprobs
+    against the pre-step count, before the target postprocess."""
+    runner = runner_fixture
+    events: list[str] = []
+    runner.postprocess_sampled = _postprocess_that_appends(events, "postprocess")
+    runner.swapatt_runtime.build_target_commit_plan = mock.Mock(
+        return_value=mock.MagicMock()
+    )
+    runner.prompt_logprobs_worker = mock.Mock()
+    runner.prompt_logprobs_worker.compute_prompt_logprobs = _logprobs_that_appends(
+        events, "logprobs"
+    )
+    runner.speculator.draft_token_lengths = np.zeros(8, dtype=np.int32)
+    runner.speculative_config = SimpleNamespace(
+        method="swapatt_self", use_swapatt_self=lambda: True
+    )
+    runner.pp_handler = None
+    runner.is_last_pp_rank = True
+    runner.num_speculative_steps = 0
+    runner.model = mock.Mock()
+    runner.eplb = mock.Mock()
+    runner.main_stream = torch.cuda.current_stream()
+    runner.output_copy_stream = torch.cuda.current_stream()
+    runner.kv_connector = mock.Mock()
+    runner.req_states = mock.MagicMock()
+    runner.swapatt_runtime.finish_step = mock.Mock(return_value=False)
+    runner.swapatt_runtime.snapshot_and_drain_counter_deltas = mock.Mock(
+        return_value=None
+    )
+    sampled = torch.zeros(8, 1, dtype=torch.int64, device="cuda")
+    num_sampled = torch.zeros(8, dtype=torch.int32, device="cuda")
+    num_rejected = torch.zeros(8, dtype=torch.int32, device="cuda")
+    runner.sample = mock.Mock(
+        return_value=(
+            SimpleNamespace(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_rejected=num_rejected,
+            ),
+            num_sampled,
+            num_rejected,
+        )
+    )
+    input_batch = SimpleNamespace(
+        req_ids=("req_0",),
+        query_start_loc=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        idx_mapping=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        idx_mapping_np=np.zeros(1, dtype=np.int32),
+        num_reqs=1,
+        num_tokens_after_padding=1,
+        is_prefilling_np=np.zeros(1, dtype=bool),
+        num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+        num_scheduled_tokens=np.ones(1, dtype=np.int32),
+        prefill_len_np=np.ones(1, dtype=np.int32),
+    )
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch,
+        attn_metadata={},
+        slot_mappings_by_layer={"layer_0": torch.zeros(1, dtype=torch.int64)},
+        hidden_states=torch.zeros(1, 16, 128, device="cuda"),
+        aux_hidden_states=None,
+        finished_req_ids=(),
+    )
+    runner.sample_tokens(grammar_output=None)
+    assert events == ["logprobs", "postprocess"]

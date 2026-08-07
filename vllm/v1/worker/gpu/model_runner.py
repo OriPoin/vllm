@@ -1936,6 +1936,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.speculative_config.use_swapatt_self()
         )
         if swapatt_active:
+            # SwapAttention: the prompt-logprob kernel reads
+            # num_computed_tokens.gpu live, and the commit branch's
+            # postprocess advances it in place, so compute the prompt
+            # logprobs against the pre-step count before the branch
+            # (reviewer finding C8-I1).
+            assert self.prompt_logprobs_worker is not None
+            prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
+                self.model.compute_logits,
+                hidden_states,
+                input_batch,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prompt_len.np,
+            )
             # Reordered swapatt-only branch (2026-08-03 spec Section 18):
             # sampling is the branch's step 1, followed by plan building,
             # target postprocess, the physical commit, C-owned round
@@ -1969,15 +1983,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch,
             )
 
-        assert self.prompt_logprobs_worker is not None
-        prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
-            self.model.compute_logits,
-            hidden_states,
-            input_batch,
-            self.req_states.all_token_ids.gpu,
-            self.req_states.num_computed_tokens.gpu,
-            self.req_states.prompt_len.np,
-        )
+        if not swapatt_active:
+            assert self.prompt_logprobs_worker is not None
+            prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
+                self.model.compute_logits,
+                hidden_states,
+                input_batch,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prompt_len.np,
+            )
 
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(
