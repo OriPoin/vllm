@@ -55,10 +55,10 @@ def test_async_requires_full_policy():
         SwapAttentionConfig(policy="l1_l2", l3_backend="gpu_async").validate()
 
 
-def test_cpu_async_remains_fail_closed():
+def test_cpu_async_eligible_with_swapatt_self():
     config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
-    with pytest.raises(ValueError, match="Subproject D"):
-        config.validate()
+    config.validate(_spec_config())
+    assert config.uses_cpu_l3
 
 
 @pytest.mark.parametrize("backend", ["gpu_sync", "cpu_sync"])

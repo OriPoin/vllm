@@ -11,6 +11,8 @@ cancellation; a stale result cannot satisfy a later barrier.
 import pytest
 import torch
 
+from vllm.config import SpeculativeConfig
+
 
 def _runtime(k=4):
     if not torch.cuda.is_available():
@@ -139,13 +141,14 @@ def test_shutdown_zero_live_and_counters():
     runtime.close()
 
 
-def test_async_backends_stay_fail_closed():
+def test_async_backends_eligibility():
     from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 
     # gpu_async is eligible under policy=full as of Subproject C Task 1.
     SwapAttentionConfig(l3_backend="gpu_async").validate()
-    with pytest.raises(ValueError, match="not implemented"):
-        SwapAttentionConfig(l3_backend="cpu_async").validate()
+    SwapAttentionConfig(l3_backend="cpu_async").validate(
+        SpeculativeConfig(method="swapatt_self", num_speculative_tokens=4)
+    )
     SwapAttentionConfig(l3_backend="gpu_sync").validate()
     SwapAttentionConfig(l3_backend="cpu_sync").validate()
 
