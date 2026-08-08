@@ -67,6 +67,8 @@ _ZERO = {
     "overlays": 0,
     "publications": 0,
     "leases": 0,
+    "score_tasks": 0,
+    "partial_tasks": 0,
 }
 
 

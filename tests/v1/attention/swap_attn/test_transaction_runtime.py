@@ -60,6 +60,8 @@ def test_freeze_round_rejects_overlap_and_assigns_monotonic_ids(k):
         "overlays": 0,
         "publications": 0,
         "leases": 0,
+        "score_tasks": 0,
+        "partial_tasks": 0,
     }
 
 
@@ -632,6 +634,8 @@ class TestTransactionRuntimeCuda:
                 "overlays": 4,
                 "publications": 0,
                 "leases": 0,
+                "score_tasks": 0,
+                "partial_tasks": 0,
             }
             runtime.mark_target_postprocess_done(round_id)
             with pytest.raises(
@@ -697,6 +701,8 @@ class TestTransactionRuntimeCuda:
                 "overlays": 0,
                 "publications": 0,
                 "leases": 0,
+                "score_tasks": 0,
+                "partial_tasks": 0,
             }
         finally:
             runtime.close()
