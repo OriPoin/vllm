@@ -243,16 +243,67 @@ class SwapAttentionImpl(TritonAttentionImpl):
         # resolves both statuses at the token boundary after the forward.
         # The draft forward feeds the full causal prefix (s rows at step s,
         # current row last, spec Section 10.1), so the trigger row is the
-        # last row of the request's query span (Task 7 handoff).
-        scorer = runtime.draft_trigger_scorer()
-        for i, req_id in enumerate(req_ids):
-            scorer.enqueue_layer(
-                runtime,
-                req_id,
-                layer_name,
-                query[int(q_start_np[i]) + int(num_scheduled[i]) - 1],
-            )
+        # last row of the request's query span (Task 7 handoff). The guard
+        # keeps cpu_async off this path: D's host pipeline is the only CPU
+        # trigger producer.
+        if runtime.config.l3_backend != "cpu_async":
+            scorer = runtime.draft_trigger_scorer()
+            for i, req_id in enumerate(req_ids):
+                scorer.enqueue_layer(
+                    runtime,
+                    req_id,
+                    layer_name,
+                    query[int(q_start_np[i]) + int(num_scheduled[i]) - 1],
+                )
         return output
+
+    def _draft_score_hooks(
+        self,
+        runtime: SwapAttentionRuntime,
+        layer_name: str,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata,
+        output: torch.Tensor,
+        swapatt_ctx,
+    ) -> torch.Tensor:
+        """Run one active layer's cpu_async draft score hooks.
+
+        Call order is fixed: query-ready event, batched one-row D2H enqueue,
+        C's draft attention (L1+L2 hot plus provisional block-causal with an
+        empty cold range), then nonblocking CPU score dispatch. Inactive
+        layers skip every hook and run C's draft attention directly.
+        """
+        if not self._is_configured_active_layer(layer_name):
+            return self._draft_attention(
+                runtime,
+                layer_name,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                swapatt_ctx,
+            )
+        req_ids = tuple(swapatt_ctx.req_ids)
+        runtime.record_query_ready(layer_name)
+        runtime.enqueue_draft_score_transfers(layer_name, query, req_ids)
+        result = self._draft_attention(
+            runtime,
+            layer_name,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            swapatt_ctx,
+        )
+        runtime.dispatch_draft_score_jobs(layer_name)
+        return result
 
     def _bootstrap_sync_exact_coverage(
         self,
@@ -520,6 +571,18 @@ class SwapAttentionImpl(TritonAttentionImpl):
             # round. L3 values are never read for aggregation (2026-08-03 spec
             # Section 6.5).
             runtime.increment_counter("draft_attn_layer_calls", len(req_ids))
+            if runtime.config.l3_backend == "cpu_async":
+                return self._draft_score_hooks(
+                    runtime,
+                    layer_name,
+                    query,
+                    key,
+                    value,
+                    kv_cache,
+                    attn_metadata,
+                    output,
+                    swapatt_ctx,
+                )
             return self._draft_attention(
                 runtime,
                 layer_name,
