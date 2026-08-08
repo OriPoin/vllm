@@ -140,6 +140,41 @@ class SwapAttentionRuntimeCounters:
     draft_tokens_accepted: int = 0
     draft_tokens_rejected: int = 0
     evictions: int = 0
+    draft_score_tasks: int = 0
+    draft_score_failures: int = 0
+    stale_draft_score_discards: int = 0
+    draft_score_wait_us: int = 0
+    draft_query_d2h_bytes: int = 0
+    target_query_rows_total: int = 0
+    l3_fill_layer_transaction_rows: int = 0
+    strict_score_trace_d2h_bytes: int = 0
+    target_cpu_wait_us: int = 0
+    cpu_timeout_poisons: int = 0
+
+
+_SCORE_BARRIER_TIMEOUT_S = 60.0
+
+
+@dataclass
+class _DraftScoreExpectation:
+    """Identity and shape of one (request, layer) score expectation."""
+
+    req_generation: int
+    round: SpecRound
+    step: int
+    partition_generation: int
+    cold_rows: int
+    l2_fill: int
+    l3_fill: int
+
+
+@dataclass
+class _DraftStepState:
+    step: int
+    rounds: dict[str, SpecRound]
+    expectations: dict[tuple[int, int], _DraftScoreExpectation]  # (slot, li)
+    transferred_layers: set[int]
+    first_score_publish_ns: int | None = None
 
 
 @dataclass
@@ -316,8 +351,15 @@ def calculate_swapatt_pool_sizing(
     head_dim: int,
     dtype: torch.dtype,
 ) -> SwapAttentionPoolSizing:
-    """Return the expected pool bytes before any tier allocation."""
-    config.validate()
+    """Return the expected pool bytes before any tier allocation.
+
+    ``cpu_async`` skips the re-validation: the swapatt_self eligibility
+    pairing is enforced when a speculative config is present (config
+    construction), and a bare ``validate()`` here would reject every
+    cpu_async runtime at pool initialization.
+    """
+    if config.l3_backend != "cpu_async":
+        config.validate()
     elem = dtype.itemsize
     n = active_layer_count
     cap = request_capacity
@@ -482,12 +524,22 @@ class SwapAttentionRuntime:
         try:
             self._cpu_executor = None
             if cpu_topology is not None:
+                score_kwargs: dict[str, int] = {}
+                if self._config.l3_backend == "cpu_async":
+                    cold = (l2 if self._config.uses_l2 else 0) + (
+                        l3 if self._config.uses_l3 else 0
+                    )
+                    score_kwargs = {
+                        "max_score_rows": cold,
+                        "score_capacity": nlayers * cap,
+                    }
                 self._cpu_executor = CpuPartialAttentionPool(
                     topology=cpu_topology,
                     max_target_rows=self.max_target_rows,
                     q_heads=q_heads,
                     kv_heads=kv_heads,
                     head_dim=head_dim,
+                    **score_kwargs,
                 )
             executor = self._cpu_executor
 
@@ -653,6 +705,7 @@ class SwapAttentionRuntime:
             self._layer_names = active_layers
             self._layer_idx = {name: i for i, name in enumerate(active_layers)}
             self._contract = contract
+            self._device = device
             self._q_heads = q_heads
             self._kv_heads = kv_heads
             self._head_dim = head_dim
@@ -669,6 +722,8 @@ class SwapAttentionRuntime:
             )
             self._precreate_layer_states()
             self._alloc_draft_trigger_workspaces()
+            if self._config.l3_backend == "cpu_async" and executor is not None:
+                self._allocate_cpu_async_pipeline(executor)
         except Exception:
             self.close()
             raise
@@ -997,6 +1052,229 @@ class SwapAttentionRuntime:
         phase = SwapAttentionPhase(int(self._phases[slot].item()))
         for layer_states in self._layer_states:
             layer_states[slot].phase = phase
+
+    # ------------------------------------------------------------------
+    # CPU async draft score pipeline
+    # ------------------------------------------------------------------
+
+    def _allocate_cpu_async_pipeline(self, executor) -> None:
+        nlayers = len(self._layer_names)
+        cap = self._max_num_reqs
+        cold = self._config.l2_budget + self._config.l3_budget
+        q_heads = self._q_heads
+        head_dim = self._head_dim
+        self._score_query_slots = executor.allocate_pinned(
+            (nlayers, cap, 1, q_heads, head_dim), self._dtype
+        )
+        self._score_buf = executor.allocate_pinned((nlayers, cap, cold), torch.float32)
+        self._candidate_positions = executor.allocate_pinned(
+            (nlayers, cap, cold), torch.int64
+        )
+        self._sink_positions = executor.allocate_pinned(
+            (nlayers, cap, self._config.l2_budget), torch.int64
+        )
+        self._sink_fill = torch.zeros(nlayers, cap, dtype=torch.int32)
+        self._score_selection = [
+            [
+                RetentionSelectionBuffers.make(
+                    torch.device("cpu"),
+                    self._config.l2_budget,
+                    self._config.l3_budget,
+                    cold,
+                )
+                for _ in range(cap)
+            ]
+            for _ in range(nlayers)
+        ]
+        executor.first_touch(
+            [
+                self._score_query_slots,
+                self._score_buf,
+                self._candidate_positions,
+                self._sink_positions,
+            ]
+        )
+        self._transfer_stream = torch.cuda.Stream(device=self._device)
+        self._q_ready_events = [torch.cuda.Event() for _ in range(nlayers)]
+        self._d2h_done_events = [torch.cuda.Event() for _ in range(nlayers)]
+        self._target_q_ready_event = torch.cuda.Event()
+        self._target_d2h_done_event = torch.cuda.Event()
+        self._target_result_h2d_event = torch.cuda.Event()
+        self._draft_step: _DraftStepState | None = None
+        self._target_lease = None
+        self._cpu_prepared_rounds: set[SpecRound] = set()
+
+    def prepare_cpu_draft_round(self, round_identity: SpecRound, req_id: str) -> None:
+        """Validate one frozen CPU arena without allocating or staging K/V."""
+        if self._config.l3_backend != "cpu_async":
+            raise RuntimeError("CPU draft preparation requires cpu_async")
+        record = self._require_round(round_identity)
+        if self._req_id_to_slot.get(req_id) != (
+            round_identity.request_slot,
+            round_identity.request_generation,
+        ):
+            raise RuntimeError("CPU draft preparation request identity mismatch")
+        if round_identity in self._cpu_prepared_rounds:
+            raise RuntimeError("CPU draft round already prepared")
+        slot = round_identity.request_slot
+        cold = self._config.l2_budget + self._config.l3_budget
+        for layer_name, li in self._layer_idx.items():
+            current_generation = int(self._partition_generations[li, slot].item())
+            if record.generations[layer_name] != current_generation:
+                raise RuntimeError("CPU draft partition generation mismatch")
+            l2_fill = int(self._pools["l2_fill"][li, slot].item())
+            l3_fill = int(self._pools["l3_fill"][li, slot].item())
+            l2_rows = self._pools["l2_scan"][li, slot, :l2_fill]
+            l3_rows = self._pools["l3_scan"][li, slot, :l3_fill]
+            rows = torch.cat((l2_rows, l3_rows))
+            row_ids = [int(row) for row in rows.tolist()]
+            if len(set(row_ids)) != len(row_ids):
+                raise RuntimeError("CPU draft scan contains duplicate arena row")
+            if any(row < 0 or row >= cold for row in row_ids):
+                raise RuntimeError("CPU draft scan arena row out of range")
+            valid = self._pools["cold_valid"][li, slot]
+            tier = self._pools["cold_tier"][li, slot]
+            for row in row_ids[:l2_fill]:
+                if not bool(valid[row]) or int(tier[row]) != 0:
+                    raise RuntimeError("CPU draft L2 scan metadata mismatch")
+            for row in row_ids[l2_fill:]:
+                if not bool(valid[row]) or int(tier[row]) != 1:
+                    raise RuntimeError("CPU draft L3 scan metadata mismatch")
+            invalid_rows = torch.nonzero(~valid, as_tuple=False).flatten()
+            if invalid_rows.numel():
+                invalid_k = self._pools["cold_k"][li, slot].index_select(
+                    0, invalid_rows
+                )
+                invalid_v = self._pools["cold_v"][li, slot].index_select(
+                    0, invalid_rows
+                )
+                if (
+                    not bool(torch.isfinite(invalid_k).all())
+                    or not bool(torch.isfinite(invalid_v).all())
+                    or int(torch.count_nonzero(invalid_k)) != 0
+                    or int(torch.count_nonzero(invalid_v)) != 0
+                ):
+                    raise RuntimeError("invalid CPU arena rows must be finite zero")
+        self._cpu_prepared_rounds.add(round_identity)
+
+    def begin_draft_step(self, *, step: int, rounds: dict[str, SpecRound]) -> None:
+        if self._config.l3_backend != "cpu_async":
+            raise RuntimeError("SwapAttention: begin_draft_step requires cpu_async")
+        if self._draft_step is not None:
+            raise RuntimeError("SwapAttention: draft step already begun")
+        if self._cpu_executor is None:
+            raise RuntimeError("SwapAttention: CPU executor not initialized")
+        self._cpu_executor.wait_score_all()
+        checked: dict[str, SpecRound] = {}
+        for req_id, round_identity in rounds.items():
+            current = self._req_id_to_slot.get(req_id)
+            expected = (
+                round_identity.request_slot,
+                round_identity.request_generation,
+            )
+            if current != expected:
+                raise RuntimeError(f"SwapAttention: stale round for req_id={req_id}")
+            self._require_round(round_identity)
+            if round_identity not in self._cpu_prepared_rounds:
+                raise RuntimeError("CPU draft round was not prepared")
+            checked[req_id] = round_identity
+        self._draft_step = _DraftStepState(
+            step=step,
+            rounds=checked,
+            expectations={},
+            transferred_layers=set(),
+        )
+
+    def record_query_ready(self, layer_name: str) -> None:
+        li = self._layer_idx.get(layer_name)
+        if li is None:
+            raise RuntimeError(f"SwapAttention: layer {layer_name} is not active")
+        if self._draft_step is None:
+            raise RuntimeError("SwapAttention: q_ready outside a draft step")
+        self._q_ready_events[li].record(torch.cuda.current_stream())
+
+    def enqueue_draft_score_transfers(
+        self, layer_name: str, query: torch.Tensor, req_ids: tuple[str, ...]
+    ) -> None:
+        li = self._layer_idx.get(layer_name)
+        if li is None:
+            raise RuntimeError(f"SwapAttention: layer {layer_name} is not active")
+        if self._draft_step is None:
+            raise RuntimeError("SwapAttention: transfer outside a draft step")
+        row_bytes = self._q_heads * self._head_dim * 2
+        with torch.cuda.stream(self._transfer_stream):
+            self._transfer_stream.wait_event(self._q_ready_events[li])
+            for i, req_id in enumerate(req_ids):
+                slot, _generation = self._req_id_to_slot[req_id]
+                self._score_query_slots[li, slot, 0].copy_(query[i])
+            self._d2h_done_events[li].record(self._transfer_stream)
+        self._draft_step.transferred_layers.add(li)
+        self.increment_counter("draft_query_d2h_bytes", len(req_ids) * row_bytes)
+
+    def dispatch_draft_score_jobs(self, layer_name: str) -> None:
+        """Publish one arena-span score job per (request, layer).
+
+        The job scores the frozen B2 cold arena rows ``[0, cold_budget)``;
+        candidate/sink positions are compacted from ``l2_scan``/``l3_scan``
+        through ``cold_pos``/``cold_sink`` into the pinned scratch with
+        bounded ``index_select`` temporaries (the same indexing order the
+        GPU path performs with its B2 selection buffers).
+        """
+        step = self._draft_step
+        if step is None:
+            raise RuntimeError("SwapAttention: dispatch outside a draft step")
+        li = self._layer_idx.get(layer_name)
+        if li is None:
+            raise RuntimeError(f"SwapAttention: layer {layer_name} is not active")
+        self._d2h_done_events[li].synchronize()
+        num_kv_groups = self._q_heads // self._kv_heads
+        scale = self._head_dim**-0.5
+        published = 0
+        cold_rows = self._config.l2_budget + self._config.l3_budget
+        for req_id, round_identity in step.rounds.items():
+            slot = round_identity.request_slot
+            l2_fill = int(self._pools["l2_fill"][li, slot].item())
+            l3_fill = int(self._pools["l3_fill"][li, slot].item())
+            kv_rows = l2_fill + l3_fill
+            partition_generation = int(self._partition_generations[li, slot].item())
+            if cold_rows > 0:
+                self._cpu_executor.publish_score(
+                    query=self._score_query_slots[li, slot, 0],
+                    keys=self._pools["cold_k"][li, slot, :cold_rows],
+                    kv_fill=cold_rows,
+                    num_kv_groups=num_kv_groups,
+                    scale=scale,
+                    score_out=self._score_buf[li, slot, :cold_rows],
+                )
+                published += 1
+            if kv_rows > 0:
+                scans = torch.cat(
+                    [
+                        self._pools["l2_scan"][li, slot, :l2_fill],
+                        self._pools["l3_scan"][li, slot, :l3_fill],
+                    ]
+                ).cpu()
+                candidates = self._candidate_positions[li, slot, :kv_rows]
+                candidates.copy_(
+                    self._pools["cold_pos"][li, slot].index_select(0, scans)
+                )
+                l2_scan = self._pools["l2_scan"][li, slot, :l2_fill].cpu()
+                l2_sink = self._pools["cold_sink"][li, slot].index_select(0, l2_scan)
+                sink_rows = l2_scan[l2_sink]
+                self._sink_positions[li, slot, : sink_rows.shape[0]].copy_(
+                    self._pools["cold_pos"][li, slot].index_select(0, sink_rows)
+                )
+                self._sink_fill[li, slot] = sink_rows.shape[0]
+            step.expectations[(slot, li)] = _DraftScoreExpectation(
+                req_generation=round_identity.request_generation,
+                round=round_identity,
+                step=step.step,
+                partition_generation=partition_generation,
+                cold_rows=cold_rows,
+                l2_fill=l2_fill,
+                l3_fill=l3_fill,
+            )
+        self.increment_counter("draft_score_tasks", published)
 
     def add_request(self, req_id: str) -> None:
         if self._closed:
