@@ -172,3 +172,84 @@ def test_begin_draft_step_requires_cpu_async(runtime):
     rt._config = SwapAttentionConfig(policy="full", l3_backend="gpu_async")
     with pytest.raises(RuntimeError, match="cpu_async"):
         rt.begin_draft_step(step=1, rounds={})
+
+
+def test_barrier_waits_all_layers_before_any_trigger(runtime):
+    rt = runtime
+    _seed_request(
+        rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4], hot_arena_row=4
+    )
+    rounds = _begin(rt, ("r0",))
+    # layer 0 dispatched; layer 1 never dispatched -> missing result aborts.
+    query = _query(1)
+    rt.record_query_ready(rt.active_layer_names[0])
+    rt.enqueue_draft_score_transfers(rt.active_layer_names[0], query, ("r0",))
+    rt.dispatch_draft_score_jobs(rt.active_layer_names[0])
+    with pytest.raises(RuntimeError, match="missing draft score result"):
+        rt.wait_draft_token_barrier()
+    assert rounds["r0"] not in rt._rounds
+
+
+def test_barrier_or_reduces_layers_per_request(runtime):
+    rt = runtime
+    # Only layer 1 of request r0 triggers.
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    _seed_request(rt, "r1", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    slot0, _ = rt._req_id_to_slot["r0"]
+    rt._pools["cold_k"][1, slot0, 4, 0, 0] = 4.0
+    _begin(rt, ("r0", "r1"))
+    for li in range(len(rt.active_layer_names)):
+        query = _query(2)
+        rt.record_query_ready(rt.active_layer_names[li])
+        rt.enqueue_draft_score_transfers(rt.active_layer_names[li], query, ("r0", "r1"))
+        rt.dispatch_draft_score_jobs(rt.active_layer_names[li])
+    assert rt.wait_draft_token_barrier() == {"r0": True, "r1": False}
+
+
+def test_stale_generation_result_is_discarded_and_counted(runtime):
+    from dataclasses import replace
+
+    rt = runtime
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    _begin(rt, ("r0",))
+    slot, _ = rt._req_id_to_slot["r0"]
+    for li in range(len(rt.active_layer_names)):
+        query = _query(1)
+        rt.record_query_ready(rt.active_layer_names[li])
+        rt.enqueue_draft_score_transfers(rt.active_layer_names[li], query, ("r0",))
+        rt.dispatch_draft_score_jobs(rt.active_layer_names[li])
+    # A malformed current-round expectation is an L2 abort, not a no-trigger.
+    rt._draft_step.expectations = {
+        key: replace(exp, req_generation=exp.req_generation - 1)
+        for key, exp in rt._draft_step.expectations.items()
+    }
+    with pytest.raises(RuntimeError, match="draft score identity"):
+        rt.wait_draft_token_barrier()
+    assert rt._counters.stale_draft_score_discards > 0
+
+
+def test_drop_expectations_on_removal_skips_barrier(runtime):
+    rt = runtime
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    _begin(rt, ("r0",))
+    rt.remove_request("r0")  # drops expectations for the slot
+    assert rt.wait_draft_token_barrier() == {}
+
+
+def test_begin_draft_step_drains_previous_score_residue(runtime):
+    rt = runtime
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    rounds = _begin(rt, ("r0",))
+    slot, _ = rt._req_id_to_slot["r0"]
+    for li in range(len(rt.active_layer_names)):
+        query = _query(1)
+        rt.record_query_ready(rt.active_layer_names[li])
+        rt.enqueue_draft_score_transfers(rt.active_layer_names[li], query, ("r0",))
+        rt.dispatch_draft_score_jobs(rt.active_layer_names[li])
+    rt.drop_draft_expectations(slot)  # abort-style drop without waiting
+    rt.end_draft_step()
+    rt.abort_round(rounds["r0"], reason="test residue")
+    _seed_request(rt, "r1", cold_rows=0, l2_scan=[], l3_scan=[])
+    _begin(rt, ("r1",), step=2)  # drains residue before reusing score slots
+    assert rt._cpu_executor.pending_score_count == 0
+    rt.abort_draft_step("test cleanup")

@@ -10,6 +10,7 @@ acquires/releases prebuilt leases instead of staging epochs.
 
 import heapq
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any, cast
@@ -51,8 +52,10 @@ from vllm.v1.attention.backends.swap_attn.retention import (
 from vllm.v1.attention.backends.swap_attn.retention_scores import (
     RetentionSelectionBuffers,
     cpu_retention_scores_into,
+    cpu_select_retention_into,
     cuda_paged_retention_scores_into,
     cuda_retention_scores_into,
+    read_selection,
 )
 from vllm.v1.attention.backends.swap_attn.transaction import (
     JournalSpan,
@@ -474,6 +477,7 @@ class SwapAttentionRuntime:
         self._round_ids: list[int] = [0] * max_num_reqs
         self._rounds: dict[SpecRound, _RoundRecord] = {}
         self._live_round_by_slot: dict[int, SpecRound] = {}
+        self._draft_step: _DraftStepState | None = None
         self._overlays: dict[int, dict[tuple[int, str, int], SlotOverlay]] = {
             slot: {} for slot in range(max_num_reqs)
         }
@@ -1276,6 +1280,159 @@ class SwapAttentionRuntime:
             )
         self.increment_counter("draft_score_tasks", published)
 
+    def wait_draft_token_barrier(
+        self, timeout: float = _SCORE_BARRIER_TIMEOUT_S
+    ) -> dict[str, bool]:
+        """Complete-token barrier for one cpu_async draft step.
+
+        Waits every score descriptor published for the current step, then
+        sweeps the per-(request, layer) expectations: identity validation
+        (request slot/generation, round, step, layer, partition generation),
+        stale discard, arena-score compaction through the scans, B1 stable
+        selection per (request, layer), and a final per-request OR of layer
+        trigger bits. A missing current result or a timeout aborts (raises)
+        and, on timeout, poisons the pool.
+        """
+        if self._config.l3_backend != "cpu_async":
+            raise RuntimeError("SwapAttention: draft token barrier requires cpu_async")
+        step = self._draft_step
+        if step is None:
+            raise RuntimeError(
+                "SwapAttention: draft token barrier without begin_draft_step"
+            )
+        if self._cpu_executor is None:
+            raise RuntimeError("SwapAttention: CPU executor not initialized")
+        start = time.monotonic()
+        try:
+            self._cpu_executor.wait_score_all(timeout)
+            self.increment_counter(
+                "draft_score_wait_us", int((time.monotonic() - start) * 1e6)
+            )
+            triggers: dict[str, bool] = {}
+            for req_id, round_identity in step.rounds.items():
+                slot = round_identity.request_slot
+                current = self._req_id_to_slot.get(req_id)
+                expected = (
+                    round_identity.request_slot,
+                    round_identity.request_generation,
+                )
+                if current != expected:
+                    # Removal/preemption already bumped generation and aborted
+                    # the B2 round. Its completed writes cannot satisfy this step.
+                    self.increment_counter("stale_draft_score_discards")
+                    continue
+                triggered = False
+                for li in range(len(self._layer_names)):
+                    exp = step.expectations.get((slot, li))
+                    if exp is None:
+                        raise RuntimeError(
+                            "SwapAttention: missing draft score result "
+                            f"req_id={req_id} layer={self._layer_names[li]} "
+                            f"round={round_identity.round_id} step={step.step}"
+                        )
+                    partition_generation = int(
+                        self._partition_generations[li, slot].item()
+                    )
+                    if (
+                        exp.req_generation != round_identity.request_generation
+                        or exp.round != round_identity
+                        or exp.step != step.step
+                        or exp.partition_generation != partition_generation
+                    ):
+                        self.increment_counter("stale_draft_score_discards")
+                        raise RuntimeError(
+                            f"SwapAttention: draft score identity mismatch "
+                            f"req_id={req_id} layer={self._layer_names[li]}"
+                        )
+                    scores = self._score_buf[li, slot, : exp.cold_rows]
+                    if not bool(torch.isfinite(scores).all()):
+                        raise RuntimeError(
+                            f"SwapAttention: non-finite draft score "
+                            f"req_id={req_id} layer={self._layer_names[li]}"
+                        )
+                    kv_rows = exp.l2_fill + exp.l3_fill
+                    layer_trigger = 0
+                    if kv_rows:
+                        buffers = self._score_selection[li][slot]
+                        scans = torch.cat(
+                            [
+                                self._pools["l2_scan"][li, slot, : exp.l2_fill],
+                                self._pools["l3_scan"][li, slot, : exp.l3_fill],
+                            ]
+                        ).cpu()
+                        buffers.scores[:kv_rows].copy_(scores.index_select(0, scans))
+                        candidates = self._candidate_positions[li, slot, :kv_rows]
+                        sinks = self._sink_positions[
+                            li, slot, : int(self._sink_fill[li, slot])
+                        ]
+                        l3_view = self._candidate_positions[
+                            li, slot, exp.l2_fill : kv_rows
+                        ]
+                        cpu_select_retention_into(buffers, candidates, sinks, l3_view)
+                        layer_trigger = int(read_selection(buffers).trigger)
+                    if layer_trigger:
+                        triggered = True
+                triggers[req_id] = triggered
+        except Exception as exc:
+            self.increment_counter("draft_score_failures")
+            if "timed out" in str(exc):
+                self.increment_counter("cpu_timeout_poisons")
+            for round_identity in step.rounds.values():
+                if round_identity in self._rounds:
+                    self.abort_round(round_identity, reason=str(exc))
+            self._draft_step = None
+            raise
+        self._draft_step = None
+        return triggers
+
+    def drop_draft_expectations(self, slot: int) -> None:
+        """Drop a slot's expectations and entries from the current draft step.
+
+        Used by removal, preemption, abort, and slot reuse. In-flight pool
+        work still completes into the pinned buffers; the next
+        ``begin_draft_step`` drains it, after which the slot is reusable.
+        """
+        step = self._draft_step
+        if step is None:
+            return
+        for req_id in list(step.rounds):
+            if step.rounds[req_id].request_slot == slot:
+                del step.rounds[req_id]
+        for key in [key for key in step.expectations if key[0] == slot]:
+            del step.expectations[key]
+
+    def end_draft_step(self) -> None:
+        """Clear a step after its rounds were committed, aborted, or removed."""
+        self._draft_step = None
+
+    def abort_draft_step(self, reason: str) -> None:
+        """Event-safe, idempotent L2 abort of every live round in this step."""
+        step = self._draft_step
+        if step is None:
+            return
+        first_error: BaseException | None = None
+        for li in step.transferred_layers:
+            try:
+                self._d2h_done_events[li].synchronize()
+            except BaseException as exc:
+                first_error = first_error or exc
+        try:
+            self._cpu_executor.wait_score_all()
+        except BaseException as exc:
+            first_error = first_error or exc
+        for round_identity in step.rounds.values():
+            if round_identity in self._rounds:
+                self.abort_round(round_identity, reason=reason)
+        self._draft_step = None
+        if first_error is not None:
+            raise first_error
+
+    def abort_rounds_if_live(self, rounds: tuple[SpecRound, ...], reason: str) -> None:
+        """Abort exactly the supplied identities that remain live."""
+        for round_identity in rounds:
+            if round_identity in self._rounds:
+                self.abort_round(round_identity, reason=reason)
+
     def add_request(self, req_id: str) -> None:
         if self._closed:
             raise RuntimeError("SwapAttention runtime is closed")
@@ -1352,6 +1509,7 @@ class SwapAttentionRuntime:
 
         self._phases[slot] = SwapAttentionPhase.PREFILLING.value
         self._sync_layer_phases(slot)
+        self.drop_draft_expectations(slot)
         self.increment_counter("requests_removed")
 
     def close(self) -> None:
@@ -1360,15 +1518,18 @@ class SwapAttentionRuntime:
             return
         self._closed = True
 
+        shutdown_error: BaseException | None = None
         if self._cpu_executor is not None:
             try:
+                self._cpu_executor.wait_score_all(timeout=_SCORE_BARRIER_TIMEOUT_S)
+            except BaseException as exc:
+                shutdown_error = shutdown_error or exc
+            try:
                 self._cpu_executor.close()
-            except Exception:
-                logger.warning(
-                    "SwapAttention: error closing CPU partial pool",
-                    exc_info=True,
-                )
+            except BaseException as exc:
+                shutdown_error = shutdown_error or exc
             self._cpu_executor = None
+        self._transfer_stream = None
 
         self._batch_ctx = None
         self._step_layer_ready.clear()
@@ -1382,6 +1543,12 @@ class SwapAttentionRuntime:
                     "SwapAttention: failed to restore torch thread count",
                     exc_info=True,
                 )
+
+        if shutdown_error is not None:
+            logger.warning(
+                "SwapAttention: error draining CPU partial pool at close",
+                exc_info=shutdown_error,
+            )
 
     def save_torch_threads(self, count: int) -> None:
         self._saved_torch_threads = count
@@ -2144,6 +2311,7 @@ class SwapAttentionRuntime:
         self._batch_ctx = None
 
     def abort_step(self) -> None:
+        self.abort_draft_step("model_step_aborted")
         if self._batch_ctx is not None:
             for req_id in self._batch_ctx.req_ids:
                 entry = self._req_id_to_slot.get(req_id)
