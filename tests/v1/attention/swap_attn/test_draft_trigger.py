@@ -45,6 +45,7 @@ class _StubRuntime:
 
     def __init__(self, state, hot_row=None):
         self._state = state
+        self._workspace: SimpleNamespace | None = None
         rows = list(state.l2_seq) + list(state.l3_seq)
         keys = torch.zeros(len(rows), KV_HEADS, HEAD_DIM, dtype=torch.float16)
         if hot_row is not None:
@@ -114,10 +115,12 @@ class _StubRuntime:
         return runtime
 
     def draft_trigger_workspace(self, req_id, layer_name):
+        assert self._workspace is not None
         return self._workspace
 
     def resolve_stub_boundary(self):
         torch.cuda.current_stream().synchronize()
+        assert self._workspace is not None
         status = max(
             int(self._workspace.score_status.item()),
             int(self._workspace.selection_status.item()),

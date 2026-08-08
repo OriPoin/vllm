@@ -26,7 +26,8 @@ DEVICE = torch.device("cuda")
 
 def _fake_batch(req_ids, has_structured_output_reqs=False):
     class FakeInputBatch:
-        pass
+        req_ids: list[str]
+        has_structured_output_reqs: bool
 
     batch = FakeInputBatch()
     batch.req_ids = req_ids

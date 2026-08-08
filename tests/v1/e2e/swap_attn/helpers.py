@@ -326,7 +326,7 @@ def speculative_generate(
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     from vllm import LLM, SamplingParams
 
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "model": str(model_path),
         "dtype": "float16",
         "enforce_eager": True,

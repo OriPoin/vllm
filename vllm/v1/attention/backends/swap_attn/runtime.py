@@ -2223,14 +2223,14 @@ class SwapAttentionRuntime:
             ),
         }
 
-    def request_snapshot(self, req_id: str) -> dict[str, object]:
+    def request_snapshot(self, req_id: str) -> dict[str, Any]:
         entry = self._req_id_to_slot.get(req_id)
         if entry is None:
             raise RuntimeError(f"SwapAttention: no state for req_id={req_id}")
         slot, gen = entry
         phase = SwapAttentionPhase(int(self._phases[slot].item())).name
         live = self._live_round_by_slot.get(slot)
-        snapshot: dict[str, object] = {
+        snapshot: dict[str, Any] = {
             "phase": phase,
             "last_processed_tokens": self._last_processed_tokens[slot],
             "round_id": live.round_id if live is not None else -1,
@@ -3411,6 +3411,7 @@ class SwapAttentionRuntime:
         return self._paged_kv_cache[layer_name]
 
     def _paged_row_kv(self, source_physical: int, layer_idx: int, slot: int):
+        assert self._paged_kv_cache is not None
         kv_cache = self._paged_kv_cache[self._layer_names[layer_idx]]
         block_size = kv_cache.shape[2]
         block_id = source_physical // block_size

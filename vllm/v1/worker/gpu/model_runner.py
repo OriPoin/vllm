@@ -1008,10 +1008,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.swapatt_runtime.remove_request(
                     req_id, preempted=req_id in preempted_req_ids
                 )
-            if isinstance(
-                getattr(self, "speculator", None), SwapAttentionSelfSpeculator
-            ):
-                self.speculator.drop_request(req_id)
+            speculator = getattr(self, "speculator", None)
+            if isinstance(speculator, SwapAttentionSelfSpeculator):
+                speculator.drop_request(req_id)
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
@@ -1967,6 +1966,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # postprocess advances it in place, so compute the prompt
             # logprobs against the pre-step count before the branch
             # (reviewer finding C8-I1).
+            assert slot_mappings_by_layer is not None
             assert self.prompt_logprobs_worker is not None
             prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
                 self.model.compute_logits,

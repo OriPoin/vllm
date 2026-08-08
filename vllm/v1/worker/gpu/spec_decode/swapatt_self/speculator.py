@@ -17,6 +17,7 @@ from vllm.forward_context import set_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
+    SwapAttentionRuntime,
 )
 from vllm.v1.attention.backends.swap_attn.transaction import (
     OverlayState,
@@ -24,11 +25,13 @@ from vllm.v1.attention.backends.swap_attn.transaction import (
     SpecRound,
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
     build_slot_mappings_by_layer,
     init_attn_backend,
 )
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import _load_ptr
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
@@ -172,6 +175,8 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         # No parameter or KV storage is ever owned by the speculator.
         self._owned_parameters: list[torch.Tensor] = []
         self._kv_allocator_calls = 0
+        # Scripted trigger bits for the model-free propose-loop test hook.
+        self._trigger_bits_per_step: dict[int, list[int]] = {}
 
     def bind_target_model(self, model: torch.nn.Module) -> None:
         """Phase 2: share the loaded target model without owning a second copy.
@@ -186,9 +191,9 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
     def bind_execution_state(
         self,
         model_state: object,
-        block_tables: object,
-        kv_cache_config: object,
-        swapatt_runtime: object,
+        block_tables: BlockTables,
+        kv_cache_config: KVCacheConfig,
+        swapatt_runtime: SwapAttentionRuntime,
     ) -> None:
         """Phase 3: bind the shared execution state (model state, block tables,
         KV cache config, and the B2 SwapAttentionRuntime). No KV is allocated."""
@@ -222,7 +227,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._lookahead_sync_event = torch.cuda.Event()
 
     def _bind_layer_cache_groups(
-        self, kv_cache_config: object, swapatt_runtime: object
+        self, kv_cache_config: KVCacheConfig, swapatt_runtime: SwapAttentionRuntime
     ) -> None:
         """Map every active layer to its unique kv cache group (one group)."""
         active = set(swapatt_runtime.active_layer_names)
@@ -591,6 +596,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             raise RuntimeError("swapatt_self trigger boundary requires gpu_async")
         if self._trigger_ptr_tables is None:
             self._build_trigger_ptr_tables()
+        assert self._trigger_ptr_tables is not None
         trigger_ptrs, score_status_ptrs, selection_status_ptrs = (
             self._trigger_ptr_tables
         )
@@ -721,10 +727,12 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             p = self._next_input_position.pop(req_id, None)
             if p is None:
                 continue  # non-final prefill or a request removed during postprocess
-            request_state_index = int(input_batch.idx_mapping_np[i])
-            if not self._request_can_draft(
-                req_id, i, p, int(input_batch.max_seq_len_np[i])
-            ):
+            idx_mapping = input_batch.idx_mapping_np
+            assert idx_mapping is not None
+            request_state_index = int(idx_mapping[i])
+            max_seq_len_np = input_batch.max_seq_len_np
+            assert max_seq_len_np is not None
+            if not self._request_can_draft(req_id, i, p, int(max_seq_len_np[i])):
                 self.swapatt_runtime.increment_counter("direct_target_tails", 1)
                 continue
             self._start_proposal_round(req_id, i, request_state_index, p)

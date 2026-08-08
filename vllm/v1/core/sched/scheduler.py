@@ -621,6 +621,7 @@ class Scheduler(SchedulerInterface):
                 spec_token_ids = request.spec_token_ids
                 if num_scheduled_spec_tokens > 0:
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
+                        assert self.speculative_config is not None
                         if self.speculative_config.use_swapatt_self():
                             # Atomic budget discard: never silently truncate a
                             # ragged proposal. Drop all d proposals, schedule

@@ -8,6 +8,8 @@ layer-local trigger bit and a status record. Never builds or applies a tier
 move plan, and never mutates canonical tiers.
 """
 
+from typing import Any
+
 import numpy as np
 import torch
 
@@ -35,7 +37,7 @@ class DraftTriggerScorer:
         query: torch.Tensor,
     ) -> int:
         """Synchronous CPU oracle used only by the model-free unit tests."""
-        state = runtime.require_layer_state(req_id, layer_name)
+        state: Any = runtime.require_layer_state(req_id, layer_name)
         l2_seq = state.l2_seq[: int(state.l2_fill)]
         l3_seq = state.l3_seq[: int(state.l3_fill)]
         sink_seq = state.sink_seq[: int(state.sink_fill)]
