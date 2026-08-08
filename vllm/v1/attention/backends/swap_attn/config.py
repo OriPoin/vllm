@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.config.vllm import VllmConfig
 
 CachePolicy = Literal[
@@ -122,26 +123,44 @@ class SwapAttentionConfig:
         if self.l3_backend in {"gpu_async", "cpu_async"} and not self.uses_l3:
             raise ValueError(f"L3 backend {self.l3_backend!r} requires policy=full")
         if self.l3_backend == "cpu_async":
-            raise ValueError(
-                "L3 backend 'cpu_async' is not implemented until Subproject D"
-            )
+            if not self.uses_l3:
+                raise ValueError(f"L3 backend {self.l3_backend!r} requires policy=full")
+            if not self._async_eligibility(speculative_config):
+                raise ValueError(
+                    "L3 backend 'cpu_async' requires method=swapatt_self, "
+                    "num_speculative_tokens >= 1, and draft_sample_method=greedy"
+                )
         if self.l3_cpu_threads < 0:
             raise ValueError(f"l3_cpu_threads must be >= 0, got {self.l3_cpu_threads}")
         if speculative_config is not None:
             use_swapatt_self = (
                 getattr(speculative_config, "method", None) == "swapatt_self"
             )
-            if self.l3_backend in {"gpu_async", "cpu_async"} and not use_swapatt_self:
+            if self.l3_backend in {
+                "gpu_async",
+                "cpu_async",
+            } and not self._async_eligibility(speculative_config):
                 raise ValueError(
                     "L3 backend "
                     + repr(self.l3_backend)
                     + " requires speculative method swapatt_self"
                 )
             if use_swapatt_self:
-                if self.l3_backend != "gpu_async":
+                if self.l3_backend not in {"gpu_async", "cpu_async"}:
                     raise ValueError("swapatt_self requires swap_l3_backend=gpu_async")
                 if not self.uses_l3:
                     raise ValueError("swapatt_self requires swap_policy=full")
+
+    def _async_eligibility(
+        self, speculative_config: "SpeculativeConfig | None"
+    ) -> bool:
+        if speculative_config is None:
+            return False
+        return (
+            speculative_config.use_swapatt_self()
+            and speculative_config.num_speculative_tokens >= 1
+            and speculative_config.draft_sample_method == "greedy"
+        )
 
     @classmethod
     def from_vllm_config(cls, vllm_config: "VllmConfig") -> "SwapAttentionConfig":

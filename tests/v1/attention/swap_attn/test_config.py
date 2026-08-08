@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from vllm.config import SpeculativeConfig
 from vllm.v1.attention.backends.swap_attn.config import (
     VALID_L3_BACKENDS,
     VALID_POLICIES,
@@ -165,12 +166,54 @@ def test_sink_count_cannot_exceed_l2_budget():
         config.validate()
 
 
-def test_cpu_async_fails_closed_until_subproject_d():
+def test_cpu_async_eligible_under_policy_full_with_swapatt_self():
     config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
-    with pytest.raises(ValueError, match="not implemented until Subproject"):
-        config.validate()
+    config.validate(speculative_config=_spec_config())
+    assert config.uses_cpu_l3
     # gpu_async is eligible under policy=full as of Subproject C Task 1.
     SwapAttentionConfig(policy="full", l3_backend="gpu_async").validate()
+
+
+def _spec_config(**kwargs) -> SpeculativeConfig:
+    defaults = dict(
+        method="swapatt_self",
+        num_speculative_tokens=4,
+        draft_sample_method="greedy",
+    )
+    defaults.update(kwargs)
+    return SpeculativeConfig(**defaults)
+
+
+def test_cpu_async_accepted_with_swapatt_self():
+    config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
+    config.validate(speculative_config=_spec_config())
+    assert config.uses_cpu_l3
+
+
+@pytest.mark.parametrize("k", [1, 2, 4, 8])
+def test_cpu_async_k_ge_one(k):
+    config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
+    config.validate(speculative_config=_spec_config(num_speculative_tokens=k))
+
+
+def test_cpu_async_rejects_non_swapatt_self():
+    config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
+    with pytest.raises(ValueError, match="swapatt_self"):
+        config.validate(speculative_config=_spec_config(method="ngram"))
+
+
+def test_cpu_async_rejects_policy_without_l3():
+    config = SwapAttentionConfig(policy="l1_l2", l3_backend="cpu_async")
+    with pytest.raises(ValueError, match="policy=full"):
+        config.validate(speculative_config=_spec_config())
+
+
+def test_cpu_async_rejects_non_greedy():
+    config = SwapAttentionConfig(policy="full", l3_backend="cpu_async")
+    with pytest.raises(ValueError, match="greedy"):
+        config.validate(
+            speculative_config=_spec_config(draft_sample_method="probabilistic")
+        )
 
 
 def test_removed_cadence_fields_are_rejected():
