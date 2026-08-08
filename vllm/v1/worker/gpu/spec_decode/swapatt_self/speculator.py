@@ -238,6 +238,21 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         )
         self._lookahead_sync_event = torch.cuda.Event()
 
+    @property
+    def _swapatt_runtime(self) -> SwapAttentionRuntime:
+        """Legacy test-only alias of the bound ``swapatt_runtime``.
+
+        The D Task 9 follow-up renamed every production cpu_async path to the
+        name bound by ``bind_execution_state``; the underscored alias is kept
+        so the pre-existing ``__new__``-based model-free tests keep assigning
+        it. Remove together with those test sites.
+        """
+        return self.swapatt_runtime
+
+    @_swapatt_runtime.setter
+    def _swapatt_runtime(self, value: SwapAttentionRuntime) -> None:
+        self.swapatt_runtime = value
+
     def _bind_layer_cache_groups(
         self, kv_cache_config: KVCacheConfig, swapatt_runtime: SwapAttentionRuntime
     ) -> None:
@@ -732,10 +747,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         """
         rounds = {req_id: self.frozen_round(req_id) for req_id in active_req_ids}
         try:
-            triggers = self._swapatt_runtime.wait_draft_token_barrier()
+            triggers = self.swapatt_runtime.wait_draft_token_barrier()
         except Exception:
             try:
-                self._swapatt_runtime.abort_draft_step(
+                self.swapatt_runtime.abort_draft_step(
                     "cpu_async_token_boundary_failure"
                 )
             finally:
@@ -745,7 +760,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             raise
         bits = np.zeros(len(active_req_ids), dtype=np.int64)
         if set(triggers) != set(active_req_ids):
-            self._swapatt_runtime.abort_rounds_if_live(
+            self.swapatt_runtime.abort_rounds_if_live(
                 tuple(rounds.values()), "cpu_async_missing_boundary_result"
             )
             for req_id, round_identity in rounds.items():
@@ -758,7 +773,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
 
     def _begin_cpu_async_step(self, active_req_ids: tuple[str, ...], step: int) -> None:
         """Bind this CPU step to C's already-frozen live round identities."""
-        self._swapatt_runtime.begin_draft_step(
+        self.swapatt_runtime.begin_draft_step(
             step=step,
             rounds={req_id: self.frozen_round(req_id) for req_id in active_req_ids},
         )
@@ -917,17 +932,17 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self._draft_slot_by_layer_position[req_id][
                         (layer_name, position)
                     ] = (cache_group, physical_slot)
-            if self._swapatt_runtime.config.l3_backend == "cpu_async":
+            if self.swapatt_runtime.config.l3_backend == "cpu_async":
                 self._begin_cpu_async_step(packed.req_ids, step)
             try:
                 tokens = self._run_one_draft_step(packed, step)
             except Exception:
-                if self._swapatt_runtime.config.l3_backend == "cpu_async":
+                if self.swapatt_runtime.config.l3_backend == "cpu_async":
                     rounds = {
                         req_id: self._rounds.get(req_id) for req_id in packed.req_ids
                     }
                     try:
-                        self._swapatt_runtime.abort_draft_step("draft_forward_failed")
+                        self.swapatt_runtime.abort_draft_step("draft_forward_failed")
                     finally:
                         for req_id, round_identity in rounds.items():
                             if (
@@ -940,11 +955,15 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
 
             # Token boundary: OR-reduce layer trigger bits per request, copy the
             # bounded bitset D2H, synchronize, then resolve the state machine.
-            if self._swapatt_runtime.config.l3_backend == "cpu_async":
+            if self.swapatt_runtime.config.l3_backend == "cpu_async":
                 bits = self._cpu_async_token_boundary_bits(packed.req_ids)
             else:
                 bits = self._token_boundary_bits(packed)
             if self.swapatt_runtime.metrics_enabled:
+                # Resolve this step's draft-forward pair only now, strictly
+                # after the boundary synchronization above; a pair whose step
+                # was aborted is never resolved here (its records are simply
+                # overwritten by the next round's forward).
                 start_event, end_event = self._draft_forward_event_pairs[step - 1]
                 self.swapatt_runtime.increment_counter(
                     "draft_forward_us",

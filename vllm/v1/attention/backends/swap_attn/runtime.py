@@ -1563,12 +1563,13 @@ class SwapAttentionRuntime:
                         triggered = True
                     layer_scores.append(scores)
                     layer_triggers.append(layer_trigger)
-                self.record_round_trace_step(
-                    round_identity,
-                    step=step.step,
-                    layer_scores=layer_scores,
-                    layer_triggers=layer_triggers,
-                )
+                if self._metrics_enabled:
+                    self.record_round_trace_step(
+                        round_identity,
+                        step=step.step,
+                        layer_scores=layer_scores,
+                        layer_triggers=layer_triggers,
+                    )
                 triggers[req_id] = triggered
         except Exception as exc:
             self.increment_counter("draft_score_failures")
@@ -3330,7 +3331,10 @@ class SwapAttentionRuntime:
             tier_plans={},
         )
         self._live_round_by_slot[request_slot] = spec_round
-        if self._config.l3_backend in ("gpu_async", "cpu_async"):
+        if self._metrics_enabled and self._config.l3_backend in (
+            "gpu_async",
+            "cpu_async",
+        ):
             self.begin_round_trace(spec_round)
         return spec_round
 

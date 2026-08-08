@@ -1291,19 +1291,21 @@ def _spec_round() -> SpecRound:
     return SpecRound(request_slot=0, request_generation=0, round_id=7)
 
 
-def _commit_plan_stub(*, rejections: int = 0) -> SimpleNamespace:
+def _commit_plan_stub(*, rejections: int = 0, proposal: int = 0) -> SimpleNamespace:
     """Minimal TargetCommitPlan-shaped stub for the mocked commit ordering.
 
     Task 9's evidence prep reads ``req_ids``/``query_lens``/
     ``num_rejected``/``accepted_target_input_counts`` from the built plan, so
     ordering-only tests provide a real-shaped one-row plan instead of a bare
-    MagicMock.
+    MagicMock. ``proposal`` is the ragged draft length d (query rows = d + 1).
     """
     return SimpleNamespace(
         req_ids=["req_0"],
-        query_lens=np.array([1], dtype=np.int32),
+        query_lens=np.array([1 + proposal], dtype=np.int32),
         num_rejected=np.array([rejections], dtype=np.int32),
-        accepted_target_input_counts=np.array([1 - rejections], dtype=np.int32),
+        accepted_target_input_counts=np.array(
+            [1 + proposal - rejections], dtype=np.int32
+        ),
         absolute_positions=np.array([10], dtype=np.int64),
     )
 
@@ -1746,3 +1748,82 @@ def test_drain_swap_round_trace_rpc_delegates():
     rows = model_runner_stub.drain_swap_round_trace()
     assert isinstance(rows, list)
     assert model_runner_stub.swapatt_runtime.drain_calls == 1
+
+
+def test_metrics_disabled_round_trace_is_inert(runner_fixture):
+    """Default metrics-off runs must not crash gpu_async/cpu_async rounds.
+
+    Task 9 follow-up: the round-trace machinery (begin/prepare/publish and
+    the CPU barrier record) is metrics-gated, so a metrics-disabled round
+    with proposal_length >= 1 completes normally, leaves no accumulators,
+    and produces no trace rows.
+    """
+    runner = runner_fixture
+    runtime = runner.swapatt_runtime
+    assert runtime.metrics_enabled is False  # default configuration
+    runtime._partition_generations = torch.zeros(
+        (len(runtime._layer_names), runtime._max_num_reqs), dtype=torch.int64
+    )
+    runtime.add_request("req_0")
+    slot, generation = runtime._req_id_to_slot["req_0"]
+    round_identity = runtime.freeze_round(slot, generation, req_id="req_0")
+    assert round_identity not in runtime._round_trace_accumulators
+    runner._swapatt_rounds = {"req_0": round_identity}
+    runner.speculator._rounds = {"req_0": round_identity}
+    runner.swapatt_runtime.build_target_commit_plan = mock.Mock(
+        return_value=_commit_plan_stub(proposal=1)
+    )
+    runner.sample = mock.Mock(
+        return_value=(
+            SimpleNamespace(
+                sampled_token_ids=torch.zeros(1, 1, dtype=torch.int64),
+            ),
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+        )
+    )
+    input_batch = SimpleNamespace(
+        req_ids=("req_0",),
+        num_reqs=1,
+        idx_mapping=torch.zeros(1, dtype=torch.int32),
+        idx_mapping_np=np.zeros(1, dtype=np.int32),
+        query_start_loc=torch.zeros(1, dtype=torch.int32),
+        is_prefilling_np=np.zeros(1, dtype=bool),
+        num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+        num_scheduled_tokens=np.ones(1, dtype=np.int32),
+        prefill_len_np=np.ones(1, dtype=np.int32),
+    )
+    runner._run_swapatt_target_commit(
+        input_batch=input_batch,
+        sampler_output=None,
+        num_sampled=None,
+        num_rejected=None,
+        slot_mapping=None,
+    )
+    assert runtime.drain_round_trace() == []
+
+
+def test_cpu_async_bound_runtime_name_works():
+    """Production binds ``swapatt_runtime``; cpu_async paths must read it.
+
+    Task 9 follow-up: the legacy ``_swapatt_runtime`` alias (kept for the
+    model-free tests) must not be what production reads.
+    """
+    from vllm.v1.attention.backends.swap_attn.transaction import SpecRound
+    from vllm.v1.worker.gpu.spec_decode.swapatt_self.speculator import (
+        SwapAttentionSelfSpeculator,
+    )
+
+    spec = SwapAttentionSelfSpeculator.__new__(SwapAttentionSelfSpeculator)
+    runtime = mock.Mock()
+    runtime.config.l3_backend = "cpu_async"
+    spec.swapatt_runtime = runtime
+    rounds = {
+        req_id: SpecRound(i, 0, i + 1) for i, req_id in enumerate(("r0", "r1"))
+    }
+    spec._rounds = dict(rounds)
+    spec._begin_cpu_async_step(("r0", "r1"), step=2)
+    runtime.begin_draft_step.assert_called_once_with(step=2, rounds=rounds)
+    # The legacy test-only alias still forwards to the bound runtime.
+    spec._swapatt_runtime = runtime
+    assert spec.swapatt_runtime is runtime

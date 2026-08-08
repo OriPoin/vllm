@@ -1819,47 +1819,53 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Authoritative per-round evidence rows (Task 9): prepare after
             # every target/tier plan is built but before target postprocess;
             # any pre-postprocess failure drops the pending accumulator
-            # through abort_round below.
-            for round_identity, (target_plan, tier_plans) in round_plans.items():
-                req_id = target_plan.req_ids[0]
-                batch_index = input_batch.req_ids.index(req_id)
-                proposal_length = int(target_plan.query_lens[0]) - 1
-                draft_steps, first_trigger_step = self.speculator.trace_round_metadata(
-                    req_id
-                )
-                discard = self.emitted_budget_discards.pop(req_id, None)
-                discarded_draft_count = 0
-                if discard is not None:
-                    if (
-                        discard.request_slot != round_identity.request_slot
-                        or discard.request_generation
-                        != round_identity.request_generation
-                        or discard.round_id != round_identity.round_id
-                    ):
-                        raise RuntimeError("trace budget-discard identity mismatch")
-                    discarded_draft_count = discard.discarded_draft_count
-                num_rejected_i = int(target_plan.num_rejected[0])
-                accepted_count = int(target_plan.accepted_target_input_counts[0])
-                emitted_count = int(num_sampled[batch_index].item())
-                emitted_token_ids = sampler_output.sampled_token_ids[
-                    batch_index, :emitted_count
-                ].tolist()
-                tier_dispositions = [
-                    (plan.layer_name, move.absolute_position, move.destination.name)
-                    for plan in tier_plans
-                    for move in plan.moves
-                ]
-                self.swapatt_runtime.prepare_round_trace(
-                    round_identity,
-                    num_speculative_tokens=self.num_speculative_steps,
-                    proposal_length=proposal_length,
-                    first_trigger_step=first_trigger_step,
-                    num_rejected=num_rejected_i,
-                    accepted_count=accepted_count,
-                    discarded_draft_count=discarded_draft_count,
-                    tier_dispositions=tier_dispositions,
-                    emitted_token_ids=emitted_token_ids,
-                )
+            # through abort_round below. Metrics-disabled runs keep the whole
+            # trace machinery inert (begin/record are gated the same way).
+            if self.swapatt_runtime.metrics_enabled:
+                for round_identity, (target_plan, tier_plans) in round_plans.items():
+                    req_id = target_plan.req_ids[0]
+                    batch_index = input_batch.req_ids.index(req_id)
+                    proposal_length = int(target_plan.query_lens[0]) - 1
+                    draft_steps, first_trigger_step = (
+                        self.speculator.trace_round_metadata(req_id)
+                    )
+                    discard = self.emitted_budget_discards.pop(req_id, None)
+                    discarded_draft_count = 0
+                    if discard is not None:
+                        if (
+                            discard.request_slot != round_identity.request_slot
+                            or discard.request_generation
+                            != round_identity.request_generation
+                            or discard.round_id != round_identity.round_id
+                        ):
+                            raise RuntimeError("trace budget-discard identity mismatch")
+                        discarded_draft_count = discard.discarded_draft_count
+                    num_rejected_i = int(target_plan.num_rejected[0])
+                    accepted_count = int(target_plan.accepted_target_input_counts[0])
+                    emitted_count = int(num_sampled[batch_index].item())
+                    emitted_token_ids = sampler_output.sampled_token_ids[
+                        batch_index, :emitted_count
+                    ].tolist()
+                    tier_dispositions = [
+                        (
+                            plan.layer_name,
+                            move.absolute_position,
+                            move.destination.name,
+                        )
+                        for plan in tier_plans
+                        for move in plan.moves
+                    ]
+                    self.swapatt_runtime.prepare_round_trace(
+                        round_identity,
+                        num_speculative_tokens=self.num_speculative_steps,
+                        proposal_length=proposal_length,
+                        first_trigger_step=first_trigger_step,
+                        num_rejected=num_rejected_i,
+                        accepted_count=accepted_count,
+                        discarded_draft_count=discarded_draft_count,
+                        tier_dispositions=tier_dispositions,
+                        emitted_token_ids=emitted_token_ids,
+                    )
         except Exception:
             # On any plan-build exception before postprocess, abort every
             # frozen round (canonical generation g stays unchanged) and
@@ -1917,9 +1923,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for plan in tier_plans:
                 self.swapatt_runtime.publish_l2_replica(plan)
             self.swapatt_runtime.commit_barrier(round_identity)
-            # Publish the prepared evidence row immediately after the
-            # barrier; a failure here is engine-fatal (Task 9).
-            self.swapatt_runtime.publish_round_trace(round_identity)
+            if self.swapatt_runtime.metrics_enabled:
+                # Publish the prepared evidence row immediately after the
+                # barrier; a failure here is engine-fatal (Task 9).
+                self.swapatt_runtime.publish_round_trace(round_identity)
         # 5. Release the C-owned round identity and derive the next uncomputed
         #    input position from the accepted target-input prefix. Then seed
         #    final-prefill requests, which had no target transaction this step.
