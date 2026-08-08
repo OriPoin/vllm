@@ -60,12 +60,18 @@ def test_gpu_async_bounded_eviction_evidence():
         snapshot=True,
     )
     assert snapshot is not None
+    assert len(tokens) == MAX_TOKENS, (
+        f"bounded run produced {len(tokens)} tokens, expected {MAX_TOKENS}"
+    )
     assert snapshot["custom_draft_target_kv_blocks"] == 0
+    # B = 128 + 256 + 512 = 896 < 1152 + 128 history: the bounded regime
+    # necessarily commits EVICTED dispositions, so the replay-derived
+    # evictions counter must be positive (not merely present).
+    assert snapshot["counters"]["evictions"] > 0
     # Evidence counters from spec Section 20 are present and finite.
     # ``evictions`` is a B2 replay-derived counter; ``budget_discards`` is
     # the B2 runtime counter for atomic budget discards.
     for key in (
-        "evictions",
         "promotion_interruptions",
         "max_k_completions",
         "budget_discards",

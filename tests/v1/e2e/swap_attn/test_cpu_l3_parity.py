@@ -106,7 +106,7 @@ def test_cpu_sync_gpu_sync_exact_token_parity():
     assert cpu_snapshot["active_slots"] == 0
 
 
-@pytest.mark.cpu_l3_e2e
+@pytest.mark.swapatt_e2e
 def test_gpu_async_sync_and_native_exact_token_parity():
     """gpu_async (swapatt_self K=4) must match gpu_sync and native full
     paged attention token for token under exact coverage (spec 16.1/21.5).
