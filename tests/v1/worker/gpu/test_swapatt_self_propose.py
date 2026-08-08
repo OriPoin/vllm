@@ -294,3 +294,58 @@ def test_eligibility_output_headroom():
     assert spec._request_can_draft("req_0", 0, 10, 100)
     assert not spec._request_can_draft("req_0", 0, 96, 100)
     assert not spec._request_can_draft("req_0", 0, 10, 13)
+
+
+def test_cpu_async_boundary_uses_runtime_barrier(monkeypatch):
+
+    spec = _make_speculator(4)  # existing C fixture helper
+
+    class _FakeRuntime:
+        config = type("C", (), {"l3_backend": "cpu_async"})()
+
+        def begin_draft_step(self, *, step, rounds):
+            self.begun = (step, dict(rounds))
+
+        def wait_draft_token_barrier(self, timeout=60.0):
+            return {"r0": False, "r1": True, "r2": False, "r3": False}
+
+    from vllm.v1.attention.backends.swap_attn.transaction import SpecRound
+
+    spec._swapatt_runtime = _FakeRuntime()
+    spec._rounds.update(
+        {
+            req_id: SpecRound(i, 0, 1)
+            for i, req_id in enumerate(("r0", "r1", "r2", "r3"))
+        }
+    )
+    bits = spec._cpu_async_token_boundary_bits(("r0", "r1", "r2", "r3"))
+    assert bits.tolist() == [0, 1, 0, 0]
+
+
+def test_cpu_async_step_reuses_c_frozen_rounds(monkeypatch):
+    from vllm.v1.attention.backends.swap_attn.transaction import SpecRound
+
+    spec = _make_speculator(4)
+    runtime = mock.Mock()
+    runtime.config.l3_backend = "cpu_async"
+    spec._swapatt_runtime = runtime
+    rounds = {req_id: SpecRound(i, 0, i + 1) for i, req_id in enumerate(("r0", "r1"))}
+    spec._rounds.update(rounds)
+    spec._begin_cpu_async_step(("r0", "r1"), step=2)
+    runtime.begin_draft_step.assert_called_once_with(step=2, rounds=rounds)
+    runtime.freeze_round.assert_not_called()
+
+
+def test_cpu_async_barrier_failure_clears_matching_c_rounds(monkeypatch):
+    from vllm.v1.attention.backends.swap_attn.transaction import SpecRound
+
+    spec = _make_speculator(4)
+    runtime = mock.Mock()
+    runtime.config.l3_backend = "cpu_async"
+    runtime.wait_draft_token_barrier.side_effect = RuntimeError("score failed")
+    spec._swapatt_runtime = runtime
+    rounds = {"r0": SpecRound(0, 0, 1), "r1": SpecRound(1, 0, 1)}
+    spec._rounds.update(rounds)
+    with pytest.raises(RuntimeError, match="score failed"):
+        spec._cpu_async_token_boundary_bits(("r0", "r1"))
+    assert "r0" not in spec._rounds and "r1" not in spec._rounds

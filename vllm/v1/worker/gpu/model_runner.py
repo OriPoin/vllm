@@ -19,6 +19,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from copy import deepcopy
 from typing import Any, NamedTuple
@@ -145,6 +146,33 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import KVBlockZeroer
 
 logger = init_logger(__name__)
+
+
+_VALIDATION_PRESERVE_ATEN_THREADS_ENV = "SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS"
+
+
+def _record_swapatt_model_step(method):
+    @functools.wraps(method)
+    def wrapped(self, scheduler_output, *args, **kwargs):
+        runtime = getattr(self, "swapatt_runtime", None)
+        dummy_run = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)
+        record = (
+            runtime is not None
+            and runtime.metrics_enabled
+            and scheduler_output.total_num_scheduled_tokens > 0
+            and not dummy_run
+        )
+        if not record:
+            return method(self, scheduler_output, *args, **kwargs)
+        started_ns = time.perf_counter_ns()
+        try:
+            return method(self, scheduler_output, *args, **kwargs)
+        finally:
+            elapsed_us = (time.perf_counter_ns() - started_ns) // 1_000
+            runtime.increment_counter("model_runner_step_wall_us", elapsed_us)
+            runtime.increment_counter("model_runner_steps", 1)
+
+    return wrapped
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -761,12 +789,42 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dtype=self.dtype,
             )
             self._validate_swapatt_memory_feasibility(sizing)
+            preserve_text = os.environ.get(_VALIDATION_PRESERVE_ATEN_THREADS_ENV, "0")
+            if preserve_text not in ("0", "1"):
+                raise RuntimeError(
+                    "SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS must be 0 or 1"
+                )
+            preserve_aten_threads = preserve_text == "1"
+            metrics_enabled = (
+                self.vllm_config.observability_config.swap_attention_metrics
+            )
+            if preserve_aten_threads and not swap_config.uses_cpu_l3:
+                raise RuntimeError(
+                    "ATen validation control is valid only for a CPU L3 backend"
+                )
+            if preserve_aten_threads and not metrics_enabled:
+                raise RuntimeError(
+                    "ATen validation control requires validation metrics"
+                )
+
             topology = None
             if swap_config.uses_cpu_l3:
                 topology = resolve_cpu_topology(self.device, swap_config.l3_cpu_threads)
                 saved_threads = torch.get_num_threads()
                 self.swapatt_runtime.save_torch_threads(saved_threads)
-                torch.set_num_threads(1)
+                if preserve_aten_threads:
+                    if saved_threads <= 1:
+                        raise RuntimeError(
+                            "ATen validation control requires initial threads > 1"
+                        )
+                else:
+                    torch.set_num_threads(1)
+                active_threads = torch.get_num_threads()
+                self.swapatt_runtime.record_aten_thread_state(
+                    before=saved_threads,
+                    active=active_threads,
+                    forced_one=not preserve_aten_threads,
+                )
             self.swapatt_runtime.initialize_pool(
                 contract=contract,
                 active_layers=active_layers,
@@ -1412,6 +1470,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @_record_swapatt_model_step
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,

@@ -183,7 +183,7 @@ def _make_vllm_config(**overrides):
     kv_transfer_config = None
     lora_config = None
     load_config = SimpleNamespace(load_format="hf")
-    observability_config = SimpleNamespace()
+    observability_config = SimpleNamespace(swap_attention_metrics=False)
 
     config = SimpleNamespace(
         model_config=model_config,
@@ -496,8 +496,12 @@ class TestPoolInitLifecycle:
 
         monkeypatch.setattr(mrv2, "resolve_cpu_topology", topology)
 
+        thread_state = {"count": 8}
+        monkeypatch.setattr(torch, "get_num_threads", lambda: thread_state["count"])
+
         def set_threads(count):
             order.append(f"set_num_threads({count})")
+            thread_state["count"] = count
 
         monkeypatch.setattr(torch, "set_num_threads", set_threads)
         runner._init_swapatt_pool()
@@ -567,10 +571,14 @@ class TestPoolInitLifecycle:
             "resolve_cpu_topology",
             fail_or_pass("topology", lambda device, threads: _fake_topology()),
         )
+        thread_state = {"count": 8}
+        monkeypatch.setattr(torch, "get_num_threads", lambda: thread_state["count"])
         monkeypatch.setattr(
             torch,
             "set_num_threads",
-            fail_or_pass("set_num_threads", lambda count: None),
+            fail_or_pass(
+                "set_num_threads", lambda count: thread_state.update(count=count)
+            ),
         )
         monkeypatch.setattr(
             runner.swapatt_runtime,
@@ -1218,12 +1226,19 @@ class TestCapacitySnapshot:
 class TestThreadLifecycle:
     def test_cpu_backend_sets_and_restores_torch_thread_limit(self, monkeypatch):
         calls = []
-        monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
-        monkeypatch.setattr(torch, "set_num_threads", calls.append)
+        thread_state = {"count": 8}
+        monkeypatch.setattr(torch, "get_num_threads", lambda: thread_state["count"])
+
+        def set_threads(count):
+            calls.append(count)
+            thread_state["count"] = count
+
+        monkeypatch.setattr(torch, "set_num_threads", set_threads)
         runner = _make_runner_with_swapatt("cpu_sync", monkeypatch)
         assert calls == [1]
         runner.shutdown()
         assert calls == [1, 8]
+        assert thread_state["count"] == 8
 
     def test_gpu_sync_does_not_change_torch_thread_limit(self, monkeypatch):
         calls = []
@@ -1594,3 +1609,59 @@ def test_swapatt_prompt_logprobs_run_before_target_postprocess(runner_fixture):
     )
     runner.sample_tokens(grammar_output=None)
     assert events == ["logprobs", "postprocess"]
+
+
+def test_validation_control_preserves_initial_aten_threads(monkeypatch):
+
+    runner = _make_runner_with_swapatt("cpu_sync", monkeypatch, [], init_pool=False)
+    runner.vllm_config.observability_config.swap_attention_metrics = True
+    runner.swapatt_runtime._metrics_enabled = True
+    monkeypatch.setenv("SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS", "1")
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
+    set_threads = mock.Mock()
+    monkeypatch.setattr(torch, "set_num_threads", set_threads)
+
+    runner._init_swapatt_pool()
+
+    set_threads.assert_not_called()
+    assert runner.swapatt_runtime._aten_threads_before_pool == 8
+    assert runner.swapatt_runtime._aten_threads_active == 8
+    assert runner.swapatt_runtime._aten_threads_forced_one is False
+
+
+def test_validation_control_requires_metrics(monkeypatch):
+    runner = _make_runner_with_swapatt("cpu_sync", monkeypatch, [], init_pool=False)
+    runner.vllm_config.observability_config.swap_attention_metrics = False
+    runner.swapatt_runtime._metrics_enabled = False
+    monkeypatch.setenv("SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS", "1")
+    with pytest.raises(RuntimeError, match="validation.*metrics"):
+        runner._init_swapatt_pool()
+
+
+def test_validation_control_rejects_malformed_value(monkeypatch):
+    runner = _make_runner_with_swapatt("cpu_sync", monkeypatch, [], init_pool=False)
+    monkeypatch.setenv("SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS", "yes")
+    with pytest.raises(RuntimeError, match="must be 0 or 1"):
+        runner._init_swapatt_pool()
+
+
+def test_model_step_timer_records_only_real_steps(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    runtime = mock.Mock()
+    runtime.metrics_enabled = True
+    runner = SimpleNamespace(swapatt_runtime=runtime)
+    monkeypatch.setattr(
+        mrv2.time, "perf_counter_ns", mock.Mock(side_effect=[1_000, 4_000])
+    )
+
+    @mrv2._record_swapatt_model_step
+    def body(self, scheduler_output, **kwargs):
+        return "ok"
+
+    scheduled = SimpleNamespace(total_num_scheduled_tokens=1)
+    assert body(runner, scheduled) == "ok"
+    runtime.increment_counter.assert_any_call("model_runner_step_wall_us", 3)
+    runtime.increment_counter.assert_any_call("model_runner_steps", 1)

@@ -628,6 +628,47 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             )
         return copied_view[:, 0].numpy()
 
+    def _cpu_async_token_boundary_bits(
+        self, active_req_ids: tuple[str, ...]
+    ) -> np.ndarray:
+        """CPU twin of ``_token_boundary_bits`` (Subproject D).
+
+        Waits the strict complete-token barrier and maps the per-request
+        trigger map onto the packed active space in request order.
+        """
+        rounds = {req_id: self.frozen_round(req_id) for req_id in active_req_ids}
+        try:
+            triggers = self._swapatt_runtime.wait_draft_token_barrier()
+        except Exception:
+            try:
+                self._swapatt_runtime.abort_draft_step(
+                    "cpu_async_token_boundary_failure"
+                )
+            finally:
+                for req_id, round_identity in rounds.items():
+                    if self._rounds.get(req_id) == round_identity:
+                        self.complete_round(req_id, round_identity)
+            raise
+        bits = np.zeros(len(active_req_ids), dtype=np.int64)
+        if set(triggers) != set(active_req_ids):
+            self._swapatt_runtime.abort_rounds_if_live(
+                tuple(rounds.values()), "cpu_async_missing_boundary_result"
+            )
+            for req_id, round_identity in rounds.items():
+                if self._rounds.get(req_id) == round_identity:
+                    self.complete_round(req_id, round_identity)
+            raise RuntimeError("cpu_async boundary result set mismatch")
+        for i, req_id in enumerate(active_req_ids):
+            bits[i] = 1 if triggers[req_id] else 0
+        return bits
+
+    def _begin_cpu_async_step(self, active_req_ids: tuple[str, ...], step: int) -> None:
+        """Bind this CPU step to C's already-frozen live round identities."""
+        self._swapatt_runtime.begin_draft_step(
+            step=step,
+            rounds={req_id: self.frozen_round(req_id) for req_id in active_req_ids},
+        )
+
     def _record_trigger_status_copy(self, copied_view: torch.Tensor) -> None:
         if copied_view.dtype != torch.int64 or copied_view.ndim != 2:
             raise RuntimeError("invalid trigger/status D2H view")
@@ -781,12 +822,33 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self._draft_slot_by_layer_position[req_id][
                         (layer_name, position)
                     ] = (cache_group, physical_slot)
-            tokens = self._run_one_draft_step(packed, step)
+            if self._swapatt_runtime.config.l3_backend == "cpu_async":
+                self._begin_cpu_async_step(packed.req_ids, step)
+            try:
+                tokens = self._run_one_draft_step(packed, step)
+            except Exception:
+                if self._swapatt_runtime.config.l3_backend == "cpu_async":
+                    rounds = {
+                        req_id: self._rounds.get(req_id) for req_id in packed.req_ids
+                    }
+                    try:
+                        self._swapatt_runtime.abort_draft_step("draft_forward_failed")
+                    finally:
+                        for req_id, round_identity in rounds.items():
+                            if (
+                                round_identity is not None
+                                and self._rounds.get(req_id) == round_identity
+                            ):
+                                self.complete_round(req_id, round_identity)
+                raise
             self.draft_tokens[packed.indices, step - 1] = tokens
 
             # Token boundary: OR-reduce layer trigger bits per request, copy the
             # bounded bitset D2H, synchronize, then resolve the state machine.
-            bits = self._token_boundary_bits(packed)
+            if self._swapatt_runtime.config.l3_backend == "cpu_async":
+                bits = self._cpu_async_token_boundary_bits(packed.req_ids)
+            else:
+                bits = self._token_boundary_bits(packed)
             lengths, first_triggers = resolve_token_boundary(
                 packed.req_ids, bits, self.num_speculative_steps, step
             )

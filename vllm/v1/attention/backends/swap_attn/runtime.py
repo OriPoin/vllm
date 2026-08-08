@@ -153,6 +153,8 @@ class SwapAttentionRuntimeCounters:
     strict_score_trace_d2h_bytes: int = 0
     target_cpu_wait_us: int = 0
     cpu_timeout_poisons: int = 0
+    model_runner_step_wall_us: int = 0
+    model_runner_steps: int = 0
 
 
 _SCORE_BARRIER_TIMEOUT_S = 60.0
@@ -473,6 +475,9 @@ class SwapAttentionRuntime:
         self._generation_lock = threading.Lock()
         self._closed: bool = False
         self._saved_torch_threads: int | None = None
+        self._aten_threads_before_pool: int | None = None
+        self._aten_threads_active: int | None = None
+        self._aten_threads_forced_one: bool | None = None
         self._partition_generations = torch.zeros((0,), dtype=torch.int64)
         self._round_ids: list[int] = [0] * max_num_reqs
         self._rounds: dict[SpecRound, _RoundRecord] = {}
@@ -1552,6 +1557,23 @@ class SwapAttentionRuntime:
 
     def save_torch_threads(self, count: int) -> None:
         self._saved_torch_threads = count
+
+    @property
+    def metrics_enabled(self) -> bool:
+        return self._metrics_enabled
+
+    def record_aten_thread_state(
+        self, *, before: int, active: int, forced_one: bool
+    ) -> None:
+        if before < 1 or active < 1:
+            raise RuntimeError("SwapAttention: invalid ATen thread count")
+        if forced_one and active != 1:
+            raise RuntimeError("SwapAttention: ATen single-thread setting failed")
+        if not forced_one and active != before:
+            raise RuntimeError("SwapAttention: ATen validation control changed count")
+        self._aten_threads_before_pool = before
+        self._aten_threads_active = active
+        self._aten_threads_forced_one = forced_one
 
     def get_layer_state(self, req_id: str, layer_name: str) -> SwapAttentionLayerState:
         entry = self._req_id_to_slot.get(req_id)
