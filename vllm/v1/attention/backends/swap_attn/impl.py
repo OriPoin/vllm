@@ -21,6 +21,7 @@ from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.attention.backends.swap_attn.transaction import (
     OverlayState,
     SlotOverlay,
+    SpecRound,
 )
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
@@ -115,6 +116,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
         output_block: torch.Tensor,
         *,
         include_cold: bool = True,
+        round_identity: SpecRound | None = None,
+        abs_start: int = 0,
     ) -> None:
         from vllm.v1.attention.backends.swap_attn.partial_attention import (
             KvSpan,
@@ -176,7 +179,21 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     if runtime.config.uses_l3
                     else 0
                 )
-                if l3_fill == 0:
+                if runtime.config.l3_backend == "cpu_async":
+                    runtime.record_target_query_ready()
+                    runtime.compute_cpu_l3_partial_async(
+                        round_identity,
+                        req_id,
+                        layer_name,
+                        query_block,
+                        position_start=abs_start,
+                        destination=states.cold,
+                    )
+                    torch.cuda.current_stream().wait_event(
+                        runtime.target_result_h2d_event
+                    )
+                    runtime.wait_target_result_h2d()
+                elif l3_fill == 0:
                     empty_partial_state_(states.cold)
                 elif runtime.config.uses_cpu_l3:
                     runtime.compute_cpu_l3_partial_into(
@@ -671,6 +688,8 @@ class SwapAttentionImpl(TritonAttentionImpl):
                     key[q_start:q_end].contiguous(),
                     value[q_start:q_end].contiguous(),
                     output[q_start:q_end],
+                    round_identity=frozen_rounds.get(req_id),
+                    abs_start=int(num_computed[i]),
                 )
                 continue
             self._direct_decode_span(
@@ -714,15 +733,35 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 output[q_start:q_end],
             )
 
+        # Frozen SpecRound identities and the layer->kv-cache-group binding
+        # arrive through the forward context (Task 7 prepare_target_rounds;
+        # Task 8 swapatt_cache_groups); cpu_async needs the round to journal
+        # the pinned lease query into the B2 accepted-query journal.
+        target_rounds = ctx.additional_kwargs.get("swapatt_rounds") or {}
+        for i, req_id in enumerate(req_ids):
+            if swapatt_ctx.is_prefilling[i] or i in direct_spans:
+                continue
+            state = runtime.require_layer_state(req_id, layer_name)
+            q_start = int(q_start_np[i])
+            q_end = q_start + int(num_scheduled[i])
+            self._target_partial_attention(
+                runtime,
+                state,
+                req_id,
+                layer_name,
+                query[q_start:q_end].contiguous(),
+                key[q_start:q_end].contiguous(),
+                value[q_start:q_end].contiguous(),
+                output[q_start:q_end],
+                round_identity=target_rounds.get(req_id),
+                abs_start=int(num_computed[i]),
+            )
+
         # B2 P7: record every active-layer target query row and publish the
         # per-row overlay transition (DRAFT -> TARGET for already-drafted
         # positions, RESERVED -> TARGET for the final proposed row) before
         # the query activation expires (2026-08-03 spec Section 14 / B2 item
-        # 3). The frozen SpecRound and the layer->kv-cache-group binding
-        # arrive through the forward context (Task 7 prepare_target_rounds;
-        # Task 8 swapatt_cache_groups). Requests without a round (sync
-        # backends, prefills) are skipped.
-        target_rounds = ctx.additional_kwargs.get("swapatt_rounds") or {}
+        # 3). Requests without a round (sync backends, prefills) are skipped.
         if target_rounds:
             cache_groups = ctx.additional_kwargs.get("swapatt_cache_groups") or {}
             for i, req_id in enumerate(req_ids):

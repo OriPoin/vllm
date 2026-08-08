@@ -474,6 +474,8 @@ class SwapAttentionRuntime:
         self._slot_generations: list[int] = [0] * max_num_reqs
         self._generation_lock = threading.Lock()
         self._closed: bool = False
+        self._target_lease = None
+        self._target_result_enqueued: bool = False
         self._saved_torch_threads: int | None = None
         self._aten_threads_before_pool: int | None = None
         self._aten_threads_active: int | None = None
@@ -1202,6 +1204,11 @@ class SwapAttentionRuntime:
             raise RuntimeError("SwapAttention: q_ready outside a draft step")
         self._q_ready_events[li].record(torch.cuda.current_stream())
 
+    def record_target_query_ready(self) -> None:
+        if self._transfer_stream is None:
+            raise RuntimeError("SwapAttention: cpu_async transfer stream missing")
+        self._target_q_ready_event.record(torch.cuda.current_stream())
+
     def enqueue_draft_score_transfers(
         self, layer_name: str, query: torch.Tensor, req_ids: tuple[str, ...]
     ) -> None:
@@ -1525,14 +1532,38 @@ class SwapAttentionRuntime:
 
         shutdown_error: BaseException | None = None
         if self._cpu_executor is not None:
+            executor = self._cpu_executor
+            if self._target_lease is not None and self._target_result_enqueued:
+                # The result H2D is queued: wait it out, then release the
+                # lease before the pool is closed.
+                try:
+                    self._target_result_h2d_event.synchronize()
+                except BaseException as exc:
+                    shutdown_error = shutdown_error or exc
+                try:
+                    executor.release(self._target_lease)
+                except BaseException as exc:
+                    shutdown_error = shutdown_error or exc
+                self._target_lease = None
+                self._target_result_enqueued = False
             try:
-                self._cpu_executor.wait_score_all(timeout=_SCORE_BARRIER_TIMEOUT_S)
+                executor.wait_score_all(timeout=_SCORE_BARRIER_TIMEOUT_S)
             except BaseException as exc:
                 shutdown_error = shutdown_error or exc
             try:
-                self._cpu_executor.close()
+                executor.close()
             except BaseException as exc:
                 shutdown_error = shutdown_error or exc
+            if self._target_lease is not None:
+                # CPU computation failed or timed out before the result H2D
+                # was enqueued; the pool is closed and joined, so no worker
+                # can still write the lease. Release it only now.
+                try:
+                    executor.release(self._target_lease)
+                except BaseException as exc:
+                    shutdown_error = shutdown_error or exc
+                self._target_lease = None
+                self._target_result_enqueued = False
             self._cpu_executor = None
         self._transfer_stream = None
 
@@ -2421,6 +2452,115 @@ class SwapAttentionRuntime:
             validate_partial_state_values_cuda(destination)
         finally:
             self._cpu_executor.release(lease)
+
+    @property
+    def target_result_h2d_event(self) -> torch.cuda.Event:
+        return self._target_result_h2d_event
+
+    def compute_cpu_l3_partial_async(
+        self,
+        round_identity: SpecRound,
+        req_id: str,
+        layer_name: str,
+        query_block: torch.Tensor,
+        position_start: int,
+        destination: PartialAttentionState,
+    ) -> None:
+        """Streamed CPU cold-static partial attention for cpu_async target mode.
+
+        Transfer order on the runtime transfer stream: wait ``q_ready``,
+        copy the query block into the pooled lease, record ``d2h_done``;
+        host-sync the event, copy the pinned query CPU-to-CPU into B2's
+        accepted-query journal, then run the CPU ``partial`` job over the
+        full retained L3 (``row_indices=l3_scan[:l3_fill]``, B2 P13). A
+        non-empty partial copies FP32 output/LSE into ``destination`` and
+        records ``result_h2d_done``. Empty L3 still journals the query and
+        transfers the fixed empty-state sentinel, but dispatches no CPU task.
+        """
+        if self._closed:
+            raise RuntimeError("SwapAttention runtime is closed")
+        if self._cpu_executor is None:
+            raise RuntimeError("SwapAttention: CPU partial executor is not initialized")
+        if self._config.l3_backend != "cpu_async":
+            raise RuntimeError("compute_cpu_l3_partial_async requires cpu_async")
+        if self._target_lease is not None:
+            raise RuntimeError("SwapAttention: target CPU lease already held")
+        slot, li = self._resolve(req_id, layer_name)
+        l3_fill = int(self._pools["l3_fill"][li, slot].item())
+        lease = self._cpu_executor.lease(query_block.shape[0])
+        self._target_lease = lease
+        self._target_result_enqueued = False
+        with torch.cuda.stream(self._transfer_stream):
+            self._transfer_stream.wait_event(self._target_q_ready_event)
+            lease.query.copy_(query_block)
+            self._target_d2h_done_event.record(self._transfer_stream)
+        self.increment_counter(
+            "target_query_d2h_bytes",
+            query_block.numel() * query_block.element_size(),
+        )
+        self.increment_counter("target_query_rows_total", query_block.shape[0])
+        self.increment_counter(
+            "l3_fill_layer_transaction_rows",
+            query_block.shape[0] * l3_fill,
+        )
+        self._target_d2h_done_event.synchronize()
+        self.record_target_query_journal(
+            round_identity,
+            req_id,
+            layer_name,
+            lease.query,
+            position_start=position_start,
+        )
+        if l3_fill == 0:
+            empty_partial_state_(lease.state)
+        else:
+            keys = self._pools["cold_k"][li, slot]
+            values = self._pools["cold_v"][li, slot]
+            # l3_scan lives on the device; the CPU workers index pinned
+            # cold K/V with these row ids, so fetch the small slice host-side
+            # (same per-round D2H metadata pattern as prepare_cpu_draft_round).
+            row_indices = self._pools["l3_scan"][li, slot, :l3_fill].cpu()
+            num_kv_groups = self._q_heads // self._kv_heads
+            scale = self._head_dim**-0.5
+            try:
+                self._cpu_executor.compute_into(
+                    lease,
+                    keys,
+                    values,
+                    l3_fill,
+                    num_kv_groups,
+                    scale,
+                    row_indices=row_indices,
+                )
+            except BaseException:
+                self.increment_counter("cpu_partial_failures")
+                # Do not release storage workers may still write after a timeout.
+                # Engine-fatal teardown joins the poisoned pool before releasing it.
+                raise
+            self.increment_counter("cpu_partial_tasks")
+        with torch.cuda.stream(self._transfer_stream):
+            destination.output.copy_(lease.state.output)
+            destination.lse.copy_(lease.state.lse)
+            self.increment_counter(
+                "partial_result_h2d_bytes",
+                (destination.output.numel() + destination.lse.numel()) * 4,
+            )
+            self._target_result_h2d_event.record(self._transfer_stream)
+            self._target_result_enqueued = True
+        destination.is_empty = l3_fill == 0
+
+    def wait_target_result_h2d(self) -> None:
+        """Event-safe release of the target CPU lease after the result H2D."""
+        if self._target_lease is None:
+            raise RuntimeError("SwapAttention: no cpu_async target transfer in flight")
+        start = time.monotonic()
+        self._target_result_h2d_event.synchronize()
+        self.increment_counter(
+            "target_cpu_wait_us", int((time.monotonic() - start) * 1e6)
+        )
+        self._cpu_executor.release(self._target_lease)
+        self._target_lease = None
+        self._target_result_enqueued = False
 
     # ------------------------------------------------------------------
     # Snapshot
