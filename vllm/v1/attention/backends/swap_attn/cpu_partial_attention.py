@@ -29,10 +29,15 @@ from vllm.utils.cpu_resource_utils import get_allowed_cpu_list
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
     PartialAttentionState,
 )
+from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
+from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    cpu_retention_scores_into,
+)
 
 _PAGE_SIZE = 4096
 _STARTUP_TIMEOUT_S = 30.0
 _GENERATION_TIMEOUT_S = 60.0
+_SHUTDOWN_TIMEOUT_S = 60.0
 _THREAD_PREFIX = "swapatt-cpu-l3-"
 
 _HEAD_DIM = 128
@@ -216,6 +221,37 @@ class _WorkerJob:
         self.alloc_result: torch.Tensor | None = None
 
 
+_SCORE_TIMEOUT_S = 60.0
+
+
+@dataclass
+class _ScoreDescriptor:
+    """One mutable, reusable retention-score record in the bounded ring."""
+
+    __slots__ = (
+        "generation",
+        "query",
+        "keys",
+        "score_out",
+        "kv_fill",
+        "num_kv_groups",
+        "scale",
+        "completed",
+        "error",
+    )
+
+    def __init__(self) -> None:
+        self.generation: int = 0
+        self.query: torch.Tensor | None = None
+        self.keys: torch.Tensor | None = None
+        self.score_out: torch.Tensor | None = None
+        self.kv_fill: int = 0
+        self.num_kv_groups: int = 1
+        self.scale: float = 1.0
+        self.completed: int = 0
+        self.error: BaseException | None = None
+
+
 def _zero_storage_bytes(
     tensors: tuple[torch.Tensor, ...], start: int, stop: int
 ) -> None:
@@ -242,9 +278,9 @@ class CpuPartialAttentionPool:
     table per supported work count (``rows * q_heads`` for rows 1 through
     ``max_target_rows``), so ``compute_into()`` only updates references and
     scalars in existing records. A failed generation is permanently poisoned:
-    the first worker exception is stored and re-raised by every later
-    ``compute_into()`` call. The single workspace is guarded by a
-    non-reentrant lock, and ``close()`` is idempotent.
+    the first worker exception is stored and re-raised by every later pool
+    call. The single workspace is guarded by a reentrant lock shared with the
+    worker condition, and ``close()`` performs bounded joins of every worker.
     """
 
     def __init__(
@@ -254,6 +290,8 @@ class CpuPartialAttentionPool:
         q_heads: int,
         kv_heads: int,
         head_dim: int,
+        max_score_rows: int = 0,
+        score_capacity: int = 0,
     ) -> None:
         if max_target_rows < 1:
             raise ValueError(f"max_target_rows must be >= 1, got {max_target_rows}")
@@ -272,8 +310,8 @@ class CpuPartialAttentionPool:
         self._head_dim = head_dim
         self._n_workers = n_workers
 
-        self._lock = threading.Lock()
-        self._cond = threading.Condition()
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._closed = False
         self._generation = 0
         self._completed = 0
@@ -281,6 +319,7 @@ class CpuPartialAttentionPool:
         self._started = 0
         self._startup_results = [False] * n_workers
         self._stored_error: BaseException | None = None
+        self._poisoned = False
         self._held_lease: CpuPartialAttentionLease | None = None
 
         self._jobs = [_WorkerJob() for _ in range(n_workers)]
@@ -288,6 +327,21 @@ class CpuPartialAttentionPool:
             rows * q_heads: self._static_partition(rows * q_heads, n_workers)
             for rows in range(1, max_target_rows + 1)
         }
+
+        if max_score_rows < 0:
+            raise ValueError("max_score_rows must be >= 0")
+        if score_capacity < 0:
+            raise ValueError("score_capacity must be >= 0")
+        self._max_score_rows = max_score_rows
+        self._score_capacity = score_capacity
+        self._score_partitions = {
+            count: self._static_partition(count, n_workers)
+            for count in range(1, max_score_rows + 1)
+        }
+        self._score_ring = [_ScoreDescriptor() for _ in range(score_capacity)]
+        self._score_gen = 0
+        self._score_done = 0
+        self._score_worker_done = [0] * n_workers
 
         self._threads = [
             threading.Thread(
@@ -360,6 +414,7 @@ class CpuPartialAttentionPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
+            self._raise_if_poisoned()
             if rows < 1 or rows > self._max_rows:
                 raise ValueError(f"rows must be in [1, {self._max_rows}], got {rows}")
             if self._held_lease is not None:
@@ -409,8 +464,7 @@ class CpuPartialAttentionPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
-            if self._stored_error is not None:
-                raise self._stored_error
+            self._raise_if_poisoned()
             if self._held_lease is not lease:
                 raise RuntimeError("lease is not the currently held lease")
             work_count = lease.rows * self._q_heads
@@ -428,11 +482,12 @@ class CpuPartialAttentionPool:
                 job.scale = scale
                 job.row_indices = row_indices
                 job.work_range = partition[index]
-            self._publish("compute", self._n_workers)
+            self._publish("partial", self._n_workers)
             self._wait_completion()
             for job in self._jobs:
                 if job.error is not None:
                     self._stored_error = job.error
+                    self._poisoned = True
                     raise self._stored_error
             lease.state.is_empty = False
 
@@ -443,6 +498,7 @@ class CpuPartialAttentionPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
+            self._raise_if_poisoned()
             job = self._jobs[0]
             job.alloc_shape = tuple(shape)
             job.alloc_dtype = dtype
@@ -451,6 +507,7 @@ class CpuPartialAttentionPool:
             self._wait_completion()
             if job.error is not None:
                 self._stored_error = job.error
+                self._poisoned = True
                 raise self._stored_error
             result = job.alloc_result
             assert result is not None
@@ -466,6 +523,7 @@ class CpuPartialAttentionPool:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
+            self._raise_if_poisoned()
             total = sum(tensor.untyped_storage().nbytes() for tensor in tensors)
             pages_total = (total + _PAGE_SIZE - 1) // _PAGE_SIZE
             base, remainder = divmod(pages_total, self._n_workers)
@@ -479,12 +537,103 @@ class CpuPartialAttentionPool:
             for index, job in enumerate(self._jobs):
                 job.tensors = tuple(tensors)
                 job.touch_start, job.touch_stop = ranges[index]
-            self._publish("touch", self._n_workers)
+            self._publish("first_touch", self._n_workers)
             self._wait_completion()
             for job in self._jobs:
                 if job.error is not None:
                     self._stored_error = job.error
+                    self._poisoned = True
                     raise self._stored_error
+
+    # ------------------------------------------------------------------
+    # Score channel
+    # ------------------------------------------------------------------
+
+    @property
+    def pending_score_count(self) -> int:
+        with self._cond:
+            return self._score_gen - self._score_done
+
+    @property
+    def poisoned(self) -> bool:
+        with self._cond:
+            return self._poisoned
+
+    def _raise_if_poisoned(self) -> None:
+        if self._poisoned:
+            assert self._stored_error is not None
+            raise self._stored_error
+
+    def publish_score(
+        self,
+        *,
+        query: torch.Tensor,
+        keys: torch.Tensor,
+        kv_fill: int,
+        num_kv_groups: int,
+        scale: float,
+        score_out: torch.Tensor,
+    ) -> int:
+        """Enqueue one retention-score descriptor; returns its generation.
+
+        Nonblocking. The bounded ring is sized by ``score_capacity``; the
+        runtime contract publishes at most one draft token's jobs per step
+        and drains with ``wait_score_all`` before the next step, so the ring
+        never wraps over in-flight descriptors. A poisoned pool rejects new
+        work.
+        """
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("CPU partial-attention pool is closed")
+            self._raise_if_poisoned()
+            if kv_fill < 1 or kv_fill > self._max_score_rows:
+                raise ValueError(
+                    f"kv_fill ({kv_fill}) outside [1, {self._max_score_rows}]"
+                )
+            if (
+                self._score_capacity == 0
+                or self._score_gen - self._score_done >= self._score_capacity
+            ):
+                raise RuntimeError("score queue full")
+            self._score_gen += 1
+            desc = self._score_ring[(self._score_gen - 1) % self._score_capacity]
+            desc.generation = self._score_gen
+            desc.query = query
+            desc.keys = keys
+            desc.score_out = score_out
+            desc.kv_fill = kv_fill
+            desc.num_kv_groups = num_kv_groups
+            desc.scale = scale
+            desc.completed = 0
+            desc.error = None
+            self._cond.notify_all()
+            return desc.generation
+
+    def wait_score_all(self, timeout: float = _SCORE_TIMEOUT_S) -> None:
+        """Block until every published descriptor completes.
+
+        A worker exception or a generation timeout poisons the pool
+        permanently: ``_stored_error`` is set and every later pool call
+        raises it.
+        """
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            target_generation = self._score_gen
+            while self._score_done < target_generation and self._stored_error is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self._stored_error is None:
+                        self._stored_error = RuntimeError(
+                            "CPU retention-score generation timed out"
+                        )
+                    self._poisoned = True
+                    raise self._stored_error
+                self._cond.wait(remaining)
+            if self._stored_error is not None:
+                self._poisoned = True
+                raise self._stored_error
 
     # ------------------------------------------------------------------
     # Worker machinery
@@ -508,9 +657,12 @@ class CpuPartialAttentionPool:
             while self._completed < self._target:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RuntimeError(
-                        "CPU partial-attention pool generation timed out"
-                    )
+                    if self._stored_error is None:
+                        self._stored_error = RuntimeError(
+                            "CPU partial-attention pool generation timed out"
+                        )
+                    self._poisoned = True
+                    raise self._stored_error
                 self._cond.wait(remaining)
 
     def _wait_startup(self) -> None:
@@ -526,7 +678,7 @@ class CpuPartialAttentionPool:
                 self._cond.wait(remaining)
 
     def _execute_job(self, job: _WorkerJob) -> None:
-        if job.kind == "compute":
+        if job.kind == "partial":
             assert job.query is not None
             assert job.keys is not None
             assert job.values is not None
@@ -552,13 +704,29 @@ class CpuPartialAttentionPool:
                 job.lse,
                 job.work_range,
             )
-        elif job.kind == "touch":
+        elif job.kind == "first_touch":
             _zero_storage_bytes(job.tensors, job.touch_start, job.touch_stop)
         elif job.kind == "alloc":
             assert job.alloc_dtype is not None
             job.alloc_result = torch.empty(
                 job.alloc_shape, dtype=job.alloc_dtype, pin_memory=True
             )
+
+    def _execute_score(self, desc: _ScoreDescriptor, index: int) -> None:
+        assert desc.query is not None and desc.keys is not None
+        assert desc.score_out is not None
+        shards = self._score_partitions[desc.kv_fill]
+        start, stop = shards[index].start, shards[index].stop
+        if start >= stop:
+            return
+        cpu_retention_scores_into(
+            desc.score_out[start:stop],
+            desc.query,
+            desc.keys,
+            IndexedKeySpan(start, stop - start),
+            desc.scale,
+            desc.num_kv_groups,
+        )
 
     def _worker_loop(self, index: int, cpu_id: int) -> None:
         affinity_ok = False
@@ -574,36 +742,77 @@ class CpuPartialAttentionPool:
             self._started += 1
             self._cond.notify_all()
         while True:
+            desc: _ScoreDescriptor | None = None
             with self._cond:
-                while job.generation == job.done_generation and not self._closed:
+                while (
+                    job.generation == job.done_generation
+                    and self._score_worker_done[index] >= self._score_gen
+                    and not self._closed
+                ):
                     self._cond.wait()
                 if self._closed:
                     return
-                generation = job.generation
+                if job.generation != job.done_generation:
+                    generation = job.generation
+                else:
+                    generation = self._score_worker_done[index] + 1
+                    desc = self._score_ring[(generation - 1) % self._score_capacity]
+                    if desc.generation != generation:
+                        if self._stored_error is None:
+                            self._stored_error = RuntimeError(
+                                "score ring generation mismatch"
+                            )
+                        self._poisoned = True
+                        self._cond.notify_all()
+                        return
             error: BaseException | None = None
             try:
-                self._execute_job(job)
+                if desc is not None:
+                    self._execute_score(desc, index)
+                else:
+                    self._execute_job(job)
             except Exception as exc:
                 error = exc
             with self._cond:
-                job.done_generation = generation
-                job.error = error
-                self._completed += 1
+                if desc is not None:
+                    self._score_worker_done[index] = generation
+                    desc.completed += 1
+                    if error is not None and desc.error is None:
+                        desc.error = error
+                    if desc.completed == self._n_workers:
+                        if generation != self._score_done + 1:
+                            raise RuntimeError("score completion reordered")
+                        self._score_done = generation
+                        if desc.error is not None and self._stored_error is None:
+                            self._stored_error = desc.error
+                            self._poisoned = True
+                else:
+                    job.done_generation = generation
+                    job.error = error
+                    self._completed += 1
                 self._cond.notify_all()
 
     def close(self) -> None:
-        """Set the closed flag, notify all workers, and join each thread.
+        """Set the closed flag, notify the shared condition, and join workers.
 
-        Idempotent: a second call is a no-op and no worker survives teardown.
+        Joins all workers against one ``_SHUTDOWN_TIMEOUT_S`` deadline and
+        raises a ``RuntimeError`` naming any still-live worker. Repeated
+        calls retry the bounded joins rather than returning before liveness
+        is checked.
         """
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
         with self._cond:
             self._cond.notify_all()
+        deadline = time.monotonic() + _SHUTDOWN_TIMEOUT_S
         for thread in self._threads:
-            thread.join()
+            remaining = deadline - time.monotonic()
+            thread.join(remaining)
+            if thread.is_alive():
+                raise RuntimeError(
+                    f"CPU partial-attention worker {thread.name} still alive "
+                    f"after {_SHUTDOWN_TIMEOUT_S:.0f}s shutdown deadline"
+                )
 
 
 def cpu_partial_attention(

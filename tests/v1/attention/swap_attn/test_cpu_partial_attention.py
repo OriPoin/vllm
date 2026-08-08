@@ -30,6 +30,10 @@ from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
     cpu_partial_attention,
     resolve_cpu_topology,
 )
+from vllm.v1.attention.backends.swap_attn.retention import IndexedKeySpan
+from vllm.v1.attention.backends.swap_attn.retention_scores import (
+    cpu_retention_scores_into,
+)
 
 _NATIVE_OP = torch.ops._C.swapatt_cpu_partial_attention
 
@@ -625,3 +629,163 @@ def test_cpu_indexed_rows_match_dense_bits(monkeypatch):
     )
     torch.testing.assert_close(lease.state.lse, expected.lse, atol=1e-5, rtol=1e-5)
     pool.close()
+
+
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""retention_score channel tests for the fixed CPU pool (Subproject D)."""
+
+Q_HEADS, KV_HEADS, HEAD_DIM = 16, 8, 128
+
+
+def _topology(n: int) -> CpuTopology:
+    return CpuTopology(
+        requested_threads=n,
+        resolved_threads=n,
+        resolved_cpu_ids=tuple(range(n)),
+        gpu_pci_bus_id=None,
+        gpu_numa_node=None,
+        affinity_pinned=True,
+        warnings=(),
+        fallback_kind="none",
+    )
+
+
+def _score_pool(n: int = 2, max_score_rows: int = 64, capacity: int = 8):
+    return CpuPartialAttentionPool(
+        _topology(n),
+        max_target_rows=5,
+        q_heads=Q_HEADS,
+        kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        max_score_rows=max_score_rows,
+        score_capacity=capacity,
+    )
+
+
+def _publish(pool, *, rows: int = 16, head_dim: int = HEAD_DIM):
+    query = torch.randn(Q_HEADS, HEAD_DIM, dtype=torch.float16)
+    keys = torch.randn(rows, KV_HEADS, head_dim, dtype=torch.float16)
+    return pool.publish_score(
+        query=query,
+        keys=keys,
+        kv_fill=rows,
+        num_kv_groups=Q_HEADS // KV_HEADS,
+        scale=HEAD_DIM**-0.5,
+        score_out=torch.empty(rows, dtype=torch.float32),
+    )
+
+
+def test_score_channel_publishes_and_completes():
+    pool = _score_pool()
+    gen = _publish(pool, rows=16)
+    assert gen == 1
+    assert pool.pending_score_count == 1
+    pool.wait_score_all()
+    assert pool.pending_score_count == 0
+    pool.close()
+
+
+def test_score_partition_writes_disjoint_slices():
+    pool = _score_pool(n=4)
+    query = torch.randn(Q_HEADS, HEAD_DIM, dtype=torch.float16)
+    keys = torch.randn(64, KV_HEADS, HEAD_DIM, dtype=torch.float16)
+    scores = torch.empty(64, dtype=torch.float32)
+    pool.publish_score(
+        query=query,
+        keys=keys,
+        kv_fill=64,
+        num_kv_groups=Q_HEADS // KV_HEADS,
+        scale=HEAD_DIM**-0.5,
+        score_out=scores,
+    )
+    pool.wait_score_all()
+    reference = torch.empty_like(scores)
+    cpu_retention_scores_into(
+        reference,
+        query,
+        keys,
+        IndexedKeySpan(0, 64),
+        HEAD_DIM**-0.5,
+        Q_HEADS // KV_HEADS,
+    )
+    assert torch.equal(scores, reference)
+    pool.close()
+
+
+def test_score_queue_capacity_bounded():
+    pool = _score_pool(capacity=1)
+    original = pool._execute_score
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(desc, index):
+        entered.set()
+        release.wait(1.0)
+        return original(desc, index)
+
+    pool._execute_score = blocked
+    _publish(pool, rows=4)
+    assert entered.wait(1.0)
+    with pytest.raises(RuntimeError, match="score queue"):
+        _publish(pool, rows=4)
+    release.set()
+    pool.wait_score_all()
+    pool.close()
+
+
+def test_score_worker_error_poisons_pool():
+    pool = _score_pool()
+    _publish(pool, rows=4, head_dim=64)  # invalid head dim -> worker error
+    with pytest.raises((RuntimeError, ValueError)):
+        pool.wait_score_all()
+    with pytest.raises((RuntimeError, ValueError)):
+        _publish(pool, rows=4)
+    pool.close()
+
+
+def test_score_timeout_permanently_poisons_pool(monkeypatch):
+    pool = _score_pool()
+    original = pool._execute_score
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(desc, index):
+        entered.set()
+        release.wait(1.0)
+        return original(desc, index)
+
+    monkeypatch.setattr(pool, "_execute_score", blocked)
+    _publish(pool, rows=4)
+    assert entered.wait(1.0)
+    with pytest.raises(RuntimeError, match="timed out"):
+        pool.wait_score_all(timeout=0.001)
+    with pytest.raises(RuntimeError, match="timed out"):
+        _publish(pool, rows=4)
+    assert pool._poisoned
+    release.set()
+    pool.close()
+
+
+def test_partial_and_score_kinds_share_workers():
+    pool = _score_pool(n=2)
+    lease = pool.lease(1)
+    pool.compute_into(
+        lease,
+        torch.randn(4, KV_HEADS, HEAD_DIM, dtype=torch.float16),
+        torch.randn(4, KV_HEADS, HEAD_DIM, dtype=torch.float16),
+        4,
+        Q_HEADS // KV_HEADS,
+        HEAD_DIM**-0.5,
+    )
+    pool.release(lease)
+    _publish(pool, rows=8)
+    pool.wait_score_all()
+    pool.close()
+
+
+def test_publish_after_close_raises():
+    pool = _score_pool()
+    pool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        _publish(pool, rows=4)
