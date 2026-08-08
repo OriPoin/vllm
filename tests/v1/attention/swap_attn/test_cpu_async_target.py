@@ -379,3 +379,66 @@ def test_target_lease_single_holder(runtime):
             destination=destination,
         )
     rt.wait_target_result_h2d()
+
+
+def test_live_counts_include_score_and_partial_tasks(runtime):
+    rt = runtime
+    counts = rt.live_counts()
+    assert set(counts) >= {
+        "rounds",
+        "journals",
+        "target_plans",
+        "tier_plans",
+        "overlays",
+        "publications",
+        "leases",
+        "score_tasks",
+        "partial_tasks",
+    }
+    assert counts["score_tasks"] == 0
+    assert counts["partial_tasks"] == 0
+
+
+def test_live_counts_preserve_b2_publication_accounting(runtime):
+    rt = runtime
+    slot = _seed_l3(rt, "r0", rows=1)
+    round_id = rt.freeze_round(slot, rt._slot_generations[slot], req_id="r0")
+    record = rt._rounds[round_id]
+    record.published_layers.add(rt.active_layer_names[0])
+    assert rt.live_counts()["publications"] == 1
+    record.published_layers.clear()
+    rt.abort_round(round_id, reason="test cleanup")
+
+
+def test_task7_reuses_single_query_transfer_for_journal(runtime):
+    rt = runtime
+    slot = _seed_l3(rt, "r0", rows=8)
+    round_id = rt.freeze_round(slot, rt._slot_generations[slot], req_id="r0")
+    query_block = torch.randn(3, Q_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    destination = _destination(3)
+    rt.record_target_query_ready()
+    rt.compute_cpu_l3_partial_async(
+        round_id,
+        "r0",
+        rt.active_layer_names[0],
+        query_block,
+        position_start=10,
+        destination=destination,
+    )
+    rt.wait_target_result_h2d()
+    span = rt._rounds[round_id].journal_spans[rt.active_layer_names[0]]
+    assert span.rows == 3
+    assert span.position_start == 10
+    assert rt._counters.target_query_d2h_bytes == query_block.numel() * 2
+    assert torch.equal(rt._cpu_journal[0, slot, :3], query_block.cpu())
+
+
+def test_cpu_async_adds_no_second_commit_or_freeze_path(runtime):
+    import inspect
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    assert not hasattr(runtime, "commit_cpu_async_round")
+    source = inspect.getsource(GPUModelRunner._run_swapatt_target_commit)
+    assert "commit_cpu_async_round" not in source
+    assert "freeze_round" not in source

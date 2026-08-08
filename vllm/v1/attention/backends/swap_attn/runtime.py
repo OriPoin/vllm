@@ -3422,7 +3422,7 @@ class SwapAttentionRuntime:
         self.increment_counter("rounds_aborted")
 
     def live_counts(self) -> dict[str, int]:
-        return {
+        counts = {
             "rounds": len(self._rounds),
             "journals": sum(len(r.journal_spans) for r in self._rounds.values()),
             "target_plans": sum(
@@ -3435,6 +3435,13 @@ class SwapAttentionRuntime:
             and 1
             or 0,
         }
+        counts["score_tasks"] = (
+            getattr(self._cpu_executor, "pending_score_count", 0)
+            if self._cpu_executor is not None
+            else 0
+        )
+        counts["partial_tasks"] = 1 if self._target_lease is not None else 0
+        return counts
 
     # ------------------------------------------------------------------
     # Replay score provider

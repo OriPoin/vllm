@@ -1350,9 +1350,10 @@ def _propose_that_appends(events, name):
     return _wrapped
 
 
-@pytest.fixture
-def runner_fixture(monkeypatch):
-    """SwapAttention full/gpu_async runner with every commit stage mocked.
+@pytest.fixture(params=["gpu_async", "cpu_async"])
+def runner_fixture(request, monkeypatch):
+    """SwapAttention full/gpu_async or cpu_async runner with every commit
+    stage mocked.
 
     The speculator is a real ``SwapAttentionSelfSpeculator`` instance so the
     C-owned isinstance gates hold; its propose/complete_round metadata
@@ -1365,9 +1366,12 @@ def runner_fixture(monkeypatch):
     vllm_config = _make_vllm_config()
     vllm_config.attention_config.backend = AttentionBackendEnum.SWAP_ATT
     vllm_config.attention_config.swap_policy = "full"
-    vllm_config.attention_config.swap_l3_backend = "gpu_async"
+    vllm_config.attention_config.swap_l3_backend = request.param
     vllm_config.speculative_config = SimpleNamespace(
-        method="swapatt_self", use_swapatt_self=lambda: True
+        method="swapatt_self",
+        use_swapatt_self=lambda: True,
+        num_speculative_tokens=1,
+        draft_sample_method="greedy",
     )
 
     runner = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
@@ -1408,6 +1412,10 @@ def runner_fixture(monkeypatch):
     runner.swapatt_runtime.publish_l2_replica = mock.Mock()
     runner.swapatt_runtime.commit_barrier = mock.Mock()
     runner.swapatt_runtime.abort_round = mock.Mock()
+    if request.param == "cpu_async":
+        # The cpu_async commit path must not open a second lifecycle: the
+        # target transaction is consumed through C's shared commit loop only.
+        runner.swapatt_runtime.freeze_round = mock.Mock()
     runner.req_states = mock.Mock()
     runner.sampler = mock.Mock()
     return runner
@@ -1454,6 +1462,8 @@ def test_swapatt_commit_branch_orders_plans_before_postprocess(runner_fixture):
         "barrier",
         "propose",
     ]
+    if runner.swapatt_runtime.config.l3_backend == "cpu_async":
+        runner.swapatt_runtime.freeze_round.assert_not_called()
 
 
 def test_swapatt_plan_build_failure_aborts_round(runner_fixture):
