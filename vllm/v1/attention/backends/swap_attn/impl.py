@@ -708,31 +708,6 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 num_computed,
             )
 
-        # Exact split target attention for the remaining decode rows (the
-        # draft-verification and new-token rows of the swapatt target
-        # forward, spec Section 6.6/13). These rows must read the retained
-        # L1+L2+L3 union plus the causal target block only; the paged cache
-        # at the draft positions still holds the provisional draft K/V of
-        # the previous step, which native attention would wrongly attend.
-        # The native batch result above (if any) is overwritten for these
-        # rows.
-        for i, req_id in enumerate(req_ids):
-            if swapatt_ctx.is_prefilling[i] or i in direct_spans:
-                continue
-            state = runtime.require_layer_state(req_id, layer_name)
-            q_start = int(q_start_np[i])
-            q_end = q_start + int(num_scheduled[i])
-            self._target_partial_attention(
-                runtime,
-                state,
-                req_id,
-                layer_name,
-                query[q_start:q_end].contiguous(),
-                key[q_start:q_end].contiguous(),
-                value[q_start:q_end].contiguous(),
-                output[q_start:q_end],
-            )
-
         # Frozen SpecRound identities and the layer->kv-cache-group binding
         # arrive through the forward context (Task 7 prepare_target_rounds;
         # Task 8 swapatt_cache_groups); cpu_async needs the round to journal
@@ -744,6 +719,16 @@ class SwapAttentionImpl(TritonAttentionImpl):
             state = runtime.require_layer_state(req_id, layer_name)
             q_start = int(q_start_np[i])
             q_end = q_start + int(num_scheduled[i])
+            round_identity = target_rounds.get(req_id)
+            if round_identity is None and runtime.config.l3_backend == "cpu_async":
+                # The strict cpu_async barrier owns a frozen round for every
+                # non-prefill target row; a missing round is a runner
+                # invariant violation and must fail closed instead of
+                # leaving the target rows unwritten.
+                raise RuntimeError(
+                    "SwapAttention: cpu_async target row without a frozen "
+                    f"round (req_id={req_id}, layer={layer_name})"
+                )
             self._target_partial_attention(
                 runtime,
                 state,
@@ -753,7 +738,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 key[q_start:q_end].contiguous(),
                 value[q_start:q_end].contiguous(),
                 output[q_start:q_end],
-                round_identity=target_rounds.get(req_id),
+                round_identity=round_identity,
                 abs_start=int(num_computed[i]),
             )
 

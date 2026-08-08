@@ -2,19 +2,29 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """cpu_async streamed target CPU L3 partial tests (Subproject D, Task 7)."""
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
+from vllm.forward_context import override_forward_context
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
 from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
     CpuTopology,
 )
+from vllm.v1.attention.backends.swap_attn.impl import SwapAttentionImpl
 from vllm.v1.attention.backends.swap_attn.partial_attention import (
+    KvSpan,
     PartialAttentionState,
 )
 from vllm.v1.attention.backends.swap_attn.runtime import (
+    SwapAttentionBatchContext,
+    SwapAttentionLayerState,
+    SwapAttentionPhase,
     SwapAttentionRuntime,
 )
+from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
 
 Q_HEADS, KV_HEADS, HEAD_DIM = 16, 8, 128
 
@@ -92,6 +102,177 @@ def _destination(rows: int) -> PartialAttentionState:
 def _freeze(runtime, req_id: str):
     slot, _ = runtime._req_id_to_slot[req_id]
     return runtime.freeze_round(slot, runtime._slot_generations[slot], req_id=req_id)
+
+
+def _seed_ready_state(runtime, req_id: str) -> None:
+    """Register a READY layer state with empty hot tiers and a blank span."""
+    rt = runtime
+    layer_name = rt.active_layer_names[0]
+    li = rt._layer_idx[layer_name]
+    slot, _ = rt._req_id_to_slot[req_id]
+    dummy = torch.zeros(4, KV_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    rt._layer_states[li][slot] = SwapAttentionLayerState(
+        phase=SwapAttentionPhase.READY,
+        l1_span=KvSpan(dummy, dummy, 0, 0),
+        l2_span=KvSpan(dummy, dummy, 0, 0),
+        block_span=KvSpan(dummy, dummy, 0, 0),
+        l3_span=KvSpan(dummy, dummy, 0, 0),
+    )
+
+
+def _native_stub(
+    self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs
+):
+    """Stand-in for TritonAttentionImpl.forward in the split-target path."""
+    return output
+
+
+def _make_impl() -> SwapAttentionImpl:
+    impl = object.__new__(SwapAttentionImpl)
+    impl._swapatt_config = None
+    impl.num_heads = Q_HEADS
+    impl.num_kv_heads = KV_HEADS
+    impl.scale = HEAD_DIM**-0.5
+    return impl
+
+
+def _record_target_calls(impl):
+    calls: list = []
+    original = SwapAttentionImpl._target_partial_attention
+
+    def wrapped(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        return original(self, *args, **kwargs)
+
+    impl._target_partial_attention = wrapped.__get__(impl)
+    return calls
+
+
+def _forward_target(runtime, impl, rows, *, rounds, cache_groups=None):
+    """Drive one non-direct-span target forward for req "r0" (rows target rows)."""
+    rt = runtime
+    layer_name = rt.active_layer_names[0]
+    batch_ctx = SwapAttentionBatchContext(
+        req_ids=("r0",),
+        query_start_loc_np=np.array([0, rows], dtype=np.int32),
+        num_scheduled_tokens=np.array([rows], dtype=np.int32),
+        num_computed_tokens=np.array([10], dtype=np.int32),
+        prefill_lens=np.array([0], dtype=np.int32),
+        is_prefilling=np.array([False], dtype=bool),
+        runtime=rt,
+    )
+    query = torch.randn(rows, Q_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    key = torch.randn(rows, KV_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    value = torch.randn(rows, KV_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    output = torch.zeros(rows, Q_HEADS, HEAD_DIM, dtype=torch.float16, device="cuda")
+    attn_metadata = SimpleNamespace(
+        slot_mapping=torch.arange(rows, dtype=torch.int64, device="cuda")
+    )
+    ctx = SimpleNamespace(
+        additional_kwargs={
+            "swapatt": batch_ctx,
+            "swapatt_rounds": rounds,
+            "swapatt_cache_groups": cache_groups or {},
+        }
+    )
+    with override_forward_context(ctx):
+        impl.forward(
+            SimpleNamespace(layer_name=layer_name),
+            query,
+            key,
+            value,
+            None,
+            attn_metadata,
+            output,
+        )
+    return output
+
+
+def test_cpu_async_forward_journals_via_lease_single_pass(runtime, monkeypatch):
+    rt = runtime
+    _seed_l3(rt, "r0", rows=8)
+    _seed_ready_state(rt, "r0")
+    round_identity = _freeze(rt, "r0")
+    impl = _make_impl()
+    monkeypatch.setattr(TritonAttentionImpl, "forward", _native_stub)
+    calls = _record_target_calls(impl)
+    output = _forward_target(
+        rt,
+        impl,
+        2,
+        rounds={"r0": round_identity},
+        cache_groups={rt.active_layer_names[0]: "cg0"},
+    )
+    assert len(calls) == 1
+    assert rt._counters.cpu_partial_tasks == 1
+    assert rt._counters.target_query_d2h_bytes == 2 * Q_HEADS * HEAD_DIM * 2
+    assert torch.isfinite(output).all()
+
+
+def test_cpu_async_forward_missing_round_fails_closed(runtime, monkeypatch):
+    rt = runtime
+    _seed_l3(rt, "r0", rows=8)
+    _seed_ready_state(rt, "r0")
+    _freeze(rt, "r0")
+    impl = _make_impl()
+    monkeypatch.setattr(TritonAttentionImpl, "forward", _native_stub)
+    with pytest.raises(RuntimeError, match="without a frozen round"):
+        _forward_target(rt, impl, 2, rounds={})
+
+
+@pytest.fixture
+def runtime_cpu_sync():
+    torch.manual_seed(0)
+    config = SwapAttentionConfig(
+        policy="full",
+        l1_budget=4,
+        l2_budget=4,
+        l3_budget=8,
+        num_sink_tokens=1,
+        start_layer=0,
+        end_layer=-1,
+        l3_backend="cpu_sync",
+        l3_cpu_threads=2,
+    )
+    rt = SwapAttentionRuntime(
+        max_num_reqs=2,
+        config=config,
+        metrics_enabled=True,
+        max_draft_tokens=4,
+    )
+    rt.initialize_pool(
+        contract=None,
+        active_layers=["model.layers.1.self_attn.attn"],
+        q_heads=Q_HEADS,
+        kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        dtype=torch.float16,
+        device=torch.device("cuda"),
+        cpu_topology=CpuTopology(
+            requested_threads=2,
+            resolved_threads=2,
+            resolved_cpu_ids=(0, 1),
+            gpu_pci_bus_id=None,
+            gpu_numa_node=None,
+            affinity_pinned=True,
+            warnings=(),
+            fallback_kind="none",
+        ),
+    )
+    yield rt
+    rt.close()
+
+
+def test_sync_forward_runs_target_once(runtime_cpu_sync, monkeypatch):
+    rt = runtime_cpu_sync
+    _seed_l3(rt, "r0", rows=8)
+    _seed_ready_state(rt, "r0")
+    impl = _make_impl()
+    monkeypatch.setattr(TritonAttentionImpl, "forward", _native_stub)
+    calls = _record_target_calls(impl)
+    _forward_target(rt, impl, 2, rounds={})
+    assert len(calls) == 1
+    assert rt._counters.cpu_partial_tasks == 1
 
 
 def test_target_partial_streams_and_merges(runtime):
