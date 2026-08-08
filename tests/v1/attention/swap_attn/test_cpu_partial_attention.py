@@ -789,3 +789,28 @@ def test_publish_after_close_raises():
     pool.close()
     with pytest.raises(RuntimeError, match="closed"):
         _publish(pool, rows=4)
+
+
+def test_timing_stats_snapshot_drains_atomically():
+    import threading
+
+    from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
+        CpuPartialAttentionPool,
+    )
+
+    pool = CpuPartialAttentionPool.__new__(CpuPartialAttentionPool)
+    pool._cond = threading.Condition()
+    pool._timing_totals = {
+        "promotion_score_us": 11,
+        "promotion_score_calls": 2,
+    }
+    first = pool.snapshot_and_drain_timing_stats()
+    second = pool.snapshot_and_drain_timing_stats()
+    assert first == {
+        "promotion_score_us": 11,
+        "promotion_score_calls": 2,
+    }
+    assert second == {
+        "promotion_score_us": 0,
+        "promotion_score_calls": 0,
+    }

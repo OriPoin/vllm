@@ -57,6 +57,7 @@ class _PackedDraft:
     prefill_lens: np.ndarray
     is_prefilling: np.ndarray
     num_tokens: int
+    step: int
 
 
 @triton.jit
@@ -162,11 +163,22 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_batch_index: dict[str, int] = {}
         self._round_request_state_index: dict[str, int] = {}
         self._round_proposal_length: dict[str, int] = {}
+        self._round_first_trigger_step: dict[str, int] = {}
         self._draft_slot_by_layer_position: dict[
             str, dict[tuple[str, int], tuple[int, int]]
         ] = {}
         self._next_input_position: dict[str, int] = {}
         self._last_sampled: torch.Tensor | None = None
+        # Preallocated CUDA timing pairs for the shared-model draft forward
+        # (Subproject D, Task 9): one pair per draft step, no decode-time
+        # allocation. Metrics-disabled runs never record into them.
+        self._draft_forward_event_pairs = [
+            (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            for _ in range(self.num_speculative_steps)
+        ]
         # Built lazily at the first token boundary (workspaces exist only
         # after the runtime pool is initialized, which follows binding).
         self._trigger_ptr_tables: (
@@ -340,6 +352,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_batch_index.pop(req_id, None)
         self._round_request_state_index.pop(req_id, None)
         self._round_proposal_length.pop(req_id, None)
+        self._round_first_trigger().pop(req_id, None)
         self._draft_slot_by_layer_position.pop(req_id, None)
         if next_input_position is not None:
             self._next_input_position[req_id] = next_input_position
@@ -381,8 +394,29 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_batch_index.pop(req_id, None)
         self._round_request_state_index.pop(req_id, None)
         self._round_proposal_length.pop(req_id, None)
+        self._round_first_trigger().pop(req_id, None)
         self._draft_slot_by_layer_position.pop(req_id, None)
         self._next_input_position.pop(req_id, None)
+
+    def _round_first_trigger(self) -> dict[str, int]:
+        """The request-keyed first-trigger evidence dict, if initialized.
+
+        Model-free tests construct the speculator with ``__new__`` and never
+        run ``__init__``; every production path initializes the dict.
+        """
+        return getattr(self, "_round_first_trigger_step", None) or {}
+
+    def trace_round_metadata(self, req_id: str) -> tuple[int, int]:
+        """Return (proposal_length, first_trigger_step) for a live round.
+
+        ``first_trigger_step`` is the request-keyed C boundary evidence (zero
+        for max-K and direct rounds) captured before the reusable batch-index
+        arrays are overwritten; it must be read before ``complete_round``.
+        """
+        return (
+            self._round_proposal_length.get(req_id, 0),
+            self._round_first_trigger().get(req_id, 0),
+        )
 
     def _prepare_lookahead_slots(
         self, input_batch: InputBatch, p_by_batch: np.ndarray
@@ -532,6 +566,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             prefill_lens=np.zeros(num_packed, dtype=np.int32),
             is_prefilling=np.zeros(num_packed, dtype=bool),
             num_tokens=num_tokens,
+            step=step,
         )
 
     def _run_one_draft_step(self, packed: _PackedDraft, step: int) -> torch.Tensor:
@@ -545,6 +580,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             is_prefilling=packed.is_prefilling,
             runtime=self.swapatt_runtime,
         )
+        pair = None
+        if self.swapatt_runtime.metrics_enabled:
+            pair = self._draft_forward_event_pairs[step - 1]
+            pair[0].record(torch.cuda.current_stream())
         with set_forward_context(
             packed.attn_metadata,
             self.vllm_config,
@@ -555,6 +594,8 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             hidden_states = self.model(
                 input_ids=packed.input_ids, positions=packed.positions
             )
+        if pair is not None:
+            pair[1].record(torch.cuda.current_stream())
         last_rows = hidden_states.reshape(
             len(packed.req_ids), step, hidden_states.shape[-1]
         )[:, -1]
@@ -614,6 +655,29 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         copied_view = results_pinned[:num_packed]
         copied_view.copy_(results_gpu[:num_packed])
         self._record_trigger_status_copy(copied_view)
+        runtime = self.swapatt_runtime
+        if runtime.metrics_enabled:
+            trace_scores = runtime._gpu_trace_scores_host
+            trace_triggers = runtime._gpu_trace_triggers_host
+            if trace_scores is not None and trace_triggers is not None:
+                # Stage every packed request/layer fixed-arena score and
+                # trigger bit on the same stream before the boundary event,
+                # so the one existing synchronize resolves them too.
+                for j, req_id in enumerate(packed.req_ids):
+                    slot = self._rounds[req_id].request_slot
+                    for li in range(len(self.swapatt_layer_to_cache_group)):
+                        workspace = runtime._draft_trigger_workspaces[li][slot]
+                        trace_scores[li, slot].copy_(workspace.physical_scores)
+                        trace_triggers[li, slot].copy_(workspace.trigger)
+                runtime.increment_counter(
+                    "strict_score_trace_d2h_bytes",
+                    num_packed
+                    * len(self.swapatt_layer_to_cache_group)
+                    * (
+                        trace_scores.shape[-1] * trace_scores.element_size()
+                        + trace_triggers.element_size()
+                    ),
+                )
         boundary_event.record()
         boundary_event.synchronize()
         status = copied_view[:, 1].numpy()
@@ -626,6 +690,36 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             raise RuntimeError(
                 f"swapatt_self draft trigger status nonzero for {bad.tolist()}"
             )
+        if runtime.metrics_enabled and runtime._promotion_score_event_pairs:
+            promotion_pairs = runtime._promotion_score_event_pairs
+            step_index = packed.step - 1
+            for j, req_id in enumerate(packed.req_ids):
+                slot = self._rounds[req_id].request_slot
+                for li in range(len(promotion_pairs)):
+                    start_event, end_event = promotion_pairs[li][slot][step_index]
+                    runtime.increment_counter(
+                        "promotion_score_us",
+                        int(start_event.elapsed_time(end_event) * 1_000),
+                    )
+                    runtime.increment_counter("promotion_score_calls", 1)
+        if runtime.metrics_enabled and runtime._gpu_trace_scores_host is not None:
+            for j, req_id in enumerate(packed.req_ids):
+                round_identity = self._rounds[req_id]
+                slot = round_identity.request_slot
+                layer_scores = [
+                    runtime._gpu_trace_scores_host[li, slot]
+                    for li in range(len(self.swapatt_layer_to_cache_group))
+                ]
+                layer_triggers = [
+                    int(runtime._gpu_trace_triggers_host[li, slot].item())
+                    for li in range(len(self.swapatt_layer_to_cache_group))
+                ]
+                runtime.record_round_trace_step(
+                    round_identity,
+                    step=packed.step,
+                    layer_scores=layer_scores,
+                    layer_triggers=layer_triggers,
+                )
         return copied_view[:, 0].numpy()
 
     def _cpu_async_token_boundary_bits(
@@ -711,6 +805,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             self._round_batch_index.pop(req_id, None)
             self._round_request_state_index.pop(req_id, None)
             self._round_proposal_length.pop(req_id, None)
+            self._round_first_trigger().pop(req_id, None)
             self._draft_slot_by_layer_position.pop(req_id, None)
 
     def propose(
@@ -849,6 +944,13 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                 bits = self._cpu_async_token_boundary_bits(packed.req_ids)
             else:
                 bits = self._token_boundary_bits(packed)
+            if self.swapatt_runtime.metrics_enabled:
+                start_event, end_event = self._draft_forward_event_pairs[step - 1]
+                self.swapatt_runtime.increment_counter(
+                    "draft_forward_us",
+                    int(start_event.elapsed_time(end_event) * 1_000),
+                )
+                self.swapatt_runtime.increment_counter("draft_forward_calls", 1)
             lengths, first_triggers = resolve_token_boundary(
                 packed.req_ids, bits, self.num_speculative_steps, step
             )
@@ -857,6 +959,9 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self._proposal_lengths[idx] = lengths[j]
                     self._first_trigger_step[idx] = first_triggers[j]
                     self._round_proposal_length[packed.req_ids[j]] = int(lengths[j])
+                    self._round_first_trigger_step[packed.req_ids[j]] = int(
+                        first_triggers[j]
+                    )
                     # Ragged length before target scheduling (B2 P7).
                     self.swapatt_runtime.set_proposal_length(
                         packed.req_ids[j], int(lengths[j])

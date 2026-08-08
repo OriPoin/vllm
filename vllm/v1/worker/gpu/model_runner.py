@@ -1816,6 +1816,50 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ]
                 round_plans[round_identity] = (target_plan, tier_plans)
                 self._record_draft_acceptance_evidence(target_plan)
+            # Authoritative per-round evidence rows (Task 9): prepare after
+            # every target/tier plan is built but before target postprocess;
+            # any pre-postprocess failure drops the pending accumulator
+            # through abort_round below.
+            for round_identity, (target_plan, tier_plans) in round_plans.items():
+                req_id = target_plan.req_ids[0]
+                batch_index = input_batch.req_ids.index(req_id)
+                proposal_length = int(target_plan.query_lens[0]) - 1
+                draft_steps, first_trigger_step = self.speculator.trace_round_metadata(
+                    req_id
+                )
+                discard = self.emitted_budget_discards.pop(req_id, None)
+                discarded_draft_count = 0
+                if discard is not None:
+                    if (
+                        discard.request_slot != round_identity.request_slot
+                        or discard.request_generation
+                        != round_identity.request_generation
+                        or discard.round_id != round_identity.round_id
+                    ):
+                        raise RuntimeError("trace budget-discard identity mismatch")
+                    discarded_draft_count = discard.discarded_draft_count
+                num_rejected_i = int(target_plan.num_rejected[0])
+                accepted_count = int(target_plan.accepted_target_input_counts[0])
+                emitted_count = int(num_sampled[batch_index].item())
+                emitted_token_ids = sampler_output.sampled_token_ids[
+                    batch_index, :emitted_count
+                ].tolist()
+                tier_dispositions = [
+                    (plan.layer_name, move.absolute_position, move.destination.name)
+                    for plan in tier_plans
+                    for move in plan.moves
+                ]
+                self.swapatt_runtime.prepare_round_trace(
+                    round_identity,
+                    num_speculative_tokens=self.num_speculative_steps,
+                    proposal_length=proposal_length,
+                    first_trigger_step=first_trigger_step,
+                    num_rejected=num_rejected_i,
+                    accepted_count=accepted_count,
+                    discarded_draft_count=discarded_draft_count,
+                    tier_dispositions=tier_dispositions,
+                    emitted_token_ids=emitted_token_ids,
+                )
         except Exception:
             # On any plan-build exception before postprocess, abort every
             # frozen round (canonical generation g stays unchanged) and
@@ -1837,6 +1881,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         for round_identity in round_plans:
             self.swapatt_runtime.mark_target_postprocess_done(round_identity)
+        # Resolve the completed target-partial/merge CUDA timing pairs after
+        # the eager target-postprocess barrier (Task 9); stale/aborted rounds
+        # never reach here and leave their pairs unreleased.
+        if self.swapatt_runtime.metrics_enabled:
+            partial_pairs = self.swapatt_runtime._target_partial_event_pairs
+            if partial_pairs:
+                merge_pairs = self.swapatt_runtime._target_merge_event_pairs
+                for round_identity, (target_plan, _tier_plans) in round_plans.items():
+                    req_id = target_plan.req_ids[0]
+                    slot, _generation = self.swapatt_runtime._req_id_to_slot[req_id]
+                    for li in range(len(partial_pairs)):
+                        p_start, p_end = partial_pairs[li][slot]
+                        m_start, m_end = merge_pairs[li][slot]
+                        self.swapatt_runtime.increment_counter(
+                            "target_gpu_partial_us",
+                            int(p_start.elapsed_time(p_end) * 1_000),
+                        )
+                        self.swapatt_runtime.increment_counter(
+                            "target_gpu_partial_calls", 1
+                        )
+                        self.swapatt_runtime.increment_counter(
+                            "target_merge_us",
+                            int(m_start.elapsed_time(m_end) * 1_000),
+                        )
+                        self.swapatt_runtime.increment_counter("target_merge_calls", 1)
         # 4. physical commit (steps 7-9): every per-plan method runs for
         #    every TierCommitPlan; commit_barrier then atomically advances
         #    generations, publishes ACCEPTED_PAGED/RESERVED overlays,
@@ -1848,6 +1917,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for plan in tier_plans:
                 self.swapatt_runtime.publish_l2_replica(plan)
             self.swapatt_runtime.commit_barrier(round_identity)
+            # Publish the prepared evidence row immediately after the
+            # barrier; a failure here is engine-fatal (Task 9).
+            self.swapatt_runtime.publish_round_trace(round_identity)
         # 5. Release the C-owned round identity and derive the next uncomputed
         #    input position from the accepted target-input prefix. Then seed
         #    final-prefill requests, which had no target transaction this step.
@@ -2295,6 +2367,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             "kv_cache_groups": self._swap_attention_kv_layout_groups(),
             "swap_attention": runtime,
         }
+
+    def drain_swap_round_trace(self) -> list[dict]:
+        """Worker RPC: drain the bounded in-memory swapatt round trace.
+
+        Consumed by Subproject E's harness; returns the rows recorded since
+        the previous drain.
+        """
+        if self.swapatt_runtime is None:
+            return []
+        return self.swapatt_runtime.drain_round_trace()
 
     def reset_swap_attention_capacity_peaks(self) -> None:
         torch.cuda.synchronize(self.device)

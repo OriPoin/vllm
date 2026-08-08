@@ -131,6 +131,14 @@ class SwapAttentionImpl(TritonAttentionImpl):
         try:
             assert state.l1_span is not None
             assert state.l2_span is not None
+            partial_pair: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+            merge_pair: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+            if runtime.metrics_enabled and runtime._target_partial_event_pairs:
+                slot, _generation = runtime._req_id_to_slot[req_id]
+                li = runtime._layer_idx[layer_name]
+                partial_pair = runtime._target_partial_event_pairs[li][slot]
+                merge_pair = runtime._target_merge_event_pairs[li][slot]
+                partial_pair[0].record(torch.cuda.current_stream())
             l2_fill = (
                 runtime.get_l2_fill(req_id, layer_name) if runtime.config.uses_l2 else 0
             )
@@ -212,7 +220,13 @@ class SwapAttentionImpl(TritonAttentionImpl):
                         causal=False,
                     )
 
+            if partial_pair is not None:
+                partial_pair[1].record(torch.cuda.current_stream())
+            if merge_pair is not None:
+                merge_pair[0].record(torch.cuda.current_stream())
             merge_target_states_into(output_block, states)
+            if merge_pair is not None:
+                merge_pair[1].record(torch.cuda.current_stream())
         finally:
             runtime.release_target_states()
 
@@ -265,13 +279,23 @@ class SwapAttentionImpl(TritonAttentionImpl):
         # trigger producer.
         if runtime.config.l3_backend != "cpu_async":
             scorer = runtime.draft_trigger_scorer()
+            promotion_pairs = runtime._promotion_score_event_pairs
             for i, req_id in enumerate(req_ids):
+                step_index = int(num_scheduled[i]) - 1
+                pair = None
+                if runtime.metrics_enabled and promotion_pairs:
+                    slot, _generation = runtime._req_id_to_slot[req_id]
+                    li = runtime._layer_idx[layer_name]
+                    pair = promotion_pairs[li][slot][step_index]
+                    pair[0].record(torch.cuda.current_stream())
                 scorer.enqueue_layer(
                     runtime,
                     req_id,
                     layer_name,
                     query[int(q_start_np[i]) + int(num_scheduled[i]) - 1],
                 )
+                if pair is not None:
+                    pair[1].record(torch.cuda.current_stream())
         return output
 
     def _draft_score_hooks(

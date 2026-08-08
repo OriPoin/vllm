@@ -1291,6 +1291,23 @@ def _spec_round() -> SpecRound:
     return SpecRound(request_slot=0, request_generation=0, round_id=7)
 
 
+def _commit_plan_stub(*, rejections: int = 0) -> SimpleNamespace:
+    """Minimal TargetCommitPlan-shaped stub for the mocked commit ordering.
+
+    Task 9's evidence prep reads ``req_ids``/``query_lens``/
+    ``num_rejected``/``accepted_target_input_counts`` from the built plan, so
+    ordering-only tests provide a real-shaped one-row plan instead of a bare
+    MagicMock.
+    """
+    return SimpleNamespace(
+        req_ids=["req_0"],
+        query_lens=np.array([1], dtype=np.int32),
+        num_rejected=np.array([rejections], dtype=np.int32),
+        accepted_target_input_counts=np.array([1 - rejections], dtype=np.int32),
+        absolute_positions=np.array([10], dtype=np.int64),
+    )
+
+
 def _sample_that_appends(events, name):
     def _wrapped(*args, **kwargs):
         events.append(name)
@@ -1379,6 +1396,7 @@ def runner_fixture(request, monkeypatch):
     runner.device = torch.device("cpu")
     runner.vllm_config = vllm_config
     runner.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+    runner.num_speculative_steps = 1
 
     runner.swapatt_runtime = SwapAttentionRuntime(
         runner.max_num_reqs, SwapAttentionConfig.from_vllm_config(vllm_config)
@@ -1394,8 +1412,10 @@ def runner_fixture(request, monkeypatch):
     spec._round_batch_index = {}
     spec._round_request_state_index = {}
     spec._round_proposal_length = {}
+    spec._round_first_trigger_step = {}
     spec._draft_slot_by_layer_position = {}
     spec._next_input_position = {}
+    spec.draft_token_lengths = np.zeros(runner.max_num_reqs, dtype=np.int32)
     spec.complete_round = mock.Mock()
     spec.seed_next_input_position = mock.Mock()
     spec.propose = mock.Mock(return_value=mock.Mock())
@@ -1416,7 +1436,7 @@ def runner_fixture(request, monkeypatch):
         # The cpu_async commit path must not open a second lifecycle: the
         # target transaction is consumed through C's shared commit loop only.
         runner.swapatt_runtime.freeze_round = mock.Mock()
-    runner.req_states = mock.Mock()
+    runner.req_states = mock.MagicMock()
     runner.sampler = mock.Mock()
     return runner
 
@@ -1428,13 +1448,26 @@ def test_swapatt_commit_branch_orders_plans_before_postprocess(runner_fixture):
     ordering."""
     runner = runner_fixture  # configured with swap_policy=full, gpu_async
     events: list[str] = []
-    runner.sample = _sample_that_appends(events, "sample")
-    runner.postprocess_sampled = _postprocess_that_appends(events, "postprocess")
-    runner.swapatt_runtime.build_target_commit_plan = _plan_that_appends(
-        events, "plans"
+    runner.sample = mock.Mock(
+        side_effect=lambda *a, **kw: (
+            events.append("sample")
+            or (
+                SimpleNamespace(
+                    sampled_token_ids=torch.zeros(1, 1, dtype=torch.int64),
+                ),
+                torch.zeros(1, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+            )
+        )
     )
-    runner.swapatt_runtime.build_tier_commit_plan = _plan_that_appends(
-        events, "tier_plan"
+    runner.postprocess_sampled = _postprocess_that_appends(events, "postprocess")
+    runner.swapatt_runtime.build_target_commit_plan = mock.Mock(
+        side_effect=lambda *a, **kw: events.append("plans") or _commit_plan_stub()
+    )
+    runner.swapatt_runtime.build_tier_commit_plan = mock.Mock(
+        side_effect=lambda *a, **kw: (
+            events.append("tier_plan") or SimpleNamespace(moves=[])
+        )
     )
     runner.swapatt_runtime.mark_target_postprocess_done = _mark_that_appends(
         events, "mark_done"
@@ -1442,10 +1475,23 @@ def test_swapatt_commit_branch_orders_plans_before_postprocess(runner_fixture):
     runner.swapatt_runtime.apply_tier_writes = _apply_that_appends(events, "writes")
     runner.swapatt_runtime.publish_l2_replica = _replica_that_appends(events, "replica")
     runner.swapatt_runtime.commit_barrier = _barrier_that_appends(events, "barrier")
+    runner.swapatt_runtime.prepare_round_trace = mock.Mock()
+    runner.swapatt_runtime.publish_round_trace = mock.Mock()
     runner.speculator.propose = _propose_that_appends(events, "propose")
     # Every stage is mocked, so argument values are irrelevant to ordering.
+    input_batch = SimpleNamespace(
+        req_ids=("req_0",),
+        num_reqs=1,
+        idx_mapping=torch.zeros(1, dtype=torch.int32),
+        idx_mapping_np=np.zeros(1, dtype=np.int32),
+        query_start_loc=torch.zeros(1, dtype=torch.int32),
+        is_prefilling_np=np.zeros(1, dtype=bool),
+        num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+        num_scheduled_tokens=np.ones(1, dtype=np.int32),
+        prefill_len_np=np.ones(1, dtype=np.int32),
+    )
     runner._run_swapatt_target_commit(
-        input_batch=None,
+        input_batch=input_batch,
         sampler_output=None,
         num_sampled=None,
         num_rejected=None,
@@ -1559,8 +1605,13 @@ def test_swapatt_prompt_logprobs_run_before_target_postprocess(runner_fixture):
     events: list[str] = []
     runner.postprocess_sampled = _postprocess_that_appends(events, "postprocess")
     runner.swapatt_runtime.build_target_commit_plan = mock.Mock(
-        return_value=mock.MagicMock()
+        return_value=_commit_plan_stub()
     )
+    runner.swapatt_runtime.build_tier_commit_plan = mock.Mock(
+        return_value=SimpleNamespace(moves=[])
+    )
+    runner.swapatt_runtime.prepare_round_trace = mock.Mock()
+    runner.swapatt_runtime.publish_round_trace = mock.Mock()
     runner.prompt_logprobs_worker = mock.Mock()
     runner.prompt_logprobs_worker.compute_prompt_logprobs = _logprobs_that_appends(
         events, "logprobs"
@@ -1675,3 +1726,23 @@ def test_model_step_timer_records_only_real_steps(monkeypatch):
     assert body(runner, scheduled) == "ok"
     runtime.increment_counter.assert_any_call("model_runner_step_wall_us", 3)
     runtime.increment_counter.assert_any_call("model_runner_steps", 1)
+
+
+def test_drain_swap_round_trace_rpc_delegates():
+    # model_runner_stub: a model runner whose swapatt_runtime is a stub
+    # exposing drain_round_trace() -> list[dict]
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    class _RuntimeStub:
+        def __init__(self) -> None:
+            self.drain_calls = 0
+
+        def drain_round_trace(self) -> list[dict]:
+            self.drain_calls += 1
+            return [{"round_id": 7}]
+
+    model_runner_stub = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    model_runner_stub.swapatt_runtime = _RuntimeStub()
+    rows = model_runner_stub.drain_swap_round_trace()
+    assert isinstance(rows, list)
+    assert model_runner_stub.swapatt_runtime.drain_calls == 1

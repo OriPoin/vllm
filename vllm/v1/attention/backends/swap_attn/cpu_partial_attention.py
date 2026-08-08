@@ -238,6 +238,7 @@ class _ScoreDescriptor:
         "scale",
         "completed",
         "error",
+        "started_ns",
     )
 
     def __init__(self) -> None:
@@ -250,6 +251,7 @@ class _ScoreDescriptor:
         self.scale: float = 1.0
         self.completed: int = 0
         self.error: BaseException | None = None
+        self.started_ns: int = 0
 
 
 def _zero_storage_bytes(
@@ -342,6 +344,10 @@ class CpuPartialAttentionPool:
         self._score_gen = 0
         self._score_done = 0
         self._score_worker_done = [0] * n_workers
+        self._timing_totals = {
+            "promotion_score_us": 0,
+            "promotion_score_calls": 0,
+        }
 
         self._threads = [
             threading.Thread(
@@ -606,6 +612,7 @@ class CpuPartialAttentionPool:
             desc.scale = scale
             desc.completed = 0
             desc.error = None
+            desc.started_ns = 0
             self._cond.notify_all()
             return desc.generation
 
@@ -634,6 +641,16 @@ class CpuPartialAttentionPool:
             if self._stored_error is not None:
                 self._poisoned = True
                 raise self._stored_error
+
+    def snapshot_and_drain_timing_stats(self) -> dict[str, int]:
+        """Atomically drain the accumulated score-channel timing totals."""
+        with self._cond:
+            result = dict(self._timing_totals)
+            self._timing_totals = {
+                "promotion_score_us": 0,
+                "promotion_score_calls": 0,
+            }
+            return result
 
     # ------------------------------------------------------------------
     # Worker machinery
@@ -768,6 +785,9 @@ class CpuPartialAttentionPool:
             error: BaseException | None = None
             try:
                 if desc is not None:
+                    with self._cond:
+                        if desc.started_ns == 0:
+                            desc.started_ns = time.perf_counter_ns()
                     self._execute_score(desc, index)
                 else:
                     self._execute_job(job)
@@ -786,6 +806,12 @@ class CpuPartialAttentionPool:
                         if desc.error is not None and self._stored_error is None:
                             self._stored_error = desc.error
                             self._poisoned = True
+                        elif desc.started_ns:
+                            elapsed_us = (
+                                time.perf_counter_ns() - desc.started_ns
+                            ) // 1_000
+                            self._timing_totals["promotion_score_us"] += elapsed_us
+                            self._timing_totals["promotion_score_calls"] += 1
                 else:
                     job.done_generation = generation
                     job.error = error

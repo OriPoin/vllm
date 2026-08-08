@@ -297,6 +297,19 @@ def test_target_partial_streams_and_merges(runtime):
     assert torch.isfinite(destination.lse).all()
     assert rt._cpu_executor.pending_score_count == 0
 
+    counters = rt.snapshot()["counters"]
+    assert counters["target_cpu_task_calls"] == 1
+    assert counters["query_d2h_calls"] == 1
+    assert counters["partial_result_h2d_calls"] == 1
+    for field in (
+        "target_cpu_task_us",
+        "target_cpu_wait_us",
+        "query_d2h_us",
+        "partial_result_h2d_us",
+    ):
+        assert isinstance(counters[field], int)
+        assert counters[field] >= 0
+
 
 def test_target_partial_honors_l3_scan_shuffle(runtime):
     rt = runtime

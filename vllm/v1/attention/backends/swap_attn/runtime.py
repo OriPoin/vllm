@@ -8,7 +8,11 @@ allocated and first-touched before the CUDA target workspace, and decode
 acquires/releases prebuilt leases instead of staging epochs.
 """
 
+import collections
+import hashlib
 import heapq
+import json
+import struct
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -147,7 +151,24 @@ class SwapAttentionRuntimeCounters:
     draft_score_failures: int = 0
     stale_draft_score_discards: int = 0
     draft_score_wait_us: int = 0
+    draft_score_window_us: int = 0
+    draft_score_overlap_us: int = 0
+    draft_score_steps: int = 0
     draft_query_d2h_bytes: int = 0
+    draft_forward_us: int = 0
+    draft_forward_calls: int = 0
+    promotion_score_us: int = 0
+    promotion_score_calls: int = 0
+    target_gpu_partial_us: int = 0
+    target_gpu_partial_calls: int = 0
+    target_cpu_task_us: int = 0
+    target_cpu_task_calls: int = 0
+    target_merge_us: int = 0
+    target_merge_calls: int = 0
+    query_d2h_us: int = 0
+    query_d2h_calls: int = 0
+    partial_result_h2d_us: int = 0
+    partial_result_h2d_calls: int = 0
     target_query_rows_total: int = 0
     l3_fill_layer_transaction_rows: int = 0
     strict_score_trace_d2h_bytes: int = 0
@@ -158,6 +179,17 @@ class SwapAttentionRuntimeCounters:
 
 
 _SCORE_BARRIER_TIMEOUT_S = 60.0
+
+
+class _RoundTraceAccumulator:
+    """In-memory per-round evidence accumulator (Subproject D, Task 9)."""
+
+    __slots__ = ("scores", "triggers", "draft_steps")
+
+    def __init__(self) -> None:
+        self.scores = hashlib.sha256()
+        self.triggers = hashlib.sha256()
+        self.draft_steps = 0
 
 
 @dataclass
@@ -276,6 +308,8 @@ class SwapAttentionPoolSizing:
     bootstrap_scores_bytes: int
     bootstrap_score_scratch_bytes: int
     bootstrap_scores_host_bytes: int
+    draft_score_slot_bytes: int
+    strict_trace_staging_bytes: int
 
     @property
     def tier_pool_bytes(self) -> int:
@@ -322,8 +356,20 @@ class SwapAttentionPoolSizing:
         pinned_cold = (
             self.cold_arena_bytes if self.config.l3_backend != "gpu_sync" else 0
         )
+        trace_staging = (
+            self.strict_trace_staging_bytes
+            if self.config.l3_backend == "gpu_async"
+            else 0
+        )
+        score_slots = (
+            self.draft_score_slot_bytes if self.config.l3_backend == "cpu_async" else 0
+        )
         return (
-            pinned_cold + self.cpu_transfer_lease_bytes + self.retention_scratch_bytes
+            pinned_cold
+            + self.cpu_transfer_lease_bytes
+            + self.retention_scratch_bytes
+            + trace_staging
+            + score_slots
         )
 
 
@@ -403,6 +449,18 @@ def calculate_swapatt_pool_sizing(
     cold_budget = l2 + l3
     replay_score = cold_budget * 4 + 4 + 4
     bootstrap_chunk_rows = max(1, cold_budget)
+    draft_score_slot = 0
+    strict_trace_staging = 0
+    if config.l3_backend == "cpu_async":
+        # Fixed CPU async draft-score arena staging: one query slot, FP32
+        # score arena, int64 candidate positions, and the int64 sink table.
+        draft_score_slot = (
+            n * cap * (q_heads * head_dim * 2 + cold_budget * (4 + 8) + l2 * 8)
+        )
+    elif config.l3_backend == "gpu_async":
+        # Bounded strict-trace pinned staging: FP32 scores plus int64 layer
+        # trigger per (layer, slot).
+        strict_trace_staging = n * cap * (cold_budget * 4 + 8)
     return SwapAttentionPoolSizing(
         config=config,
         active_layer_count=n,
@@ -426,6 +484,8 @@ def calculate_swapatt_pool_sizing(
         bootstrap_scores_bytes=bootstrap_chunk_rows * 4,
         bootstrap_score_scratch_bytes=bootstrap_chunk_rows * 4,
         bootstrap_scores_host_bytes=bootstrap_chunk_rows * 4,
+        draft_score_slot_bytes=draft_score_slot,
+        strict_trace_staging_bytes=strict_trace_staging,
     )
 
 
@@ -485,6 +545,28 @@ class SwapAttentionRuntime:
         self._rounds: dict[SpecRound, _RoundRecord] = {}
         self._live_round_by_slot: dict[int, SpecRound] = {}
         self._draft_step: _DraftStepState | None = None
+        self._cpu_prepared_rounds: set[SpecRound] = set()
+        self._peak_l3_fill_rows: int = 0
+        self._round_trace: collections.deque[dict] = collections.deque(maxlen=4096)
+        self._round_trace_accumulators: dict[SpecRound, _RoundTraceAccumulator] = {}
+        self._pending_round_trace: dict[SpecRound, dict] = {}
+        self._target_d2h_start_event: torch.cuda.Event | None = None
+        self._target_h2d_start_event: torch.cuda.Event | None = None
+        self._sync_target_d2h_start_event: torch.cuda.Event | None = None
+        self._sync_target_d2h_end_event: torch.cuda.Event | None = None
+        self._sync_target_h2d_start_event: torch.cuda.Event | None = None
+        self._sync_target_h2d_end_event: torch.cuda.Event | None = None
+        self._gpu_trace_scores_host: torch.Tensor | None = None
+        self._gpu_trace_triggers_host: torch.Tensor | None = None
+        self._promotion_score_event_pairs: list[
+            list[list[tuple[torch.cuda.Event, torch.cuda.Event]]]
+        ] = []
+        self._target_partial_event_pairs: list[
+            list[tuple[torch.cuda.Event, torch.cuda.Event]]
+        ] = []
+        self._target_merge_event_pairs: list[
+            list[tuple[torch.cuda.Event, torch.cuda.Event]]
+        ] = []
         self._overlays: dict[int, dict[tuple[int, str, int], SlotOverlay]] = {
             slot: {} for slot in range(max_num_reqs)
         }
@@ -735,6 +817,39 @@ class SwapAttentionRuntime:
             self._alloc_draft_trigger_workspaces()
             if self._config.l3_backend == "cpu_async" and executor is not None:
                 self._allocate_cpu_async_pipeline(executor)
+            if (
+                self._config.l3_backend == "cpu_sync"
+                and self._config.uses_cpu_l3
+                and self._metrics_enabled
+            ):
+                self._sync_target_d2h_start_event = torch.cuda.Event(enable_timing=True)
+                self._sync_target_d2h_end_event = torch.cuda.Event(enable_timing=True)
+                self._sync_target_h2d_start_event = torch.cuda.Event(enable_timing=True)
+                self._sync_target_h2d_end_event = torch.cuda.Event(enable_timing=True)
+            if (
+                self._config.l3_backend in ("gpu_async", "cpu_async")
+                and self._metrics_enabled
+            ):
+                self._target_partial_event_pairs = [
+                    [
+                        (
+                            torch.cuda.Event(enable_timing=True),
+                            torch.cuda.Event(enable_timing=True),
+                        )
+                        for _ in range(cap)
+                    ]
+                    for _ in range(nlayers)
+                ]
+                self._target_merge_event_pairs = [
+                    [
+                        (
+                            torch.cuda.Event(enable_timing=True),
+                            torch.cuda.Event(enable_timing=True),
+                        )
+                        for _ in range(cap)
+                    ]
+                    for _ in range(nlayers)
+                ]
         except Exception:
             self.close()
             raise
@@ -850,6 +965,31 @@ class SwapAttentionRuntime:
         )
         self._trigger_boundary_event = torch.cuda.Event()
         self._draft_trigger_scorer_singleton = DraftTriggerScorer()
+        if self._metrics_enabled:
+            self._gpu_trace_scores_host = torch.empty(
+                (len(self._layer_names), cap, cold_budget),
+                dtype=torch.float32,
+                pin_memory=True,
+            )
+            self._gpu_trace_triggers_host = torch.empty(
+                (len(self._layer_names), cap),
+                dtype=torch.int64,
+                pin_memory=True,
+            )
+            draft_steps = max(1, self._max_draft_tokens)
+            self._promotion_score_event_pairs = [
+                [
+                    [
+                        (
+                            torch.cuda.Event(enable_timing=True),
+                            torch.cuda.Event(enable_timing=True),
+                        )
+                        for _ in range(draft_steps)
+                    ]
+                    for _ in range(cap)
+                ]
+                for _ in range(len(self._layer_names))
+            ]
         workspaces: list[list[DraftTriggerWorkspace]] = []
         for li in range(len(self._layer_names)):
             layer_workspaces: list[DraftTriggerWorkspace] = []
@@ -1109,8 +1249,19 @@ class SwapAttentionRuntime:
         self._q_ready_events = [torch.cuda.Event() for _ in range(nlayers)]
         self._d2h_done_events = [torch.cuda.Event() for _ in range(nlayers)]
         self._target_q_ready_event = torch.cuda.Event()
-        self._target_d2h_done_event = torch.cuda.Event()
-        self._target_result_h2d_event = torch.cuda.Event()
+        self._target_d2h_done_event = (
+            torch.cuda.Event(enable_timing=True)
+            if self._metrics_enabled
+            else torch.cuda.Event()
+        )
+        self._target_result_h2d_event = (
+            torch.cuda.Event(enable_timing=True)
+            if self._metrics_enabled
+            else torch.cuda.Event()
+        )
+        if self._metrics_enabled:
+            self._target_d2h_start_event = torch.cuda.Event(enable_timing=True)
+            self._target_h2d_start_event = torch.cuda.Event(enable_timing=True)
         self._draft_step: _DraftStepState | None = None
         self._target_lease = None
         self._cpu_prepared_rounds: set[SpecRound] = set()
@@ -1254,6 +1405,8 @@ class SwapAttentionRuntime:
             kv_rows = l2_fill + l3_fill
             partition_generation = int(self._partition_generations[li, slot].item())
             if cold_rows > 0:
+                if step.first_score_publish_ns is None:
+                    step.first_score_publish_ns = time.perf_counter_ns()
                 self._cpu_executor.publish_score(
                     query=self._score_query_slots[li, slot, 0],
                     keys=self._pools["cold_k"][li, slot, :cold_rows],
@@ -1314,12 +1467,29 @@ class SwapAttentionRuntime:
             )
         if self._cpu_executor is None:
             raise RuntimeError("SwapAttention: CPU executor not initialized")
-        start = time.monotonic()
+        wait_started_ns = time.perf_counter_ns()
         try:
             self._cpu_executor.wait_score_all(timeout)
+            score_done_ns = time.perf_counter_ns()
             self.increment_counter(
-                "draft_score_wait_us", int((time.monotonic() - start) * 1e6)
+                "draft_score_wait_us", (score_done_ns - wait_started_ns) // 1_000
             )
+            if step.expectations and step.first_score_publish_ns is None:
+                raise RuntimeError(
+                    "SwapAttention: draft step published scores without a "
+                    "score window start"
+                )
+            if step.first_score_publish_ns is not None:
+                score_window_us = (score_done_ns - step.first_score_publish_ns) // 1_000
+                overlap_us = max(
+                    0,
+                    (wait_started_ns - step.first_score_publish_ns) // 1_000,
+                )
+                self.increment_counter("draft_score_window_us", score_window_us)
+                self.increment_counter(
+                    "draft_score_overlap_us", min(overlap_us, score_window_us)
+                )
+                self.increment_counter("draft_score_steps", 1)
             triggers: dict[str, bool] = {}
             for req_id, round_identity in step.rounds.items():
                 slot = round_identity.request_slot
@@ -1334,6 +1504,8 @@ class SwapAttentionRuntime:
                     self.increment_counter("stale_draft_score_discards")
                     continue
                 triggered = False
+                layer_scores: list[torch.Tensor] = []
+                layer_triggers: list[int] = []
                 for li in range(len(self._layer_names)):
                     exp = step.expectations.get((slot, li))
                     if exp is None:
@@ -1380,10 +1552,23 @@ class SwapAttentionRuntime:
                         l3_view = self._candidate_positions[
                             li, slot, exp.l2_fill : kv_rows
                         ]
+                        selection_started_ns = time.perf_counter_ns()
                         cpu_select_retention_into(buffers, candidates, sinks, l3_view)
                         layer_trigger = int(read_selection(buffers).trigger)
+                        self.increment_counter(
+                            "promotion_score_us",
+                            (time.perf_counter_ns() - selection_started_ns) // 1_000,
+                        )
                     if layer_trigger:
                         triggered = True
+                    layer_scores.append(scores)
+                    layer_triggers.append(layer_trigger)
+                self.record_round_trace_step(
+                    round_identity,
+                    step=step.step,
+                    layer_scores=layer_scores,
+                    layer_triggers=layer_triggers,
+                )
                 triggers[req_id] = triggered
         except Exception as exc:
             self.increment_counter("draft_score_failures")
@@ -1480,6 +1665,8 @@ class SwapAttentionRuntime:
             self._return_overlays_to_reserved(spec_round)
             del self._rounds[spec_round]
             del self._live_round_by_slot[spec_round.request_slot]
+            self.drop_round_trace(spec_round)
+            self._cpu_prepared_rounds.discard(spec_round)
             self.increment_counter("rounds_aborted")
         self._live_round_by_slot.pop(slot, None)
 
@@ -1696,6 +1883,7 @@ class SwapAttentionRuntime:
 
     def set_l3_fill(self, req_id: str, layer_name: str, fill: int) -> None:
         self._set_fill("l3_fill", req_id, layer_name, fill, self._config.l3_budget)
+        self._peak_l3_fill_rows = max(self._peak_l3_fill_rows, fill)
 
     # ------------------------------------------------------------------
     # Bootstrap query tail and score-driven tier plan (design Section 11.3)
@@ -2106,9 +2294,23 @@ class SwapAttentionRuntime:
         if current is not None:
             setattr(self._counters, name, current + value)
 
+    def _harvest_cpu_timing_stats(self) -> None:
+        """Fold the CPU pool's worker-owned timing totals into the counters."""
+        if not self._metrics_enabled:
+            return
+        executor = self._cpu_executor
+        if executor is None:
+            return
+        drain = getattr(executor, "snapshot_and_drain_timing_stats", None)
+        if drain is None:
+            return
+        for name, value in drain().items():
+            self.increment_counter(name, value)
+
     def snapshot_and_drain_counter_deltas(self) -> dict[str, int] | None:
         if not self._metrics_enabled:
             return None
+        self._harvest_cpu_timing_stats()
         counters = self._counters
         last = self._last_drained
         deltas: dict[str, int] = {}
@@ -2147,6 +2349,35 @@ class SwapAttentionRuntime:
             "draft_tokens_accepted",
             "draft_tokens_rejected",
             "evictions",
+            "draft_score_tasks",
+            "draft_score_failures",
+            "stale_draft_score_discards",
+            "draft_score_wait_us",
+            "draft_score_window_us",
+            "draft_score_overlap_us",
+            "draft_score_steps",
+            "draft_query_d2h_bytes",
+            "draft_forward_us",
+            "draft_forward_calls",
+            "promotion_score_us",
+            "promotion_score_calls",
+            "target_gpu_partial_us",
+            "target_gpu_partial_calls",
+            "target_cpu_task_us",
+            "target_cpu_task_calls",
+            "target_merge_us",
+            "target_merge_calls",
+            "query_d2h_us",
+            "query_d2h_calls",
+            "partial_result_h2d_us",
+            "partial_result_h2d_calls",
+            "target_query_rows_total",
+            "l3_fill_layer_transaction_rows",
+            "strict_score_trace_d2h_bytes",
+            "target_cpu_wait_us",
+            "cpu_timeout_poisons",
+            "model_runner_step_wall_us",
+            "model_runner_steps",
         ):
             total = getattr(counters, field_name, 0)
             prev = getattr(last, field_name, 0)
@@ -2416,13 +2647,30 @@ class SwapAttentionRuntime:
             empty_partial_state_(destination)
             return
 
+        self.increment_counter("target_query_rows_total", query.shape[0])
+        self.increment_counter(
+            "l3_fill_layer_transaction_rows", query.shape[0] * l3_fill
+        )
         lease = self._cpu_executor.lease(query.shape[0])
         try:
+            if self._metrics_enabled and self._sync_target_d2h_start_event is not None:
+                self._sync_target_d2h_start_event.record(torch.cuda.current_stream())
             lease.query.copy_(query)
+            if self._metrics_enabled and self._sync_target_d2h_end_event is not None:
+                self._sync_target_d2h_end_event.record(torch.cuda.current_stream())
             self.increment_counter(
                 "target_query_d2h_bytes", query.numel() * query.element_size()
             )
             torch.cuda.synchronize(query.device)
+            if self._metrics_enabled and self._sync_target_d2h_end_event is not None:
+                d2h_us = int(
+                    self._sync_target_d2h_start_event.elapsed_time(
+                        self._sync_target_d2h_end_event
+                    )
+                    * 1_000
+                )
+                self.increment_counter("query_d2h_us", d2h_us)
+                self.increment_counter("query_d2h_calls", 1)
 
             l2_budget = self._config.l2_budget
             keys = self._pools["cold_k"][
@@ -2433,6 +2681,7 @@ class SwapAttentionRuntime:
             ]
             num_kv_groups = self._q_heads // self._kv_heads
             scale = self._head_dim**-0.5
+            task_started_ns = time.perf_counter_ns()
             try:
                 self._cpu_executor.compute_into(
                     lease, keys, values, l3_fill, num_kv_groups, scale
@@ -2441,12 +2690,35 @@ class SwapAttentionRuntime:
                 self.increment_counter("cpu_partial_failures")
                 raise
             self.increment_counter("cpu_partial_tasks")
+            self.increment_counter(
+                "target_cpu_task_us",
+                (time.perf_counter_ns() - task_started_ns) // 1_000,
+            )
+            self.increment_counter("target_cpu_task_calls", 1)
 
+            if self._metrics_enabled and self._sync_target_h2d_start_event is not None:
+                self._sync_target_h2d_start_event.record(torch.cuda.current_stream())
             destination.output.copy_(lease.state.output)
             destination.lse.copy_(lease.state.lse)
+            if self._metrics_enabled and self._sync_target_h2d_end_event is not None:
+                self._sync_target_h2d_end_event.record(torch.cuda.current_stream())
             nbytes = (destination.output.numel() + destination.lse.numel()) * 4
             self.increment_counter("partial_result_h2d_bytes", nbytes)
+            wait_started_ns = time.perf_counter_ns()
             torch.cuda.synchronize(destination.output.device)
+            self.increment_counter(
+                "target_cpu_wait_us",
+                (time.perf_counter_ns() - wait_started_ns) // 1_000,
+            )
+            if self._metrics_enabled and self._sync_target_h2d_end_event is not None:
+                h2d_us = int(
+                    self._sync_target_h2d_start_event.elapsed_time(
+                        self._sync_target_h2d_end_event
+                    )
+                    * 1_000
+                )
+                self.increment_counter("partial_result_h2d_us", h2d_us)
+                self.increment_counter("partial_result_h2d_calls", 1)
             destination.is_empty = False
             destination.status.zero_()
             validate_partial_state_values_cuda(destination)
@@ -2492,6 +2764,8 @@ class SwapAttentionRuntime:
         self._target_result_enqueued = False
         with torch.cuda.stream(self._transfer_stream):
             self._transfer_stream.wait_event(self._target_q_ready_event)
+            if self._metrics_enabled and self._target_d2h_start_event is not None:
+                self._target_d2h_start_event.record(self._transfer_stream)
             lease.query.copy_(query_block)
             self._target_d2h_done_event.record(self._transfer_stream)
         self.increment_counter(
@@ -2504,6 +2778,13 @@ class SwapAttentionRuntime:
             query_block.shape[0] * l3_fill,
         )
         self._target_d2h_done_event.synchronize()
+        if self._metrics_enabled and self._target_d2h_start_event is not None:
+            d2h_us = int(
+                self._target_d2h_start_event.elapsed_time(self._target_d2h_done_event)
+                * 1_000
+            )
+            self.increment_counter("query_d2h_us", d2h_us)
+            self.increment_counter("query_d2h_calls", 1)
         self.record_target_query_journal(
             round_identity,
             req_id,
@@ -2522,6 +2803,7 @@ class SwapAttentionRuntime:
             row_indices = self._pools["l3_scan"][li, slot, :l3_fill].cpu()
             num_kv_groups = self._q_heads // self._kv_heads
             scale = self._head_dim**-0.5
+            task_started_ns = time.perf_counter_ns()
             try:
                 self._cpu_executor.compute_into(
                     lease,
@@ -2538,7 +2820,14 @@ class SwapAttentionRuntime:
                 # Engine-fatal teardown joins the poisoned pool before releasing it.
                 raise
             self.increment_counter("cpu_partial_tasks")
+            self.increment_counter(
+                "target_cpu_task_us",
+                (time.perf_counter_ns() - task_started_ns) // 1_000,
+            )
+            self.increment_counter("target_cpu_task_calls", 1)
         with torch.cuda.stream(self._transfer_stream):
+            if self._metrics_enabled and self._target_h2d_start_event is not None:
+                self._target_h2d_start_event.record(self._transfer_stream)
             destination.output.copy_(lease.state.output)
             destination.lse.copy_(lease.state.lse)
             self.increment_counter(
@@ -2553,11 +2842,18 @@ class SwapAttentionRuntime:
         """Event-safe release of the target CPU lease after the result H2D."""
         if self._target_lease is None:
             raise RuntimeError("SwapAttention: no cpu_async target transfer in flight")
-        start = time.monotonic()
+        wait_started_ns = time.perf_counter_ns()
         self._target_result_h2d_event.synchronize()
         self.increment_counter(
-            "target_cpu_wait_us", int((time.monotonic() - start) * 1e6)
+            "target_cpu_wait_us", (time.perf_counter_ns() - wait_started_ns) // 1_000
         )
+        if self._metrics_enabled and self._target_h2d_start_event is not None:
+            h2d_us = int(
+                self._target_h2d_start_event.elapsed_time(self._target_result_h2d_event)
+                * 1_000
+            )
+            self.increment_counter("partial_result_h2d_us", h2d_us)
+            self.increment_counter("partial_result_h2d_calls", 1)
         self._cpu_executor.release(self._target_lease)
         self._target_lease = None
         self._target_result_enqueued = False
@@ -2710,6 +3006,8 @@ class SwapAttentionRuntime:
         topology = getattr(self._cpu_executor, "topology", None)
         contract = self._contract
         counters = self._counters
+        self._harvest_cpu_timing_stats()
+        live = self.live_counts()
         return {
             "pool_initialized": self.is_allocated,
             "model_path": contract.model_path if contract is not None else None,
@@ -2736,7 +3034,33 @@ class SwapAttentionRuntime:
             "compressed_slots": phase_counts.get("compressed", 0),
             "max_draft_tokens": self._max_draft_tokens,
             "max_target_rows": self.max_target_rows,
-            "live_counts": self.live_counts(),
+            "live_counts": live,
+            "live_rounds": live["rounds"],
+            "live_journals": live["journals"],
+            "live_target_plans": live["target_plans"],
+            "live_tier_plans": live["tier_plans"],
+            "live_provisional_overlays": live["overlays"],
+            "live_publications": live["publications"],
+            "live_leases": live["leases"],
+            "live_score_tasks": live["score_tasks"],
+            "live_partial_tasks": live["partial_tasks"],
+            "draft_score_slot_bytes": (
+                self._score_query_slots.untyped_storage().nbytes()
+                if getattr(self, "_score_query_slots", None) is not None
+                else 0
+            ),
+            "score_buffer_bytes": (
+                self._score_buf.untyped_storage().nbytes()
+                + self._candidate_positions.untyped_storage().nbytes()
+                + self._sink_positions.untyped_storage().nbytes()
+                if getattr(self, "_score_buf", None) is not None
+                else 0
+            ),
+            "requested_cpu_threads": self._config.l3_cpu_threads,
+            "aten_threads_before_pool": self._aten_threads_before_pool,
+            "aten_threads_active": self._aten_threads_active,
+            "aten_threads_forced_one": self._aten_threads_forced_one,
+            "peak_l3_fill_rows": self._peak_l3_fill_rows,
             "cold_budget": (
                 (self._config.l2_budget if self._config.uses_l2 else 0)
                 + (self._config.l3_budget if self._config.uses_l3 else 0)
@@ -2825,6 +3149,39 @@ class SwapAttentionRuntime:
                     "draft_tokens_accepted": counters.draft_tokens_accepted,
                     "draft_tokens_rejected": counters.draft_tokens_rejected,
                     "evictions": counters.evictions,
+                    "draft_score_tasks": counters.draft_score_tasks,
+                    "draft_score_failures": counters.draft_score_failures,
+                    "stale_draft_score_discards": (counters.stale_draft_score_discards),
+                    "draft_score_wait_us": counters.draft_score_wait_us,
+                    "draft_score_window_us": counters.draft_score_window_us,
+                    "draft_score_overlap_us": counters.draft_score_overlap_us,
+                    "draft_score_steps": counters.draft_score_steps,
+                    "draft_query_d2h_bytes": counters.draft_query_d2h_bytes,
+                    "draft_forward_us": counters.draft_forward_us,
+                    "draft_forward_calls": counters.draft_forward_calls,
+                    "promotion_score_us": counters.promotion_score_us,
+                    "promotion_score_calls": counters.promotion_score_calls,
+                    "target_gpu_partial_us": counters.target_gpu_partial_us,
+                    "target_gpu_partial_calls": (counters.target_gpu_partial_calls),
+                    "target_cpu_task_us": counters.target_cpu_task_us,
+                    "target_cpu_task_calls": counters.target_cpu_task_calls,
+                    "target_merge_us": counters.target_merge_us,
+                    "target_merge_calls": counters.target_merge_calls,
+                    "query_d2h_us": counters.query_d2h_us,
+                    "query_d2h_calls": counters.query_d2h_calls,
+                    "partial_result_h2d_us": counters.partial_result_h2d_us,
+                    "partial_result_h2d_calls": (counters.partial_result_h2d_calls),
+                    "target_query_rows_total": counters.target_query_rows_total,
+                    "l3_fill_layer_transaction_rows": (
+                        counters.l3_fill_layer_transaction_rows
+                    ),
+                    "strict_score_trace_d2h_bytes": (
+                        counters.strict_score_trace_d2h_bytes
+                    ),
+                    "target_cpu_wait_us": counters.target_cpu_wait_us,
+                    "cpu_timeout_poisons": counters.cpu_timeout_poisons,
+                    "model_runner_step_wall_us": (counters.model_runner_step_wall_us),
+                    "model_runner_steps": counters.model_runner_steps,
                 }
                 if self._metrics_enabled
                 else None
@@ -2973,6 +3330,8 @@ class SwapAttentionRuntime:
             tier_plans={},
         )
         self._live_round_by_slot[request_slot] = spec_round
+        if self._config.l3_backend in ("gpu_async", "cpu_async"):
+            self.begin_round_trace(spec_round)
         return spec_round
 
     def set_overlay(self, overlay: SlotOverlay) -> None:
@@ -3408,6 +3767,7 @@ class SwapAttentionRuntime:
         self._publish_overlays(record)
         del self._rounds[round_id]
         del self._live_round_by_slot[round_id.request_slot]
+        self._cpu_prepared_rounds.discard(round_id)
         self.increment_counter("rounds_committed")
 
     def abort_round(self, round_id: SpecRound, reason: str) -> None:
@@ -3419,7 +3779,123 @@ class SwapAttentionRuntime:
         self._return_overlays_to_reserved(round_id)
         del self._rounds[round_id]
         del self._live_round_by_slot[round_id.request_slot]
+        self.drop_round_trace(round_id)
+        self._cpu_prepared_rounds.discard(round_id)
         self.increment_counter("rounds_aborted")
+
+    # ------------------------------------------------------------------
+    # Bounded in-memory round trace (Subproject D, Task 9)
+    # ------------------------------------------------------------------
+
+    def begin_round_trace(self, round_identity: SpecRound) -> None:
+        if (
+            round_identity in self._round_trace_accumulators
+            or round_identity in self._pending_round_trace
+        ):
+            raise RuntimeError("duplicate round trace identity")
+        self._round_trace_accumulators[round_identity] = _RoundTraceAccumulator()
+
+    def record_round_trace_step(
+        self,
+        round_identity: SpecRound,
+        *,
+        step: int,
+        layer_scores: list[torch.Tensor],
+        layer_triggers: list[int],
+    ) -> None:
+        acc = self._round_trace_accumulators[round_identity]
+        if step != acc.draft_steps + 1:
+            raise RuntimeError("round trace steps must be contiguous")
+        if len(layer_scores) != len(self._layer_names):
+            raise RuntimeError("round trace score layer count mismatch")
+        if len(layer_triggers) != len(self._layer_names):
+            raise RuntimeError("round trace trigger layer count mismatch")
+        cold = self._config.l2_budget + self._config.l3_budget
+        for li, (scores, trigger) in enumerate(
+            zip(layer_scores, layer_triggers, strict=True)
+        ):
+            if (
+                scores.device.type != "cpu"
+                or scores.dtype != torch.float32
+                or scores.numel() != cold
+                or not scores.is_contiguous()
+            ):
+                raise RuntimeError("invalid round trace score buffer")
+            if trigger not in (0, 1):
+                raise RuntimeError("invalid round trace trigger bit")
+            acc.scores.update(struct.pack("<III", step, li, cold))
+            acc.scores.update(scores.numpy().tobytes())
+            acc.triggers.update(struct.pack("<IIB", step, li, trigger))
+        acc.draft_steps = step
+
+    def prepare_round_trace(
+        self,
+        round_identity: SpecRound,
+        *,
+        num_speculative_tokens: int,
+        proposal_length: int,
+        first_trigger_step: int,
+        num_rejected: int,
+        accepted_count: int,
+        discarded_draft_count: int,
+        tier_dispositions: list[tuple[str, int, str]],
+        emitted_token_ids: list[int],
+    ) -> None:
+        acc = self._round_trace_accumulators[round_identity]
+        normal_round = acc.draft_steps == proposal_length and discarded_draft_count == 0
+        discarded_round = (
+            proposal_length == 0
+            and acc.draft_steps > 0
+            and discarded_draft_count == acc.draft_steps
+        )
+        if not (normal_round or discarded_round):
+            raise RuntimeError("draft/proposal/discard trace mismatch")
+        if not 0 <= num_rejected <= proposal_length:
+            raise RuntimeError("invalid trace rejection count")
+        if accepted_count != proposal_length + 1 - num_rejected:
+            raise RuntimeError("invalid trace accepted count")
+        if first_trigger_step not in (0, acc.draft_steps):
+            raise RuntimeError("invalid trace first-trigger step")
+        ordered = sorted(
+            tier_dispositions,
+            key=lambda item: (self._layer_idx[item[0]], item[1]),
+        )
+        disposition_bytes = json.dumps(
+            ordered, ensure_ascii=True, separators=(",", ":")
+        ).encode("ascii")
+        row = {
+            "request_slot": round_identity.request_slot,
+            "request_generation": round_identity.request_generation,
+            "round_id": round_identity.round_id,
+            "num_speculative_tokens": num_speculative_tokens,
+            "draft_steps": acc.draft_steps,
+            "proposal_length": proposal_length,
+            "first_trigger_step": first_trigger_step,
+            "num_rejected": num_rejected,
+            "accepted_count": accepted_count,
+            "score_bits_sha256": acc.scores.hexdigest(),
+            "layer_trigger_bits_sha256": acc.triggers.hexdigest(),
+            "tier_disposition_sha256": hashlib.sha256(disposition_bytes).hexdigest(),
+            "emitted_token_ids": [int(token) for token in emitted_token_ids],
+        }
+        if len(row) != 13:
+            raise AssertionError("round trace schema drift")
+        self._pending_round_trace[round_identity] = row
+
+    def publish_round_trace(self, round_identity: SpecRound) -> None:
+        row = self._pending_round_trace.pop(round_identity)
+        self._round_trace_accumulators.pop(round_identity)
+        self._round_trace.append(row)
+
+    def drop_round_trace(self, round_identity: SpecRound) -> None:
+        self._pending_round_trace.pop(round_identity, None)
+        self._round_trace_accumulators.pop(round_identity, None)
+
+    def drain_round_trace(self) -> list[dict]:
+        """Drain and clear committed rows; live/pending rounds are not exposed."""
+        rows = list(self._round_trace)
+        self._round_trace.clear()
+        return rows
 
     def live_counts(self) -> dict[str, int]:
         counts = {
