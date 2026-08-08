@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exact-coverage sync token parity tests (not part of swapatt_e2e).
+"""Exact-coverage token parity gates (cpu_l3_e2e sync pair + swapatt_e2e gpu_async).
 
 These tests use real-model generation and require GPU. Each engine runs a
 512-token history followed by 128 direct target inputs, which stays below the
