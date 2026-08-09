@@ -129,21 +129,29 @@ def selected_l3_backend(policy: str) -> str:
 
 
 def swap_attention_config(
-    policy: str = "full", speculative_config: dict | None = None
+    policy: str = "full",
+    speculative_config: dict | None = None,
+    backend: str | None = None,
 ) -> dict[str, object]:
     """Return the SwapAttention ``attention_config`` dict.
 
     A non-None ``speculative_config`` (swapatt_self) selects the
     ``gpu_async`` L3 backend; the engine is then constructed with
-    ``speculative_config=...`` by the caller.
+    ``speculative_config=...`` by the caller. An explicit ``backend``
+    overrides that choice (the Subproject D ``cpu_async`` leg).
     """
-    backend = (
-        "gpu_async" if speculative_config is not None else selected_l3_backend(policy)
-    )
+    if backend is not None:
+        resolved = backend
+    else:
+        resolved = (
+            "gpu_async"
+            if speculative_config is not None
+            else selected_l3_backend(policy)
+        )
     return {
         "backend": "SWAP_ATT",
         "swap_policy": policy,
-        "swap_l3_backend": backend,
+        "swap_l3_backend": resolved,
         "swap_l3_cpu_threads": int(os.environ.get("SWAPATT_L3_CPU_THREADS", "0")),
     }
 
@@ -171,6 +179,10 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # The SwapAttention backend requires the V2 model runner (config gate);
+    # every engine-constructing test in this directory depends on it, and
+    # tests that do not set the env themselves get it here.
+    os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
     config.addinivalue_line(
         "markers",
         "swapatt_e2e: real-model SwapAttention target test",

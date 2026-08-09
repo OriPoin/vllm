@@ -243,10 +243,11 @@ class SwapAttentionImpl(TritonAttentionImpl):
         swapatt_ctx: SwapAttentionBatchContext,
     ) -> torch.Tensor:
         # One row per active request: hot L1+L2 plus the causal provisional
-        # row for the current draft input. CPU L3 backends keep a dense L2
-        # replica that already covers every cold row, so their draft omits
-        # the L3 segment; GPU L3 (gpu_async) has no replica, so the draft
-        # must read the L3 rows for exact history coverage. Draft writes
+        # row for the current draft input. CPU L3 backends execute L2 through
+        # the dense GPU L2 replica; GPU L3 backends execute the same L2 view
+        # through the indexed arena span. The draft never reads L3 for value
+        # aggregation (spec Section 6.5), so every backend sees the same
+        # L1+L2 history and produces identical draft tokens. Draft writes
         # are provisional and never committed to the tiers (tier commit is
         # exclusively the target branch's job).
         runtime.increment_counter("draft_l3_read_rows", 0)
@@ -266,7 +267,7 @@ class SwapAttentionImpl(TritonAttentionImpl):
                 key[q_start:q_end].contiguous(),
                 value[q_start:q_end].contiguous(),
                 output[q_start:q_end],
-                include_cold=not runtime.config.uses_cpu_l3,
+                include_cold=False,
             )
         # GPU promotion-trigger scoring (Task 6): one layer-local trigger bit
         # per request from the post-RoPE query row of the current draft token.
@@ -331,7 +332,13 @@ class SwapAttentionImpl(TritonAttentionImpl):
             )
         req_ids = tuple(swapatt_ctx.req_ids)
         runtime.record_query_ready(layer_name)
-        runtime.enqueue_draft_score_transfers(layer_name, query, req_ids)
+        runtime.enqueue_draft_score_transfers(
+            layer_name,
+            query,
+            req_ids,
+            swapatt_ctx.query_start_loc_np,
+            swapatt_ctx.num_scheduled_tokens,
+        )
         result = self._draft_attention(
             runtime,
             layer_name,

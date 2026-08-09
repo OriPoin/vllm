@@ -350,7 +350,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_batch_index[req_id] = batch_index
         self._round_request_state_index[req_id] = request_state_index
         self._draft_slot_by_layer_position[req_id] = {}
-        self.swapatt_runtime.prepare_draft_trigger_round(round_identity, req_id)
+        if self.swapatt_runtime.config.l3_backend == "cpu_async":
+            self.swapatt_runtime.prepare_cpu_draft_round(round_identity, req_id)
+        else:
+            self.swapatt_runtime.prepare_draft_trigger_round(round_identity, req_id)
         return round_identity
 
     def complete_round(
@@ -683,7 +686,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     for li in range(len(self.swapatt_layer_to_cache_group)):
                         workspace = runtime._draft_trigger_workspaces[li][slot]
                         trace_scores[li, slot].copy_(workspace.physical_scores)
-                        trace_triggers[li, slot].copy_(workspace.trigger)
+                        trace_triggers[li, slot].unsqueeze(0).copy_(workspace.trigger)
                 runtime.increment_counter(
                     "strict_score_trace_d2h_bytes",
                     num_packed

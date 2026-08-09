@@ -1221,7 +1221,7 @@ class SwapAttentionRuntime:
         self._candidate_positions = executor.allocate_pinned(
             (nlayers, cap, cold), torch.int64
         )
-        self._sink_positions = executor.allocate_pinned(
+        self._score_sink_positions = executor.allocate_pinned(
             (nlayers, cap, self._config.l2_budget), torch.int64
         )
         self._sink_fill = torch.zeros(nlayers, cap, dtype=torch.int32)
@@ -1242,7 +1242,7 @@ class SwapAttentionRuntime:
                 self._score_query_slots,
                 self._score_buf,
                 self._candidate_positions,
-                self._sink_positions,
+                self._score_sink_positions,
             ]
         )
         self._transfer_stream = torch.cuda.Stream(device=self._device)
@@ -1361,7 +1361,12 @@ class SwapAttentionRuntime:
         self._target_q_ready_event.record(torch.cuda.current_stream())
 
     def enqueue_draft_score_transfers(
-        self, layer_name: str, query: torch.Tensor, req_ids: tuple[str, ...]
+        self,
+        layer_name: str,
+        query: torch.Tensor,
+        req_ids: tuple[str, ...],
+        q_start_np: np.ndarray | None = None,
+        num_scheduled: np.ndarray | None = None,
     ) -> None:
         li = self._layer_idx.get(layer_name)
         if li is None:
@@ -1373,7 +1378,16 @@ class SwapAttentionRuntime:
             self._transfer_stream.wait_event(self._q_ready_events[li])
             for i, req_id in enumerate(req_ids):
                 slot, _generation = self._req_id_to_slot[req_id]
-                self._score_query_slots[li, slot, 0].copy_(query[i])
+                # At draft step s every request packs s query rows; the row
+                # whose hidden state yields the step-s draft logit is the
+                # last row of the request's span (same index the gpu_async
+                # trigger scorer uses). Callers without the packed offsets
+                # (one-row-per-request unit fixtures) fall back to row i.
+                if q_start_np is not None and num_scheduled is not None:
+                    query_row = int(q_start_np[i]) + int(num_scheduled[i]) - 1
+                else:
+                    query_row = i
+                self._score_query_slots[li, slot, 0].copy_(query[query_row])
             self._d2h_done_events[li].record(self._transfer_stream)
         self._draft_step.transferred_layers.add(li)
         self.increment_counter("draft_query_d2h_bytes", len(req_ids) * row_bytes)
@@ -1430,7 +1444,7 @@ class SwapAttentionRuntime:
                 l2_scan = self._pools["l2_scan"][li, slot, :l2_fill].cpu()
                 l2_sink = self._pools["cold_sink"][li, slot].index_select(0, l2_scan)
                 sink_rows = l2_scan[l2_sink]
-                self._sink_positions[li, slot, : sink_rows.shape[0]].copy_(
+                self._score_sink_positions[li, slot, : sink_rows.shape[0]].copy_(
                     self._pools["cold_pos"][li, slot].index_select(0, sink_rows)
                 )
                 self._sink_fill[li, slot] = sink_rows.shape[0]
@@ -1546,7 +1560,7 @@ class SwapAttentionRuntime:
                         ).cpu()
                         buffers.scores[:kv_rows].copy_(scores.index_select(0, scans))
                         candidates = self._candidate_positions[li, slot, :kv_rows]
-                        sinks = self._sink_positions[
+                        sinks = self._score_sink_positions[
                             li, slot, : int(self._sink_fill[li, slot])
                         ]
                         l3_view = self._candidate_positions[
@@ -3053,7 +3067,7 @@ class SwapAttentionRuntime:
             "score_buffer_bytes": (
                 self._score_buf.untyped_storage().nbytes()
                 + self._candidate_positions.untyped_storage().nbytes()
-                + self._sink_positions.untyped_storage().nbytes()
+                + self._score_sink_positions.untyped_storage().nbytes()
                 if getattr(self, "_score_buf", None) is not None
                 else 0
             ),
@@ -3187,6 +3201,7 @@ class SwapAttentionRuntime:
                 if self._metrics_enabled
                 else None
             ),
+            "trace": [dict(row) for row in self._round_trace],
         }
 
     def request_snapshot(self, req_id: str) -> dict[str, Any]:
@@ -3852,8 +3867,22 @@ class SwapAttentionRuntime:
             and acc.draft_steps > 0
             and discarded_draft_count == acc.draft_steps
         )
-        if not (normal_round or discarded_round):
-            raise RuntimeError("draft/proposal/discard trace mismatch")
+        # The engine warmup decode pre-fills K draft tokens into the dummy
+        # input batch even for requests whose p+k lacks output headroom, so
+        # their round commits with a scheduler-provided proposal and zero
+        # speculator forwards. The real scheduler can never produce this
+        # shape: a direct round carries proposal 0, and a nonzero proposal
+        # always comes from the propose loop, which records its steps.
+        prefilled_round = (
+            acc.draft_steps == 0 and proposal_length > 0 and discarded_draft_count == 0
+        )
+        if not (normal_round or discarded_round or prefilled_round):
+            raise RuntimeError(
+                "draft/proposal/discard trace mismatch: "
+                f"round={round_identity} draft_steps={acc.draft_steps} "
+                f"proposal_length={proposal_length} "
+                f"discarded_draft_count={discarded_draft_count}"
+            )
         if not 0 <= num_rejected <= proposal_length:
             raise RuntimeError("invalid trace rejection count")
         if accepted_count != proposal_length + 1 - num_rejected:

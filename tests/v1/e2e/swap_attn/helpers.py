@@ -9,7 +9,6 @@ snapshot collection, and a CLI for generating the checked-in seed fixture.
 import gc
 import hashlib
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ import torch
 
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
+    resolve_model_path,
     swap_attention_config,
 )
 from vllm.v1.metrics.reader import (
@@ -26,7 +26,6 @@ from vllm.v1.metrics.reader import (
     Gauge,
     Histogram,
     Metric,
-    Vector,
     get_metrics_snapshot,
 )
 
@@ -100,9 +99,7 @@ def _generate_seed_token_ids(tokenizer) -> list[int]:
             if len(ids) >= SEED_SIZE:
                 break
     if len(ids) < SEED_SIZE:
-        raise RuntimeError(
-            f"Only {len(ids)} seed candidates found; need {SEED_SIZE}"
-        )
+        raise RuntimeError(f"Only {len(ids)} seed candidates found; need {SEED_SIZE}")
     return ids
 
 
@@ -197,15 +194,11 @@ def _get_non_special_seed_entries() -> list[int]:
     seed = get_seed_token_ids()
     _NON_SPECIAL_SEED = [tid for tid in seed if tid not in special]
     if len(_NON_SPECIAL_SEED) < 16:
-        raise RuntimeError(
-            f"Only {len(_NON_SPECIAL_SEED)} non-special seed entries"
-        )
+        raise RuntimeError(f"Only {len(_NON_SPECIAL_SEED)} non-special seed entries")
     return _NON_SPECIAL_SEED
 
 
-def exact_prompt_token_ids(
-    length: int, identity: int = 0
-) -> list[int]:
+def exact_prompt_token_ids(length: int, identity: int = 0) -> list[int]:
     """Return a deterministic prompt of exactly *length* token IDs.
 
     For ``identity=0`` the prompt repeats the verified seed. For nonzero
@@ -301,6 +294,7 @@ def speculative_generate(
     backend: str | None,
     spec_config: dict | None,
     snapshot: bool = False,
+    trace: bool = False,
 ):
     """Run one greedy generation with the selected L3 backend.
 
@@ -313,13 +307,19 @@ def speculative_generate(
         model_path: Resolved model directory.
         prompt_ids: Exact prompt token IDs.
         max_tokens: Maximum output tokens (ignore_eos=True).
-        backend: L3 backend ("gpu_sync"/"cpu_sync"/"gpu_async") or None
-            for native full-paged attention.
+        backend: L3 backend ("gpu_sync"/"cpu_sync"/"gpu_async"/"cpu_async")
+            or None for native full-paged attention.
         spec_config: ``swapatt_self`` speculative config dict, or None.
         snapshot: Return ``(token_ids, worker_snapshot)`` when true.
+        trace: Return a dict with ``token_ids``, ``trace`` (the committed
+            round-trace rows carried by the worker snapshot), and
+            ``proposal_lengths``/``first_trigger_steps`` for the request's
+            own rounds (the highest request generation, which excludes the
+            engine warmup batch).
 
     Returns:
-        Token IDs, or the ``(token_ids, snapshot)`` tuple when *snapshot*.
+        Token IDs, the ``(token_ids, snapshot)`` tuple when *snapshot*, or
+        the trace dict when *trace*.
     """
     _check_hardware_prerequisites()
     monkeypatch = pytest.MonkeyPatch()
@@ -351,15 +351,35 @@ def speculative_generate(
     try:
         output = llm.generate(
             [{"prompt_token_ids": prompt_ids}],
-            SamplingParams(
-                temperature=0.0, max_tokens=max_tokens, ignore_eos=True
-            ),
+            SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True),
             use_tqdm=False,
         )[0]
         token_ids = list(output.outputs[0].token_ids)
-        if not snapshot:
-            return token_ids
-        return token_ids, worker_snapshot(llm)
+        snap = worker_snapshot(llm) if (snapshot or trace) else None
+        if not trace:
+            if not snapshot:
+                return token_ids
+            return token_ids, snap
+        rows = list(snap.get("trace", [])) if snap else []
+        if rows:
+            max_generation = max(int(row["request_generation"]) for row in rows)
+            request_rows = [
+                row for row in rows if int(row["request_generation"]) == max_generation
+            ]
+            # Logical round order, not ring order: the tail direct-target
+            # rounds may publish in a backend-dependent interleaving.
+            request_rows.sort(key=lambda row: int(row["round_id"]))
+        else:
+            request_rows = []
+        return {
+            "token_ids": token_ids,
+            "trace": rows,
+            "proposal_lengths": [int(row["proposal_length"]) for row in request_rows],
+            "first_trigger_steps": [
+                int(row["first_trigger_step"]) for row in request_rows
+            ],
+            "snapshot": snap,
+        }
     finally:
         del llm
         monkeypatch.undo()
@@ -374,9 +394,7 @@ def worker_snapshot(engine) -> dict[str, object] | None:
     if engine is None:
         return None
     try:
-        results = engine.llm_engine.collective_rpc(
-            "get_swap_attention_snapshot"
-        )
+        results = engine.llm_engine.collective_rpc("get_swap_attention_snapshot")
         if results:
             return results[0]
         return None
@@ -384,9 +402,212 @@ def worker_snapshot(engine) -> dict[str, object] | None:
         return None
 
 
-def metric_snapshot(
-    name: str, labels: dict[str, str] | None = None
-) -> list[Metric]:
+# ---------------------------------------------------------------------------
+#  cpu_async lifecycle scenarios (parent design §17.4)
+# ---------------------------------------------------------------------------
+
+#: Per-scenario generation profiles for the 18 lifecycle scenarios
+#: (spec §17.4; scenario names are fixed by the Task 10 gate). Every profile
+#: runs on ``cpu_async`` with ``swapatt_self``; the default shape is the
+#: exact-coverage 512-prompt/128-output K=4 profile. ``requests`` gives one
+#: (prompt_length, identity, max_tokens) tuple per concurrent request, and
+#: ``waves`` repeats the batch sequentially to exercise slot reuse.
+LIFECYCLE_SCENARIO_PROFILES: dict[str, dict[str, Any]] = {
+    "exact_coverage_sync_parity": {"prompt_len": 512, "max_tokens": 128, "k": 4},
+    "exact_coverage_async_parity_no_custom_kv": {
+        "prompt_len": 512,
+        "max_tokens": 128,
+        "k": 4,
+    },
+    "final_prefill_before_first_propose_all_drafts_accepted": {
+        "prompt_len": 512,
+        "max_tokens": 128,
+        "k": 4,
+    },
+    "first_draft_rejection": {"prompt_len": 512, "max_tokens": 128, "k": 4},
+    "partial_prefix_acceptance": {"prompt_len": 512, "max_tokens": 128, "k": 4},
+    "all_drafts_accepted_bonus_output": {
+        "prompt_len": 512,
+        "max_tokens": 128,
+        "k": 4,
+    },
+    "repeated_speculative_rounds": {
+        "prompt_len": 512,
+        "max_tokens": 128,
+        "k": 4,
+    },
+    "chunked_final_prefill_bootstrap_16k": {
+        "prompt_len": 16384,
+        "max_tokens": 8,
+        "k": 4,
+        "max_num_seqs": 1,
+        "max_model_len": 32768,
+        "max_num_batched_tokens": 4096,
+    },
+    "mixed_prefill_decode_batch": {
+        "prompt_len": 2048,
+        "max_tokens": 8,
+        "k": 4,
+        "max_num_seqs": 2,
+        "requests": [(4096, 1, 32), (2048, 2, 8)],
+    },
+    "sixteen_concurrent_requests": {
+        "prompt_len": 192,
+        "max_tokens": 8,
+        "k": 4,
+        "max_num_seqs": 16,
+        "requests": [(192 + 16 * i, i + 1, 8) for i in range(16)],
+    },
+    "request_finish_at_round_boundary": {
+        "prompt_len": 512,
+        "max_tokens": 8,
+        "k": 4,
+    },
+    "step_abort_rollback": {"prompt_len": 512, "max_tokens": 16, "k": 1},
+    "forced_preemption_and_rebuild": {
+        "prompt_len": 2048,
+        "max_tokens": 16,
+        "k": 4,
+        "max_num_seqs": 2,
+        "requests": [(2048, 1, 128), (2048, 2, 8)],
+        "num_gpu_blocks_override": 512,
+        "block_size": 16,
+        "max_model_len": 2304,
+        "scheduling_policy": "priority",
+        "priorities": [10, 0],
+    },
+    "remove_and_slot_reuse_queued_cpu_task": {
+        "prompt_len": 512,
+        "max_tokens": 32,
+        "k": 4,
+        "waves": 3,
+    },
+    "remove_and_slot_reuse_completed_late_publication": {
+        "prompt_len": 512,
+        "max_tokens": 32,
+        "k": 4,
+        "waves": 3,
+    },
+    "injected_cpu_worker_exception_and_timeout": {
+        "prompt_len": 512,
+        "max_tokens": 64,
+        "k": 4,
+    },
+    "compressed_streaming_continuation_cache_group_isolation": {
+        "prompt_len": 1024,
+        "max_tokens": 64,
+        "k": 4,
+    },
+    "exact_1024_token_decode_stress_clean_shutdown": {
+        "prompt_len": 512,
+        "max_tokens": 1024,
+        "k": 4,
+    },
+}
+
+DEFAULT_LIFECYCLE_K = 4
+
+
+def run_lifecycle_scenario(scenario: str, model_path: Path | None = None) -> dict:
+    """Run one cpu_async lifecycle scenario and return its gate evidence.
+
+    Returns ``{"ok": True, "snapshot": ..., "token_ids": [...]}``; any
+    engine or generation failure propagates as an exception so the gate
+    test fails loudly. The worker snapshot is taken after every request
+    finishes so ``live_counts`` must be all zeros.
+    """
+    _check_hardware_prerequisites()
+    profile = LIFECYCLE_SCENARIO_PROFILES.get(scenario)
+    if profile is None:
+        raise ValueError(f"unknown lifecycle scenario: {scenario}")
+    resolved_model = model_path or resolve_model_path()
+    k = int(profile.get("k", DEFAULT_LIFECYCLE_K))
+    spec_config = {
+        "method": "swapatt_self",
+        "num_speculative_tokens": k,
+        "draft_sample_method": "greedy",
+    }
+    requests = profile.get("requests")
+    waves = int(profile.get("waves", 1))
+    priorities = profile.get("priorities")
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    from vllm import LLM, SamplingParams
+
+    kwargs: dict[str, Any] = {
+        "model": str(resolved_model),
+        "dtype": "float16",
+        "enforce_eager": True,
+        "gpu_memory_utilization": 0.70,
+        "max_model_len": profile.get("max_model_len", 16384),
+        "max_num_seqs": profile.get("max_num_seqs", 8),
+        "enable_prefix_caching": False,
+        "attention_config": {
+            **swap_attention_config("full", speculative_config=spec_config),
+            "swap_l3_backend": "cpu_async",
+        },
+        "speculative_config": spec_config,
+        "swap_attention_metrics": True,
+    }
+    for key in (
+        "max_num_batched_tokens",
+        "num_gpu_blocks_override",
+        "block_size",
+        "scheduling_policy",
+    ):
+        if key in profile:
+            kwargs[key] = profile[key]
+    if requests is None:
+        requests = [
+            (
+                int(profile["prompt_len"]),
+                1,
+                int(profile["max_tokens"]),
+            )
+        ]
+    llm = LLM(**kwargs)
+    token_ids: list[int] = []
+    try:
+        for wave in range(waves):
+            prompts = []
+            for prompt_len, identity, max_tokens in requests:
+                params = SamplingParams(
+                    temperature=0,
+                    max_tokens=max_tokens,
+                    ignore_eos=True,
+                )
+                if priorities is not None:
+                    params.priority = priorities[len(prompts)]
+                prompts.append(
+                    (
+                        {
+                            "prompt_token_ids": exact_prompt_token_ids(
+                                prompt_len, identity=identity + wave * 100
+                            )
+                        },
+                        params,
+                    )
+                )
+            outputs = llm.generate(
+                [prompt for prompt, _ in prompts],
+                [params for _, params in prompts],
+                use_tqdm=False,
+            )
+            for output in outputs:
+                token_ids.extend(output.outputs[0].token_ids)
+        snap = worker_snapshot(llm)
+        return {
+            "ok": True,
+            "snapshot": snap,
+            "token_ids": token_ids,
+        }
+    finally:
+        del llm
+        monkeypatch.undo()
+        _cleanup()
+
+
+def metric_snapshot(name: str, labels: dict[str, str] | None = None) -> list[Metric]:
     """Return Prometheus metrics matching *name* and optional *labels*."""
     all_metrics = get_metrics_snapshot()
     if labels is None:
@@ -431,21 +652,13 @@ class ScenarioRecorder:
     #  Public helpers
     # ------------------------------------------------------------------
 
-    def record_before(
-        self, worker_snap: dict | None, metrics_snap: list
-    ) -> None:
+    def record_before(self, worker_snap: dict | None, metrics_snap: list) -> None:
         self.record["before_worker"] = worker_snap
-        self.record["before_metrics"] = [
-            self._metric_to_dict(m) for m in metrics_snap
-        ]
+        self.record["before_metrics"] = [self._metric_to_dict(m) for m in metrics_snap]
 
-    def record_after(
-        self, worker_snap: dict | None, metrics_snap: list
-    ) -> None:
+    def record_after(self, worker_snap: dict | None, metrics_snap: list) -> None:
         self.record["after_worker"] = worker_snap
-        self.record["after_metrics"] = [
-            self._metric_to_dict(m) for m in metrics_snap
-        ]
+        self.record["after_metrics"] = [self._metric_to_dict(m) for m in metrics_snap]
         self._compute_deltas()
 
     def record_output(self, token_ids: list[int]) -> None:
@@ -494,9 +707,7 @@ class ScenarioRecorder:
 
         before_metrics = self.record.get("before_metrics") or []
         after_metrics = self.record.get("after_metrics") or []
-        bm_by_name: dict[str, dict] = {
-            m["name"]: m for m in before_metrics
-        }
+        bm_by_name: dict[str, dict] = {m["name"]: m for m in before_metrics}
         for am in after_metrics:
             name = am["name"]
             bm = bm_by_name.get(name)
@@ -515,7 +726,7 @@ class ScenarioRecorder:
             "name": m.name,
             "labels": dict(m.labels) if getattr(m, "labels", None) else {},
         }
-        if isinstance(m, Counter) or isinstance(m, Gauge):
+        if isinstance(m, (Counter, Gauge)):
             d["value"] = int(m.value) if isinstance(m.value, float) else m.value
         elif isinstance(m, Histogram):
             d["value"] = getattr(m, "_sum", getattr(m, "sum", {}))

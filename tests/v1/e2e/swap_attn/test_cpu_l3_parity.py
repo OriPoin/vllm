@@ -140,3 +140,41 @@ def test_gpu_async_sync_and_native_exact_token_parity():
     assert async_snapshot["l3_backend"] == "gpu_async"
     assert async_snapshot["custom_draft_target_kv_blocks"] == 0
     assert async_snapshot["active_slots"] == 0
+
+
+@pytest.mark.swapatt_e2e
+def test_cpu_async_sync_and_native_exact_token_parity():
+    """cpu_async (swapatt_self K=4) joins the exact-coverage parity matrix.
+
+    The Subproject D pairwise gate (``test_cpu_async_parity.py``) compares
+    ``cpu_async`` against ``gpu_async``; this leg adds the sync and native
+    references so all four backends and full paged attention agree token
+    for token under exact coverage (spec §16.1/§21.5).
+    """
+    model_path = resolve_model_path()
+    prompt_ids = exact_prompt_token_ids(PROMPT_LEN)
+
+    async_ids, async_snapshot = speculative_generate(
+        model_path,
+        prompt_ids,
+        MAX_TOKENS,
+        "cpu_async",
+        _spec_config(4),
+        snapshot=True,
+    )
+    sync_ids, _ = speculative_generate(
+        model_path, prompt_ids, MAX_TOKENS, "gpu_sync", None, snapshot=True
+    )
+    native_ids = speculative_generate(model_path, prompt_ids, MAX_TOKENS, None, None)
+
+    assert len(async_ids) == MAX_TOKENS, (
+        f"expected {MAX_TOKENS} cpu_async tokens, got {len(async_ids)}"
+    )
+    assert async_ids == sync_ids == native_ids, (
+        "cpu_async diverged from gpu_sync/native under exact coverage"
+    )
+    assert async_snapshot is not None
+    assert async_snapshot["l3_backend"] == "cpu_async"
+    assert async_snapshot["custom_draft_target_kv_blocks"] == 0
+    assert async_snapshot["complete_l3_transfer_bytes"] == 0
+    assert async_snapshot["active_slots"] == 0

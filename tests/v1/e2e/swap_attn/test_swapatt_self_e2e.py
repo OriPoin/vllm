@@ -94,7 +94,9 @@ def test_gpu_async_no_custom_kv_and_zero_live_resources():
     )
     assert snapshot is not None
     assert snapshot["custom_draft_target_kv_blocks"] == 0
-    # B2 gate evidence: snapshot()["live_counts"] with the exact B2 keys.
+    # B2 gate evidence: snapshot()["live_counts"] with the exact B2 keys,
+    # extended by Subproject D with score_tasks/partial_tasks (both zero
+    # for gpu_async, which has no CPU score pipeline).
     assert snapshot["live_counts"] == {
         "rounds": 0,
         "journals": 0,
@@ -103,6 +105,8 @@ def test_gpu_async_no_custom_kv_and_zero_live_resources():
         "overlays": 0,
         "publications": 0,
         "leases": 0,
+        "score_tasks": 0,
+        "partial_tasks": 0,
     }
 
 

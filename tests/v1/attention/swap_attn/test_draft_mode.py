@@ -55,7 +55,9 @@ class _CallRecorder:
     def record_query_ready(self, layer_name):
         self.calls.append(("record_query_ready", layer_name))
 
-    def enqueue_draft_score_transfers(self, layer_name, query, req_ids):
+    def enqueue_draft_score_transfers(
+        self, layer_name, query, req_ids, q_start_np=None, num_scheduled=None
+    ):
         self.calls.append(("enqueue", layer_name))
 
     def dispatch_draft_score_jobs(self, layer_name):
@@ -65,6 +67,8 @@ class _CallRecorder:
 class _SwapAttnCtx:
     def __init__(self, req_ids):
         self.req_ids = req_ids
+        self.query_start_loc_np = None
+        self.num_scheduled_tokens = None
 
 
 def test_draft_hook_ordering_cpu_async(monkeypatch):

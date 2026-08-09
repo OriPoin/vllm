@@ -14,19 +14,16 @@ from pathlib import Path
 import pytest
 import torch
 
-from vllm import LLM, SamplingParams
-
 from tests.v1.e2e.swap_attn.conftest import (
     _check_hardware_prerequisites,
     backend_golden_path,
-    resolve_model_path,
     swap_attention_config,
 )
 from tests.v1.e2e.swap_attn.helpers import (
     exact_prompt_token_ids,
-    wait_for_condition,
     worker_snapshot,
 )
+from vllm import LLM, SamplingParams
 from vllm.v1.metrics.reader import (
     Counter,
     get_metrics_snapshot,
@@ -92,14 +89,8 @@ def _load_golden():
 def _metric_delta(before: list | dict, after: list, name: str) -> int:
     b = 0.0
     if isinstance(before, list):
-        b = sum(
-            m.value for m in before
-            if m.name == name
-        )
-    a_val = sum(
-        m.value for m in after
-        if m.name == name
-    )
+        b = sum(m.value for m in before if m.name == name)
+    a_val = sum(m.value for m in after if m.name == name)
     return int(a_val - b)
 
 
@@ -221,9 +212,7 @@ def _run_policy_test(
         if scenario_recorder is not None:
             scenario_recorder.record_before(before_worker, before_prom)
 
-        result = llm.generate(
-            {"prompt_token_ids": prompt_ids}, sampling_params
-        )
+        result = llm.generate({"prompt_token_ids": prompt_ids}, sampling_params)
         output_tokens = list(result[0].outputs[0].token_ids)
 
         after_worker = worker_snapshot(llm)
@@ -241,28 +230,26 @@ def _run_policy_test(
                 free_blocks,
             )
             g = _load_golden()
-            expected = (
-                g.get("outputs", {}).get(scenario_key)
-                if g is not None else None
-            )
+            expected = g.get("outputs", {}).get(scenario_key) if g is not None else None
             scenario_recorder.record_golden_comparison(
                 scenario_key, expected, output_tokens
             )
 
-        comp_ack_delta = (
-            _snapshot_counter(after_worker, "compressions_completed")
-            - _snapshot_counter(before_worker, "compressions_completed")
-        )
+        comp_ack_delta = _snapshot_counter(
+            after_worker, "compressions_completed"
+        ) - _snapshot_counter(before_worker, "compressions_completed")
         bootstrap_delta = _snapshot_counter(
             after_worker, "bootstrap_layer_calls"
         ) - _snapshot_counter(before_worker, "bootstrap_layer_calls")
         compact_delta = _snapshot_counter(
             after_worker, "compact_decode_layer_calls"
         ) - _snapshot_counter(before_worker, "compact_decode_layer_calls")
-        l3_score_checks = (
-            _snapshot_counter(after_worker, "l3_score_checks")
-            - _snapshot_counter(before_worker, "l3_score_checks")
-        )
+        # The pre-sync-workspaces l3_score_checks counter was removed by the
+        # exact split-target refactor; the live retention-scoring counter
+        # proves the full policy exercised the cold arena.
+        l3_score_checks = _snapshot_counter(
+            after_worker, "retention_score_calls"
+        ) - _snapshot_counter(before_worker, "retention_score_calls")
 
         assert output_tokens, "expected non-empty output token list"
 
@@ -291,28 +278,25 @@ def _run_policy_test(
                 f"{scenario_key}: l3_score_checks={l3_score_checks} expected > 0"
             )
 
-        reclaim_delta = (
-            _prom_counter("vllm:swap_attention_reclaim_events", after_prom)
-            - _prom_counter("vllm:swap_attention_reclaim_events", before_prom)
-        )
-        reclaimed_delta = (
-            _prom_counter("vllm:swap_attention_reclaimed_physical_blocks", after_prom)
-            - _prom_counter("vllm:swap_attention_reclaimed_physical_blocks", before_prom)
-        )
-        rewrite_delta = (
-            _prom_counter("vllm:swap_attention_block_table_rewrites", after_prom)
-            - _prom_counter("vllm:swap_attention_block_table_rewrites", before_prom)
-        )
-        corrupted_delta = (
-            _prom_counter("vllm:corrupted_requests", after_prom)
-            - _prom_counter("vllm:corrupted_requests", before_prom)
-        )
+        reclaim_delta = _prom_counter(
+            "vllm:swap_attention_reclaim_events", after_prom
+        ) - _prom_counter("vllm:swap_attention_reclaim_events", before_prom)
+        reclaimed_delta = _prom_counter(
+            "vllm:swap_attention_reclaimed_physical_blocks", after_prom
+        ) - _prom_counter("vllm:swap_attention_reclaimed_physical_blocks", before_prom)
+        rewrite_delta = _prom_counter(
+            "vllm:swap_attention_block_table_rewrites", after_prom
+        ) - _prom_counter("vllm:swap_attention_block_table_rewrites", before_prom)
+        corrupted_delta = _prom_counter(
+            "vllm:corrupted_requests", after_prom
+        ) - _prom_counter("vllm:corrupted_requests", before_prom)
 
         assert reclaim_delta >= 1, (
             f"{scenario_key}: reclaim_events delta={reclaim_delta} expected >= 1"
         )
         assert reclaimed_delta >= 1, (
-            f"{scenario_key}: reclaimed_physical_blocks delta={reclaimed_delta} expected >= 1"
+            f"{scenario_key}: reclaimed_physical_blocks "
+            f"delta={reclaimed_delta} expected >= 1"
         )
         assert rewrite_delta >= 1, (
             f"{scenario_key}: block_table_rewrites delta={rewrite_delta} expected >= 1"
@@ -332,29 +316,49 @@ def _run_policy_test(
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_only")
 def test_policy_l1_only(swapatt_model_path: Path, scenario_recorder):
-    _run_policy_test(swapatt_model_path, "l1_only", "policy_l1_only",
-                     prompt_len=128, scenario_recorder=scenario_recorder)
+    _run_policy_test(
+        swapatt_model_path,
+        "l1_only",
+        "policy_l1_only",
+        prompt_len=128,
+        scenario_recorder=scenario_recorder,
+    )
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_l2")
 def test_policy_l1_l2(swapatt_model_path: Path, scenario_recorder):
-    _run_policy_test(swapatt_model_path, "l1_l2", "policy_l1_l2",
-                     prompt_len=128, scenario_recorder=scenario_recorder)
+    _run_policy_test(
+        swapatt_model_path,
+        "l1_l2",
+        "policy_l1_l2",
+        prompt_len=128,
+        scenario_recorder=scenario_recorder,
+    )
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_l1_l2_sink")
 def test_policy_l1_l2_sink(swapatt_model_path: Path, scenario_recorder):
-    _run_policy_test(swapatt_model_path, "l1_l2_sink", "policy_l1_l2_sink",
-                     prompt_len=128, scenario_recorder=scenario_recorder)
+    _run_policy_test(
+        swapatt_model_path,
+        "l1_l2_sink",
+        "policy_l1_l2_sink",
+        prompt_len=128,
+        scenario_recorder=scenario_recorder,
+    )
 
 
 @pytest.mark.swapatt_e2e
 @pytest.mark.swapatt_scenario("policy_full")
 def test_policy_full(swapatt_model_path: Path, scenario_recorder):
-    _run_policy_test(swapatt_model_path, "full", "policy_full",
-                     prompt_len=128, scenario_recorder=scenario_recorder)
+    _run_policy_test(
+        swapatt_model_path,
+        "full",
+        "policy_full",
+        prompt_len=128,
+        scenario_recorder=scenario_recorder,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -363,12 +367,17 @@ def test_policy_full(swapatt_model_path: Path, scenario_recorder):
 
 
 @pytest.mark.swapatt_e2e
-@pytest.mark.parametrize("policy", [
-    pytest.param("l1_only", marks=pytest.mark.swapatt_scenario("policy_l1_only")),
-    pytest.param("l1_l2", marks=pytest.mark.swapatt_scenario("policy_l1_l2")),
-    pytest.param("l1_l2_sink", marks=pytest.mark.swapatt_scenario("policy_l1_l2_sink")),
-    pytest.param("full", marks=pytest.mark.swapatt_scenario("policy_full")),
-])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        pytest.param("l1_only", marks=pytest.mark.swapatt_scenario("policy_l1_only")),
+        pytest.param("l1_l2", marks=pytest.mark.swapatt_scenario("policy_l1_l2")),
+        pytest.param(
+            "l1_l2_sink", marks=pytest.mark.swapatt_scenario("policy_l1_l2_sink")
+        ),
+        pytest.param("full", marks=pytest.mark.swapatt_scenario("policy_full")),
+    ],
+)
 def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_recorder):
     _check_hardware_prerequisites()
 
@@ -388,9 +397,7 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_rec
         if scenario_recorder is not None:
             scenario_recorder.record_before(before_worker, before_prom)
 
-        result = llm.generate(
-            {"prompt_token_ids": prompt_ids}, sampling_params
-        )
+        result = llm.generate({"prompt_token_ids": prompt_ids}, sampling_params)
         output_tokens = list(result[0].outputs[0].token_ids)
 
         after_worker = worker_snapshot(llm)
@@ -417,10 +424,9 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_rec
 
         assert len(output_tokens) > 0, "short-context should produce tokens"
 
-        comp_ack_delta = (
-            _snapshot_counter(after_worker, "compressions_completed")
-            - _snapshot_counter(before_worker, "compressions_completed")
-        )
+        comp_ack_delta = _snapshot_counter(
+            after_worker, "compressions_completed"
+        ) - _snapshot_counter(before_worker, "compressions_completed")
         assert comp_ack_delta == 1, (
             f"short-context should trigger compression, got {comp_ack_delta}"
         )
@@ -445,7 +451,7 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_rec
             for key, fills in req_snap.items():
                 if not key.startswith("fills."):
                     continue
-                layer_name = key[len("fills."):]
+                layer_name = key[len("fills.") :]
                 l1 = fills.get("l1", 0)
                 l2 = fills.get("l2", 0)
                 l3 = fills.get("l3", 0)
@@ -463,10 +469,9 @@ def test_short_context_fills(swapatt_model_path: Path, policy: str, scenario_rec
                     f"l3_fill={l3} expected 0"
                 )
 
-        reclaim_delta = (
-            _prom_counter("vllm:swap_attention_reclaim_events", after_prom)
-            - _prom_counter("vllm:swap_attention_reclaim_events", before_prom)
-        )
+        reclaim_delta = _prom_counter(
+            "vllm:swap_attention_reclaim_events", after_prom
+        ) - _prom_counter("vllm:swap_attention_reclaim_events", before_prom)
         assert reclaim_delta == 0, (
             f"short-context [policy={policy}]: "
             f"reclaim_events delta={reclaim_delta} expected 0"
