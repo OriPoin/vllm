@@ -253,3 +253,65 @@ def test_begin_draft_step_drains_previous_score_residue(runtime):
     _begin(rt, ("r1",), step=2)  # drains residue before reusing score slots
     assert rt._cpu_executor.pending_score_count == 0
     rt.abort_draft_step("test cleanup")
+
+
+def _dispatch_all_layers(rt, req_ids: tuple[str, ...], step: int = 1):
+    """Record q_ready, enqueue the score transfers, and dispatch every layer."""
+    rounds = _begin(rt, req_ids, step=step)
+    for li in range(len(rt.active_layer_names)):
+        query = _query(len(req_ids))
+        rt.record_query_ready(rt.active_layer_names[li])
+        rt.enqueue_draft_score_transfers(rt.active_layer_names[li], query, req_ids)
+        rt.dispatch_draft_score_jobs(rt.active_layer_names[li])
+    return rounds
+
+
+def test_barrier_fail_closed_on_injected_worker_exception(runtime, monkeypatch):
+    """A CPU worker exception aborts the round, counts the failure, and
+    re-raises (lifecycle scenario 16's fail-closed contract; pool-level
+    poisoning is covered in test_cpu_partial_attention.py)."""
+    rt = runtime
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    rounds = _dispatch_all_layers(rt, ("r0",))
+
+    def _raise(*args, **kwargs):
+        raise RuntimeError("injected cpu worker exception")
+
+    real_wait_score_all = rt._cpu_executor.wait_score_all
+    monkeypatch.setattr(rt._cpu_executor, "wait_score_all", _raise)
+    with pytest.raises(RuntimeError, match="injected cpu worker exception"):
+        rt.wait_draft_token_barrier()
+    assert rounds["r0"] not in rt._rounds
+    # Drain the in-flight score jobs (they complete asynchronously on the
+    # pool workers) before asserting the live counts.
+    real_wait_score_all()
+    snap = rt.snapshot()
+    assert snap["counters"]["draft_score_failures"] == 1
+    assert snap["counters"]["cpu_timeout_poisons"] == 0
+    assert snap["live_counts"]["rounds"] == 0
+    assert snap["live_counts"]["score_tasks"] == 0
+    assert snap["live_counts"]["partial_tasks"] == 0
+
+
+def test_barrier_fail_closed_poisons_on_injected_timeout(runtime, monkeypatch):
+    """A CPU score timeout increments cpu_timeout_poisons and aborts the
+    round; the pool is poisoned and every later pool call raises."""
+    rt = runtime
+    _seed_request(rt, "r0", cold_rows=5, l2_scan=[0, 1, 2, 3], l3_scan=[4])
+    rounds = _dispatch_all_layers(rt, ("r0",))
+
+    def _timeout(*args, **kwargs):
+        raise RuntimeError("swapatt cpu score generation timed out")
+
+    real_wait_score_all = rt._cpu_executor.wait_score_all
+    monkeypatch.setattr(rt._cpu_executor, "wait_score_all", _timeout)
+    with pytest.raises(RuntimeError, match="timed out"):
+        rt.wait_draft_token_barrier()
+    assert rounds["r0"] not in rt._rounds
+    real_wait_score_all()
+    snap = rt.snapshot()
+    assert snap["counters"]["draft_score_failures"] == 1
+    assert snap["counters"]["cpu_timeout_poisons"] == 1
+    assert snap["live_counts"]["rounds"] == 0
+    assert snap["live_counts"]["score_tasks"] == 0
+    assert snap["live_counts"]["partial_tasks"] == 0

@@ -3872,9 +3872,15 @@ class SwapAttentionRuntime:
         # their round commits with a scheduler-provided proposal and zero
         # speculator forwards. The real scheduler can never produce this
         # shape: a direct round carries proposal 0, and a nonzero proposal
-        # always comes from the propose loop, which records its steps.
+        # always comes from the propose loop, which records its steps. The
+        # acceptance is narrowed to the warmup dummy batch (the first
+        # generation of every slot); any later generation with the same
+        # shape is a trace-integrity violation.
         prefilled_round = (
-            acc.draft_steps == 0 and proposal_length > 0 and discarded_draft_count == 0
+            acc.draft_steps == 0
+            and proposal_length > 0
+            and discarded_draft_count == 0
+            and round_identity.request_generation == 1
         )
         if not (normal_round or discarded_round or prefilled_round):
             raise RuntimeError(

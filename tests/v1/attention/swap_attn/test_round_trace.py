@@ -6,6 +6,7 @@ import collections
 import hashlib
 import struct
 
+import pytest
 import torch
 
 from vllm.v1.attention.backends.swap_attn.config import SwapAttentionConfig
@@ -201,3 +202,46 @@ def test_snapshot_exposes_live_counts_and_new_counters():
         "model_runner_steps",
     ):
         assert key in snap["counters"]
+
+
+def test_prefilled_round_only_accepted_for_warmup_generation():
+    """The scheduler-pre-filled trace shape (draft_steps=0, proposal>0) is
+    accepted only for the engine warmup dummy batch (slot generation 1); a
+    later generation with the same shape is a trace-integrity violation."""
+    rt = _runtime()
+    rt._layer_idx = {"layer_0": 0}
+    warmup = SpecRound(0, 1, 3)
+    rt.begin_round_trace(warmup)
+    rt.prepare_round_trace(
+        warmup,
+        num_speculative_tokens=4,
+        proposal_length=4,
+        first_trigger_step=0,
+        num_rejected=0,
+        accepted_count=5,
+        discarded_draft_count=0,
+        tier_dispositions=[("layer_0", 10, "L1")],
+        emitted_token_ids=[42],
+    )
+    rt.publish_round_trace(warmup)
+    rows = rt.drain_round_trace()
+    assert len(rows) == 1
+    assert rows[0]["draft_steps"] == 0
+    assert rows[0]["proposal_length"] == 4
+
+    real = SpecRound(0, 2, 0)
+    rt.begin_round_trace(real)
+    with pytest.raises(RuntimeError, match="trace mismatch"):
+        rt.prepare_round_trace(
+            real,
+            num_speculative_tokens=4,
+            proposal_length=4,
+            first_trigger_step=0,
+            num_rejected=0,
+            accepted_count=5,
+            discarded_draft_count=0,
+            tier_dispositions=[("layer_0", 10, "L1")],
+            emitted_token_ids=[42],
+        )
+    rt.drop_round_trace(real)
+    assert rt.drain_round_trace() == []

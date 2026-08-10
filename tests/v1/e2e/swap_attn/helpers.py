@@ -488,7 +488,14 @@ LIFECYCLE_SCENARIO_PROFILES: dict[str, dict[str, Any]] = {
         "k": 4,
         "waves": 3,
     },
-    "injected_cpu_worker_exception_and_timeout": {
+    # Parent design scenario 16 ("injected CPU worker exception and
+    # timeout"): the fault-injection evidence is unit-level (the pool poison
+    # and the strict-barrier abort/timeout paths, see
+    # test_cpu_partial_attention.py and test_cpu_async_draft.py), because an
+    # injected fault fails the engine closed by design and cannot complete a
+    # real E2E generation. This E2E leg runs the healthy cpu_async path and
+    # the lifecycle gate asserts the fail-closed counters stayed at zero.
+    "cpu_worker_fault_fail_closed": {
         "prompt_len": 512,
         "max_tokens": 64,
         "k": 4,

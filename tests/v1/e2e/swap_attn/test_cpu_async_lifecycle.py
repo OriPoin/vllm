@@ -27,7 +27,11 @@ SCENARIOS = [
     "forced_preemption_and_rebuild",
     "remove_and_slot_reuse_queued_cpu_task",
     "remove_and_slot_reuse_completed_late_publication",
-    "injected_cpu_worker_exception_and_timeout",
+    # Renamed from parent-design "injected CPU worker exception and
+    # timeout": an injected fault fails the engine closed, so the E2E leg
+    # runs the healthy path and the fault-injection evidence is unit-level
+    # (test_cpu_partial_attention.py / test_cpu_async_draft.py).
+    "cpu_worker_fault_fail_closed",
     "compressed_streaming_continuation_cache_group_isolation",
     "exact_1024_token_decode_stress_clean_shutdown",
 ]

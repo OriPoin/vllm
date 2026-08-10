@@ -1317,3 +1317,58 @@ def test_indexed_two_span_l2_then_l1_ring():
     )
     torch.testing.assert_close(state.output, expected.output, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(state.lse, expected.lse, atol=2e-3, rtol=2e-3)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [64, 256])
+def test_cpu_partial_matches_cuda_within_documented_ulp_bound(rows):
+    """The CPU C++ partial kernel and the Triton kernel agree within the
+    documented ULP bound (Subproject D gate, Path A).
+
+    The two kernels are not bit-identical: the Triton lowering uses a
+    butterfly-tree 128-dim dot, ``ex2.approx(x*log2e)`` (hardware SFU) for
+    ``exp``, and the ``__nv_logf`` polynomial for ``log``, while the CPU
+    kernel uses sequential sums and ``std::exp``/``std::log``. Probe-measured
+    over 32 random grids: output max abs 1.2e-07 / max rel 3.2e-04; LSE max
+    abs 1.5e-02 / max rel 3.1e-03. The bounds below include ~2-3x margin.
+    """
+    torch.manual_seed(7)
+    query = torch.randn(1, 16, 128, dtype=torch.float16, device="cuda") * 0.2
+    keys = torch.randn(rows, 8, 128, dtype=torch.float16, device="cuda") * 0.2
+    values = torch.randn(rows, 8, 128, dtype=torch.float16, device="cuda")
+    scale = 128**-0.5
+    workspace = allocate_target_attention_workspace(
+        1, rows, 16, 128, torch.device("cuda")
+    )
+    states = workspace.states(1)
+    cuda_partial_attention_into(
+        query,
+        KvSpan(keys, values, rows),
+        None,
+        states.cold,
+        2,
+        scale,
+        workspace.max_kv_rows,
+        causal=False,
+    )
+    torch.cuda.synchronize()
+    gpu_out = states.cold.output[0].clone().cpu()
+    gpu_lse = states.cold.lse[:, 0].clone().cpu()
+    workspace.release()
+
+    out = torch.zeros(1, 16, 128, dtype=torch.float32)
+    lse = torch.zeros(16, 1, dtype=torch.float32)
+    torch.ops._C.swapatt_cpu_partial_attention(
+        query.cpu().contiguous(),
+        keys.cpu().contiguous(),
+        values.cpu().contiguous(),
+        out,
+        lse,
+        rows,
+        scale,
+        2,
+        0,
+        16,
+    )
+    torch.testing.assert_close(gpu_out, out[0], atol=2e-6, rtol=1e-3)
+    torch.testing.assert_close(gpu_lse, lse[:, 0], atol=3e-2, rtol=1e-2)
