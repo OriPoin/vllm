@@ -159,8 +159,15 @@ class ReplayScoreSelector(Protocol):
         self,
         query: AcceptedInputRef,
         candidates: Sequence[CandidateRef],
-    ) -> Sequence[float]:
-        """Return one FP32 score per candidate, aligned with ``candidates``."""
+        current_l3_positions: frozenset[int],
+    ) -> StableSelection:
+        """Run one stable retention selection for this replay step.
+
+        The implementation owns the score computation and the stable
+        selection; ``current_l3_positions`` is the replay's ``prev_l3``,
+        which changes per step. The returned selection is authoritative:
+        the replay core applies it verbatim.
+        """
         raise NotImplementedError
 
 
@@ -193,8 +200,8 @@ def replay_accepted_queries(
     metadata and K/V-free: every score arrives through ``selector``, and
     ``CandidateRef`` sources are ``COLD``, ``L1``, or ``TARGET``.
     """
-    if l1_budget < 1 or l2_budget < 1 or l3_budget < 1:
-        raise ValueError("budgets must be >= 1")
+    if l1_budget < 1 or l2_budget < 0 or l3_budget < 0:
+        raise ValueError("budgets must be >= 1 (l2/l3 may be 0)")
     if len(sink_positions) > l2_budget:
         raise ValueError("sink count exceeds l2 budget")
     for a, b in zip(accepted_inputs, accepted_inputs[1:]):
@@ -236,19 +243,7 @@ def replay_accepted_queries(
             if displaced.abs_position in l2 or displaced.abs_position in l3:
                 raise RuntimeError("displaced row already retained")
             candidates.append(displaced)
-        scores = list(selector.score(a, candidates))
-        if len(scores) != len(candidates):
-            raise ValueError("selector returned wrong score count")
-        if any(not math.isfinite(float(s)) for s in scores):
-            raise ValueError("non-finite replay score")
-        sel = select_retention(
-            candidates,
-            scores,
-            sink_positions,
-            l2_budget,
-            l3_budget,
-            prev_l3,
-        )
+        sel = selector.score(a, candidates, prev_l3)
         promoted = frozenset(sel.l2_positions) & prev_l3
         demoted = frozenset(sel.l3_positions) & prev_l2
         retained = frozenset(sel.l2_positions) | frozenset(sel.l3_positions)

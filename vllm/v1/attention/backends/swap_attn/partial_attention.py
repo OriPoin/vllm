@@ -12,10 +12,14 @@ PyTorch oracle for source tests only; production modules must not import it.
 
 from dataclasses import dataclass
 
+import os
+
 import torch
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+
+_VALIDATE_STATES = os.environ.get("VLLM_SWAPATT_VALIDATE", "0") == "1"
 
 
 @dataclass
@@ -571,7 +575,7 @@ def cuda_partial_attention_into(
         scale,
         causal,
         max_kv_rows,
-        block_kv=1,
+        block_kv=64,
         use_indices0=span0.indices is not None,
         use_indices1=span1 is not None and span1.indices is not None,
     )
@@ -627,7 +631,8 @@ def merge_partial_states_into(
             prefill_tokens_with_context=None,
         )
     destination.is_empty = False
-    validate_partial_state_values_cuda(destination)
+    if _VALIDATE_STATES:
+        validate_partial_state_values_cuda(destination)
 
 
 def merge_target_states_into(

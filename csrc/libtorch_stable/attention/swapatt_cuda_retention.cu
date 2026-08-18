@@ -4,6 +4,7 @@
 #include "../torch_utils.h"
 
 #include <algorithm>
+#include <cuda_fp16.h>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -12,30 +13,11 @@
 namespace {
 
 __device__ __forceinline__ float half_to_float(uint16_t value) {
-  const uint32_t sign = static_cast<uint32_t>(value & 0x8000U) << 16;
-  int32_t exponent = static_cast<int32_t>((value >> 10) & 0x1FU);
-  uint32_t mantissa = value & 0x03FFU;
-  uint32_t bits;
-  if (exponent == 0) {
-    if (mantissa == 0) {
-      bits = sign;
-    } else {
-      exponent = 1;
-      while ((mantissa & 0x0400U) == 0) {
-        mantissa <<= 1;
-        --exponent;
-      }
-      mantissa &= 0x03FFU;
-      bits = sign | (static_cast<uint32_t>(exponent + 112) << 23) |
-             (mantissa << 13);
-    }
-  } else if (exponent == 31) {
-    bits = sign | 0x7F800000U | (mantissa << 13);
-  } else {
-    bits =
-        sign | (static_cast<uint32_t>(exponent + 112) << 23) | (mantissa << 13);
-  }
-  return std::bit_cast<float>(bits);
+  // Native IEEE 754 FP16->FP32 conversion (single cvt.f32.f16 instruction).
+  // Bit-exact with the software path for normal/zero/denormal values; NaN
+  // payloads may differ but NaNs are rejected by the isfinite status check
+  // before any score is consumed.
+  return __half2float(__ushort_as_half(static_cast<unsigned short>(value)));
 }
 
 __device__ __forceinline__ void set_status(int32_t* status, int32_t code) {
@@ -361,32 +343,44 @@ __global__ void swapatt_cuda_select_retention_kernel(
     int64_t* __restrict__ counts,                      // [4]
     int32_t* __restrict__ status,                      // [1]
     int64_t N, int64_t S, int64_t M, int64_t l2_budget, int64_t l3_budget) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) {
-    return;
-  }
-  // Single-thread validation mirroring swapatt_cpu_retention.cpp and the
-  // reference oracle. Every error sets a distinct status code and returns
-  // before any rank scan or output write, so a broken rank/selection
-  // invariant (e.g. duplicate positions) can never drive the rank scan out
-  // of bounds. Codes: 1 non-finite score, 2 negative candidate position,
-  // 3 duplicate candidate positions, 4 negative sink position,
-  // 5 duplicate sink positions, 6 negative current L3 position,
-  // 7 sink row not among candidates.
-  for (int64_t i = 0; i < N; ++i) {
+  const int64_t tid = threadIdx.x;
+  const int64_t nthreads = blockDim.x;
+  // Parallel per-candidate validation + rank over N (grid-stride). The rank
+  // of candidate i is the number of candidates strictly above it by
+  // (score descending, absolute position ascending). Errors use set_status's
+  // atomic CAS so the first detected violation wins; any non-zero status is
+  // fail-closed and the selection below is skipped. Codes: 1 non-finite
+  // score, 2 negative candidate position, 3 duplicate candidate positions,
+  // 4 negative sink position, 5 duplicate sink positions, 6 negative current
+  // L3 position, 7 sink row not among candidates.
+  for (int64_t i = tid; i < N; i += nthreads) {
     if (!::isfinite(candidate_scores[i])) {
       set_status(status, 1);
-      return;
+      continue;
     }
     if (candidate_positions[i] < 0) {
       set_status(status, 2);
-      return;
+      continue;
     }
     for (int64_t j = 0; j < i; ++j) {
       if (candidate_positions[j] == candidate_positions[i]) {
         set_status(status, 3);
-        return;
+        break;
       }
     }
+    int64_t r = 0;
+    for (int64_t j = 0; j < N; ++j) {
+      if (candidate_scores[j] > candidate_scores[i] ||
+          (candidate_scores[j] == candidate_scores[i] &&
+           candidate_positions[j] < candidate_positions[i])) {
+        ++r;
+      }
+    }
+    rank_scratch[i] = r;
+  }
+  __syncthreads();
+  if (tid != 0) {
+    return;
   }
   for (int64_t s = 0; s < S; ++s) {
     if (sink_positions[s] < 0) {
@@ -419,20 +413,15 @@ __global__ void swapatt_cuda_select_retention_kernel(
       return;
     }
   }
-  // rank[i]: number of candidates strictly above i by
-  // (score descending, absolute position ascending).
-  for (int64_t i = 0; i < N; ++i) {
-    int64_t r = 0;
-    for (int64_t j = 0; j < N; ++j) {
-      if (candidate_scores[j] > candidate_scores[i] ||
-          (candidate_scores[j] == candidate_scores[i] &&
-           candidate_positions[j] < candidate_positions[i])) {
-        ++r;
-      }
-    }
-    rank_scratch[i] = r;
+  if (status[0] != 0) {
+    return;
   }
-  // Sink rows occupy the first S L2 slots in ascending position order.
+  // Inverse permutation in evicted_indices (reused as scratch): index r maps
+  // to the candidate with rank r. The later evicted writes clobber only the
+  // already-consumed low-rank inverse entries, so no extra buffer is needed.
+  for (int64_t i = 0; i < N; ++i) {
+    evicted_indices[rank_scratch[i]] = i;
+  }
   int64_t l2_count = S;
   for (int64_t s = 0; s < S; ++s) {
     l2_indices[s] = sink_positions[s];
@@ -441,10 +430,7 @@ __global__ void swapatt_cuda_select_retention_kernel(
   int64_t l3_count = 0;
   int64_t evicted_count = 0;
   for (int64_t r = 0; r < N; ++r) {
-    int64_t i = 0;
-    while (rank_scratch[i] != r) {
-      ++i;
-    }
+    const int64_t i = evicted_indices[r];
     bool is_sink = false;
     for (int64_t s = 0; s < S; ++s) {
       if (candidate_positions[i] == sink_positions[s]) {
@@ -544,6 +530,7 @@ void swapatt_cuda_select_retention(
                       counts.scalar_type() == int64 &&
                       status.scalar_type() == int32,
                   "CUDA selection dtype mismatch");
+  const int64_t N = candidate_positions.size(0);
   STD_TORCH_CHECK(
       candidate_positions.is_contiguous() && candidate_scores.is_contiguous() &&
           sink_positions.is_contiguous() &&
@@ -552,7 +539,6 @@ void swapatt_cuda_select_retention(
           l3_indices.is_contiguous() && evicted_indices.is_contiguous() &&
           counts.is_contiguous() && status.is_contiguous(),
       "CUDA selection tensors must be contiguous");
-  const int64_t N = candidate_positions.size(0);
   STD_TORCH_CHECK(candidate_scores.size(0) == N, "score count mismatch");
   STD_TORCH_CHECK(rank_scratch.size(0) >= N, "rank scratch too small");
   STD_TORCH_CHECK(evicted_indices.size(0) >= N && counts.size(0) >= 4,
@@ -569,7 +555,7 @@ void swapatt_cuda_select_retention(
   const torch::stable::accelerator::DeviceGuard device_guard(
       counts.get_device_index());
   auto stream = get_current_cuda_stream();
-  swapatt_cuda_select_retention_kernel<<<1, 1, 0, stream>>>(
+  swapatt_cuda_select_retention_kernel<<<1, 1024, 0, stream>>>(
       reinterpret_cast<const int64_t*>(candidate_positions.const_data_ptr()),
       reinterpret_cast<const float*>(candidate_scores.const_data_ptr()),
       reinterpret_cast<const int64_t*>(sink_positions.const_data_ptr()),

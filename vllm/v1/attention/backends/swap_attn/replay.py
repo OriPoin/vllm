@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from vllm.v1.attention.backends.swap_attn.retention import (
     AcceptedInputRef,
     CandidateRef,
+    StableSelection,
 )
 
 
@@ -20,8 +21,8 @@ class ArenaReplayScoreSelector:
     """Scores one accepted query against current cold/L1/TARGET candidates.
 
     One arena-span score call plus at most one L1 and one TARGET one-row call
-    per ``score()`` invocation; scores land in the preallocated
-    ``arena_scores`` buffer owned by the runtime.
+    per ``score()`` invocation; the runtime resolves the stable retention
+    selection into the preallocated selection buffers it owns.
     """
 
     def __init__(self, runtime, req_id: str, layer_name: str):
@@ -33,8 +34,13 @@ class ArenaReplayScoreSelector:
         self,
         query: AcceptedInputRef,
         candidates: Sequence[CandidateRef],
-    ) -> list[float]:
+        current_l3_positions: frozenset[int],
+    ) -> StableSelection:
         runtime = self._runtime
         return runtime.score_replay_candidates(
-            self._req_id, self._layer_name, query, list(candidates)
+            self._req_id,
+            self._layer_name,
+            query,
+            list(candidates),
+            current_l3_positions,
         )

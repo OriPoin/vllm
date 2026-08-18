@@ -50,6 +50,7 @@ from vllm.v1.attention.backends.swap_attn.retention import (
     CandidateSource,
     IndexedKeySpan,
     RetentionPartition,
+    StableSelection,
     replay_accepted_queries,
     select_retention,
 )
@@ -1991,8 +1992,14 @@ class SwapAttentionRuntime:
         scratch_store = self._pools["bootstrap_score_scratch"]
         host_store = self._pools["bootstrap_scores_host"]
         status = self._bootstrap_status
-        sinks = frozenset(range(min(config.num_sink_tokens, earlier)))
-        non_sink_limit = config.l2_budget + config.l3_budget - len(sinks)
+        sinks = (
+            frozenset(range(min(config.num_sink_tokens, earlier)))
+            if config.uses_sink
+            else frozenset()
+        )
+        eff_l2 = config.l2_budget if config.uses_l2 else 0
+        eff_l3 = config.l3_budget if config.uses_l3 else 0
+        non_sink_limit = eff_l2 + eff_l3 - len(sinks)
         if non_sink_limit < 0:
             raise SwapAttentionTransactionError(
                 "bootstrap sink count exceeds cold capacity"
@@ -2048,8 +2055,8 @@ class SwapAttentionRuntime:
             candidates,
             [compact_scores[position] for position in compact_positions],
             sinks,
-            config.l2_budget,
-            config.l3_budget,
+            eff_l2,
+            eff_l3,
             frozenset(),
         )
         moves: list[TierMove] = []
@@ -2204,16 +2211,21 @@ class SwapAttentionRuntime:
                 )
 
         final_cold_rows = set(plan.l2_scan) | set(plan.l3_scan)
-        for arena_row in range(cold_k.shape[0]):
-            if arena_row in final_cold_rows:
-                continue
-            cold_k[arena_row].zero_()
-            cold_v[arena_row].zero_()
-            cold_seq[arena_row] = 0
-            cold_pos[arena_row] = 0
-            cold_tier[arena_row] = 0
-            cold_valid[arena_row] = False
-            cold_sink[arena_row] = False
+        # Vectorize the clear of non-final cold rows: the per-row loop below
+        # issued 2 GPU kernels + 5 CPU writes per row (~768 rows/layer/token),
+        # dominating decode (~66% of the model_runner step). One batched
+        # advanced-index assignment replaces the whole loop.
+        clear_rows = [
+            row for row in range(cold_k.shape[0]) if row not in final_cold_rows
+        ]
+        if clear_rows:
+            cold_k[clear_rows] = 0
+            cold_v[clear_rows] = 0
+            cold_seq[clear_rows] = 0
+            cold_pos[clear_rows] = 0
+            cold_tier[clear_rows] = 0
+            cold_valid[clear_rows] = False
+            cold_sink[clear_rows] = False
 
         l1_count = len(plan.l1_ring_writes)
         if l1_count > 0 and plan.new_l1_start + l1_count <= l1_k.shape[0]:
@@ -3571,8 +3583,8 @@ class SwapAttentionRuntime:
             accepted_inputs,
             selector,
             self._config.l1_budget,
-            self._config.l2_budget,
-            self._config.l3_budget,
+            self._config.l2_budget if self._config.uses_l2 else 0,
+            self._config.l3_budget if self._config.uses_l3 else 0,
             sink_positions,
         )
         plan = self._plan_from_replay(
@@ -3646,23 +3658,35 @@ class SwapAttentionRuntime:
         )
 
         # Copy every displaced L1/TARGET row into its final cold destination
-        # before accepted target rows overwrite the L1 ring.
+        # before accepted target rows overwrite the L1 ring. Batch the CPU
+        # metadata writes (tier/seq/pos/valid/sink) into one vectorized
+        # assignment; the per-move __setitem__ loop dominated this method.
+        sink_positions = self._sink_positions()
+        _tier_rows: list[int] = []
+        _tier_vals: list[int] = []
+        _seq_vals: list[int] = []
+        _pos_vals: list[int] = []
+        _sink_vals: list[bool] = []
+        copy_moves: list[TierMove] = []
         for move in plan.moves:
             if move.destination is TierDisposition.EVICTED:
                 self.increment_counter("evictions", 1)
                 continue
+            _tier_rows.append(move.destination_row)
+            _tier_vals.append(0 if move.destination is TierDisposition.L2 else 1)
+            _seq_vals.append(move.sequence)
+            _pos_vals.append(move.absolute_position)
+            _sink_vals.append(move.absolute_position in sink_positions)
+            if move.copy_required:
+                copy_moves.append(move)
+        if _tier_rows:
+            cold_tier[_tier_rows] = torch.tensor(_tier_vals, dtype=torch.int8)
+            cold_seq[_tier_rows] = torch.tensor(_seq_vals, dtype=torch.int64)
+            cold_pos[_tier_rows] = torch.tensor(_pos_vals, dtype=torch.int64)
+            cold_valid[_tier_rows] = True
+            cold_sink[_tier_rows] = torch.tensor(_sink_vals, dtype=torch.bool)
+        for move in copy_moves:
             destination_row = move.destination_row
-            cold_tier[destination_row] = (
-                0 if move.destination is TierDisposition.L2 else 1
-            )
-            cold_seq[destination_row] = move.sequence
-            cold_pos[destination_row] = move.absolute_position
-            cold_valid[destination_row] = True
-            cold_sink[destination_row] = (
-                move.absolute_position in self._sink_positions()
-            )
-            if not move.copy_required:
-                continue
             if move.source is TierMoveSource.ARENA_ROW:
                 raise SwapAttentionTransactionError(
                     "ARENA_ROW destinations must remain in place"
@@ -3708,16 +3732,17 @@ class SwapAttentionRuntime:
             l1_seq[ring_slot] = sequence
 
         final_cold_rows = set(plan.l2_scan) | set(plan.l3_scan)
-        for arena_row in range(cold_k.shape[0]):
-            if arena_row in final_cold_rows:
-                continue
-            cold_k[arena_row].zero_()
-            cold_v[arena_row].zero_()
-            cold_seq[arena_row] = 0
-            cold_pos[arena_row] = 0
-            cold_tier[arena_row] = 0
-            cold_valid[arena_row] = False
-            cold_sink[arena_row] = False
+        clear_rows = [
+            row for row in range(cold_k.shape[0]) if row not in final_cold_rows
+        ]
+        if clear_rows:
+            cold_k[clear_rows] = 0
+            cold_v[clear_rows] = 0
+            cold_seq[clear_rows] = 0
+            cold_pos[clear_rows] = 0
+            cold_tier[clear_rows] = 0
+            cold_valid[clear_rows] = False
+            cold_sink[clear_rows] = False
 
         self._pools["l1_start"][layer_idx, slot] = plan.new_l1_start
         self._pools["l1_fill"][layer_idx, slot] = plan.new_l1_fill
@@ -3968,7 +3993,8 @@ class SwapAttentionRuntime:
         layer_name: str,
         query: AcceptedInputRef,
         candidates: list[CandidateRef],
-    ) -> list[float]:
+        current_l3_positions: frozenset[int],
+    ) -> StableSelection:
         self.increment_counter("retention_score_calls")
         layer_idx = self._layer_idx.get(layer_name)
         if layer_idx is None:
@@ -4018,28 +4044,70 @@ class SwapAttentionRuntime:
                     2,
                     status=self._replay_status,
                 )
+        # Precompute position -> physical-row maps ONCE per call. The old
+        # per-candidate loop re-scanned the L1 ring (O(l1_fill)) and the
+        # cold arena (O(cold_budget)) for every candidate -- O(candidates x
+        # budgets) Python/vectorized work that dominated decode (~47% of the
+        # model_runner step time).
+        _l1_seq = self._pools["l1_seq"][layer_idx, slot].tolist()
+        _l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
+        _l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
+        _budget = len(_l1_seq)
+        ring_map: dict[int, int] = {}
+        for _j in range(_l1_fill):
+            _rs = (_l1_start + _j) % _budget
+            ring_map[_l1_seq[_rs]] = _rs
+        cold_row_map: dict[int, int] = {}
+        if cold_budget > 0:
+            _cold_pos = self._pools["cold_pos"][layer_idx, slot].tolist()
+            _cold_valid = self._pools["cold_valid"][layer_idx, slot].tolist()
+            for _row in range(cold_budget):
+                if _cold_valid[_row]:
+                    cold_row_map[_cold_pos[_row]] = _row
+        # The replay's sink set is the configured sinks restricted to the
+        # current cold rows (mirrors build_tier_commit_plan): a pre-bootstrap
+        # cold arena has no sink rows to protect yet.
+        sink_positions = self._sink_positions() & {
+            c.abs_position for c in candidates if c.source is CandidateSource.COLD
+        }
+        l2_budget = self._config.l2_budget if self._config.uses_l2 else 0
+        l3_budget = self._config.l3_budget if self._config.uses_l3 else 0
+        # The native on-device selection adds multiple D2H syncs (read_selection
+        # counts+indices) plus gather/tensor-construction launches that outweigh
+        # the Python loop+sort in eager mode even with the native half2float
+        # scoring. Keep the single arena_scores .tolist() + CPU sort for every
+        # backend (bit-identical).
+        scores_cpu = arena_scores.cpu().tolist() if cold_budget > 0 else None
         out: list[float] = []
         for cand in candidates:
             if cand.source is CandidateSource.COLD:
-                ring_slot = self._try_ring_slot_of(layer_idx, slot, cand.abs_position)
+                ring_slot = ring_map.get(cand.abs_position)
                 if ring_slot is not None:
-                    # The replay's in-flight partition moved a displaced L1
-                    # row into cold before the commit; physically it still
-                    # lives in the ring, so score it from there.
+                    # The replay's in-flight partition moved a displaced
+                    # L1 row into cold before the commit; physically it
+                    # still lives in the ring, so score it from there.
                     out.append(
-                        self._score_ring_row(query_row, layer_idx, slot, ring_slot)
+                        self._score_ring_row(
+                            query_row, layer_idx, slot, ring_slot
+                        )
                     )
                     continue
-                if cold_budget == 0:
+                row = cold_row_map.get(cand.abs_position)
+                if row is None:
                     raise SwapAttentionTransactionError(
                         "COLD candidate without a cold arena"
                     )
-                assert arena_scores is not None
-                row = self._cold_row_of(layer_idx, slot, cand.abs_position)
-                out.append(float(arena_scores[row].item()))
+                assert scores_cpu is not None
+                out.append(scores_cpu[row])
             elif cand.source is CandidateSource.L1:
-                ring_slot = self._ring_slot_of(layer_idx, slot, cand.abs_position)
-                out.append(self._score_ring_row(query_row, layer_idx, slot, ring_slot))
+                ring_slot = ring_map.get(cand.abs_position)
+                if ring_slot is None:
+                    ring_slot = self._ring_slot_of(
+                        layer_idx, slot, cand.abs_position
+                    )
+                out.append(
+                    self._score_ring_row(query_row, layer_idx, slot, ring_slot)
+                )
             elif cand.source is CandidateSource.TARGET:
                 out.append(
                     self._score_paged_target_row(
@@ -4050,7 +4118,14 @@ class SwapAttentionRuntime:
                 raise SwapAttentionTransactionError(
                     f"unknown candidate source {cand.source}"
                 )
-        return out
+        return select_retention(
+            candidates,
+            out,
+            sink_positions,
+            l2_budget,
+            l3_budget,
+            current_l3_positions,
+        )
 
     # ------------------------------------------------------------------
     # Transaction helpers
@@ -4066,6 +4141,8 @@ class SwapAttentionRuntime:
         return record
 
     def _sink_positions(self) -> frozenset[int]:
+        if not self._config.uses_sink:
+            return frozenset()
         return frozenset(range(self._config.num_sink_tokens))
 
     def _cold_row_of(self, layer_idx: int, slot: int, position: int) -> int:
@@ -4083,9 +4160,10 @@ class SwapAttentionRuntime:
         l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
         l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
         budget = l1_seq.shape[0]
+        _l1_seq_list = l1_seq.tolist()
         for j in range(l1_fill):
             ring_slot = (l1_start + j) % budget
-            if int(l1_seq[ring_slot].item()) == position:
+            if _l1_seq_list[ring_slot] == position:
                 return ring_slot
         raise SwapAttentionTransactionError(f"position {position} not in the L1 ring")
 
@@ -4094,9 +4172,10 @@ class SwapAttentionRuntime:
         l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
         l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
         budget = l1_seq.shape[0]
+        _l1_seq_list = l1_seq.tolist()
         for j in range(l1_fill):
             ring_slot = (l1_start + j) % budget
-            if int(l1_seq[ring_slot].item()) == position:
+            if _l1_seq_list[ring_slot] == position:
                 return ring_slot
         return None
 
@@ -4162,8 +4241,9 @@ class SwapAttentionRuntime:
         l1_fill = int(self._pools["l1_fill"][layer_idx, slot].item())
         l1_start = int(self._pools["l1_start"][layer_idx, slot].item())
         budget = l1_seq.shape[0]
+        _l1_seq_list = l1_seq.tolist()
         l1_positions = tuple(
-            int(l1_seq[(l1_start + j) % budget].item()) for j in range(l1_fill)
+            _l1_seq_list[(l1_start + j) % budget] for j in range(l1_fill)
         )
         cold_pos = self._pools["cold_pos"][layer_idx, slot]
         l2_positions, l3_positions = self._scan_positions(
@@ -4193,24 +4273,25 @@ class SwapAttentionRuntime:
         cold_tier = self._pools["cold_tier"][layer_idx, slot]
         cold_valid = self._pools["cold_valid"][layer_idx, slot]
 
+        _cold_pos_list = cold_pos.tolist()
+        _cold_valid_list = cold_valid.tolist()
+        _cold_tier_list = cold_tier.tolist()
+        _n_cold = len(_cold_pos_list)
+
         def read(scan: torch.Tensor | None, fill: int, expected_tier: int) -> tuple:
             if scan is None:
                 return ()
             positions: list[int] = []
             seen: set[int] = set()
-            for row_value in scan[:fill]:
-                row = int(row_value.item())
-                if row < 0 or row >= cold_pos.shape[0]:
+            for row in scan[:fill].tolist():
+                if row < 0 or row >= _n_cold:
                     raise SwapAttentionTransactionError("scan row out of range")
                 if row in seen:
                     raise SwapAttentionTransactionError("duplicate scan row")
                 seen.add(row)
-                if (
-                    not bool(cold_valid[row].item())
-                    or int(cold_tier[row].item()) != expected_tier
-                ):
+                if not _cold_valid_list[row] or _cold_tier_list[row] != expected_tier:
                     raise SwapAttentionTransactionError("scan row metadata mismatch")
-                positions.append(int(cold_pos[row].item()))
+                positions.append(_cold_pos_list[row])
             return tuple(positions)
 
         if l2_fill is None or l3_fill is None:
@@ -4281,17 +4362,16 @@ class SwapAttentionRuntime:
             if "l3_fill" in self._pools
             else 0
         )
-        old_l2_rows = [
-            int(r.item()) for r in self._pools["l2_scan"][layer_idx, slot][:l2_fill]
-        ]
-        old_l3_rows = [
-            int(r.item()) for r in self._pools["l3_scan"][layer_idx, slot][:l3_fill]
-        ]
+        _cold_pos_list = cold_pos.tolist()
+        _cold_seq_list = cold_seq.tolist()
+        _l1_seq_list = l1_seq.tolist()
+        old_l2_rows = self._pools["l2_scan"][layer_idx, slot][:l2_fill].tolist()
+        old_l3_rows = self._pools["l3_scan"][layer_idx, slot][:l3_fill].tolist()
         old_cold_rows = old_l2_rows + old_l3_rows
-        row_to_pos = {row: int(cold_pos[row].item()) for row in old_cold_rows}
+        row_to_pos = {row: _cold_pos_list[row] for row in old_cold_rows}
         pos_to_row = {position: row for row, position in row_to_pos.items()}
         old_l1_positions = [
-            int(l1_seq[(l1_start + j) % l1_budget].item()) for j in range(l1_fill)
+            _l1_seq_list[(l1_start + j) % l1_budget] for j in range(l1_fill)
         ]
         l1_ring_by_pos = {
             position: (l1_start + j) % l1_budget
@@ -4319,7 +4399,7 @@ class SwapAttentionRuntime:
                 retained_rows.add(row)
                 moves.append(
                     TierMove(
-                        int(cold_seq[row].item()),
+                        _cold_seq_list[row],
                         position,
                         TierMoveSource.ARENA_ROW,
                         row,
@@ -4336,7 +4416,7 @@ class SwapAttentionRuntime:
                 retained_rows.add(row)
                 moves.append(
                     TierMove(
-                        int(cold_seq[row].item()),
+                        _cold_seq_list[row],
                         position,
                         TierMoveSource.ARENA_ROW,
                         row,
@@ -4360,7 +4440,7 @@ class SwapAttentionRuntime:
                 ring_slot = l1_ring_by_pos[position]
                 source = TierMoveSource.L1_RING
                 source_physical = ring_slot
-                sequence = int(l1_seq[ring_slot].item())
+                sequence = _l1_seq_list[ring_slot]
             else:
                 raise SwapAttentionTransactionError(
                     f"newly retained position {position} has no source"
@@ -4383,7 +4463,7 @@ class SwapAttentionRuntime:
                 row = pos_to_row[position]
                 source = TierMoveSource.ARENA_ROW
                 source_physical = row
-                sequence = int(cold_seq[row].item())
+                sequence = _cold_seq_list[row]
             elif position in target_positions:
                 source = TierMoveSource.PAGED_SLOT
                 source_physical = target_positions[position]
@@ -4392,7 +4472,7 @@ class SwapAttentionRuntime:
                 ring_slot = l1_ring_by_pos[position]
                 source = TierMoveSource.L1_RING
                 source_physical = ring_slot
-                sequence = int(l1_seq[ring_slot].item())
+                sequence = _l1_seq_list[ring_slot]
             else:
                 raise SwapAttentionTransactionError(
                     f"evicted position {position} has no source"

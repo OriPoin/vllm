@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.swap_attn.retention import (
     CandidateSource,
     RetentionPartition,
     RetentionReplayResult,
+    StableSelection,
     replay_accepted_queries,
     select_retention,
 )
@@ -161,26 +162,60 @@ _EMPTY = RetentionPartition((), (), (), frozenset())
 class _FakeSelector:
     """Deterministic K/V-free score provider for tests."""
 
-    def __init__(self, seed=0):
+    def __init__(
+        self,
+        seed=0,
+        sink_positions=frozenset(),
+        l2_budget=2,
+        l3_budget=2,
+    ):
         self._g = __import__("torch").Generator().manual_seed(seed)
         self.calls = 0
+        self._sink_positions = sink_positions
+        self._l2_budget = l2_budget
+        self._l3_budget = l3_budget
 
-    def score(self, query, candidates):
+    def score(self, query, candidates, current_l3_positions):
         self.calls += 1
-        return [
-            float(__import__("torch").randn(1, generator=self._g).item())
-            for _ in candidates
+        torch = __import__("torch")
+        scores = [
+            float(torch.randn(1, generator=self._g).item()) for _ in candidates
         ]
+        return select_retention(
+            candidates,
+            scores,
+            self._sink_positions,
+            self._l2_budget,
+            self._l3_budget,
+            current_l3_positions,
+        )
 
 
 class _ScriptedSelector:
     """Scores candidates by a fixed per-position table."""
 
-    def __init__(self, table):
+    def __init__(
+        self,
+        table,
+        sink_positions=frozenset(),
+        l2_budget=2,
+        l3_budget=2,
+    ):
         self._table = table
+        self._sink_positions = sink_positions
+        self._l2_budget = l2_budget
+        self._l3_budget = l3_budget
 
-    def score(self, query, candidates):
-        return [self._table[c.abs_position] for c in candidates]
+    def score(self, query, candidates, current_l3_positions):
+        scores = [self._table[c.abs_position] for c in candidates]
+        return select_retention(
+            candidates,
+            scores,
+            self._sink_positions,
+            self._l2_budget,
+            self._l3_budget,
+            current_l3_positions,
+        )
 
 
 class _RecordingSelector(_FakeSelector):
@@ -188,9 +223,9 @@ class _RecordingSelector(_FakeSelector):
         super().__init__(seed)
         self.candidate_positions: list[tuple[int, ...]] = []
 
-    def score(self, query, candidates):
+    def score(self, query, candidates, current_l3_positions):
         self.candidate_positions.append(tuple(c.abs_position for c in candidates))
-        return super().score(query, candidates)
+        return super().score(query, candidates, current_l3_positions)
 
 
 def _accepted(*positions):
@@ -219,9 +254,16 @@ def test_replay_displaced_source_is_l1_then_target():
     captured: list[list[CandidateSource]] = []
 
     class _SourceSelector:
-        def score(self, query, candidates):
+        def score(self, query, candidates, current_l3_positions):
             captured.append([c.source for c in candidates])
-            return [0.0 for _ in candidates]
+            return select_retention(
+                candidates,
+                [0.0 for _ in candidates],
+                frozenset(),
+                2,
+                2,
+                current_l3_positions,
+            )
 
     # L1 rows carried over from a previous round become L1-sourced
     # candidates when they are displaced; rows accepted in this round
@@ -246,9 +288,16 @@ def test_replay_target_sourced_candidate_when_accepted_row_leaves_l1():
     captured: list[list[CandidateSource]] = []
 
     class _SourceSelector:
-        def score(self, query, candidates):
+        def score(self, query, candidates, current_l3_positions):
             captured.append([c.source for c in candidates])
-            return [0.0 for _ in candidates]
+            return select_retention(
+                candidates,
+                [0.0 for _ in candidates],
+                frozenset(),
+                2,
+                2,
+                current_l3_positions,
+            )
 
     # l1_budget=1 with empty history: every displaced row was accepted in
     # this round, so every displaced candidate is TARGET-sourced. The first
@@ -366,7 +415,7 @@ def test_replay_preserves_sinks_throughout():
     result = replay_accepted_queries(
         partition,
         _accepted(4, 5),
-        _ScriptedSelector(table),
+        _ScriptedSelector(table, sink_positions=frozenset({0})),
         l1,
         l2,
         l3,
@@ -419,7 +468,7 @@ def test_replay_is_draft_limit_independent(accepted_count):
     result = replay_accepted_queries(
         _EMPTY,
         _accepted(*range(accepted_count)),
-        _FakeSelector(accepted_count),
+        _FakeSelector(accepted_count, l2_budget=4, l3_budget=8),
         l1_budget=2,
         l2_budget=4,
         l3_budget=8,
@@ -505,23 +554,35 @@ def test_replay_validation_errors():
         )
 
 
-def test_replay_rejects_non_finite_selector_scores():
-    class _BadSelector:
-        def score(self, query, candidates):
-            return [float("nan") for _ in candidates]
+def test_replay_consumes_selector_selection_verbatim():
+    # Score-count and non-finite validation moved into the selector
+    # implementation (runtime CUDA/CPU status checks); the replay core now
+    # applies the selector's StableSelection unchanged.
+    selections: list[StableSelection] = []
 
-    with pytest.raises(ValueError, match="non-finite replay score"):
-        # Three accepts with l1_budget=2 force a displacement, so the
-        # selector's NaN reaches the replay score check.
-        replay_accepted_queries(
-            _EMPTY,
-            _accepted(0, 1, 2),
-            _BadSelector(),
-            2,
-            2,
-            2,
-            frozenset(),
-        )
+    class _SelectionSelector:
+        def score(self, query, candidates, current_l3_positions):
+            sel = select_retention(
+                candidates,
+                [0.5 for _ in candidates],
+                frozenset(),
+                2,
+                2,
+                current_l3_positions,
+            )
+            selections.append(sel)
+            return sel
+
+    result = replay_accepted_queries(
+        _EMPTY,
+        _accepted(0, 1, 2),
+        _SelectionSelector(),
+        2,
+        2,
+        2,
+        frozenset(),
+    )
+    assert result.steps == tuple(selections)
 
 
 def test_retention_core_has_no_draft_limit_constants():
