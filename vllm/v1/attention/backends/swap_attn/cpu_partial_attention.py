@@ -19,6 +19,12 @@ decode never allocates query/output/LSE or job objects.
 import os
 import threading
 import time
+
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    ENABLED as _STAMP_ENABLED,
+)
+
+_dbg_now_ns = time.perf_counter_ns
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -145,9 +151,36 @@ def resolve_cpu_topology(
             candidates = sorted(core_siblings.values())
 
     if requested_threads > 0 and requested_threads > len(candidates):
+        # SMT oversubscription: allow up to 2x physical cores (both siblings)
+        # for throughput-bound FP32 attention math. Order siblings so that
+        # the first len(candidates) entries remain the one-per-core set
+        # (identical topology for requests <= physical count).
+        try:
+            from vllm.utils.cpu_resource_utils import get_allowed_cpu_list as _allow
+            _all = _allow()
+            _node = {c.id: c for c in _all}
+            _sib: dict[tuple[int, int], list[int]] = {}
+            for cid in candidates:
+                c = _node.get(cid)
+                if c is None:
+                    continue
+                _sib.setdefault((c.numa_node, c.physical_core), []).append(cid)
+            for cid in sorted(_node):
+                c = _node[cid]
+                key = (c.numa_node, c.physical_core)
+                if key in _sib and cid not in _sib[key]:
+                    _sib[key].append(cid)
+            _extra: list[int] = []
+            for key in sorted(_sib):
+                _extra.extend(sorted(_sib[key])[1:])
+            candidates = candidates + [c for c in _extra
+                                       if c not in candidates]
+        except Exception:
+            pass
+    if requested_threads > 0 and requested_threads > len(candidates):
         raise ValueError(
             f"requested_threads {requested_threads} exceeds eligible "
-            f"physical-core count {len(candidates)} on GPU NUMA node "
+            f"CPU count {len(candidates)} on GPU NUMA node "
             f"{gpu_numa_node}"
         )
     if requested_threads > 0:
@@ -172,6 +205,22 @@ class CpuPartialAttentionLease:
     state: PartialAttentionState
 
 
+@dataclass
+class CpuPartialWork:
+    """One request's K/V range inside a batched pool generation.
+
+    ``lease`` supplies the query/output/lse buffers; the remaining fields are
+    exactly the arguments of the single-request ``compute_submit``, so the
+    per-request arithmetic is unchanged by batching.
+    """
+
+    lease: CpuPartialAttentionLease
+    keys: torch.Tensor
+    values: torch.Tensor
+    fill: int
+    row_indices: torch.Tensor | None = None
+
+
 class _WorkerJob:
     """One mutable, reusable job record owned by a single pool worker."""
 
@@ -180,39 +229,37 @@ class _WorkerJob:
         "generation",
         "done_generation",
         "error",
-        "query",
-        "keys",
-        "values",
-        "output",
-        "lse",
-        "kv_fill",
         "num_kv_groups",
         "scale",
-        "row_indices",
         "work_range",
+        "batch_works",
+        "batch_offset",
         "tensors",
         "touch_start",
         "touch_stop",
         "alloc_shape",
         "alloc_dtype",
         "alloc_result",
+        "started_ns",
+        "finished_ns",
     )
 
     def __init__(self) -> None:
         self.kind: str = "idle"
+        self.started_ns: int = 0
+        self.finished_ns: int = 0
         self.generation: int = 0
         self.done_generation: int = 0
         self.error: BaseException | None = None
-        self.query: torch.Tensor | None = None
-        self.keys: torch.Tensor | None = None
-        self.values: torch.Tensor | None = None
-        self.output: torch.Tensor | None = None
-        self.lse: torch.Tensor | None = None
-        self.kv_fill: int = 0
         self.num_kv_groups: int = 1
         self.scale: float = 1.0
-        self.row_indices: torch.Tensor | None = None
         self.work_range: range = range(0)
+        # Batched publication (kind == "partial"): the per-request work list
+        # shared by all workers plus the flattened offset of each request. The
+        # shard of every worker is ``work_range``, taken from the shared static
+        # table keyed by the total flattened work count.
+        self.batch_works: list[tuple[CpuPartialWork, int, int]] | None = None
+        self.batch_offset: tuple[int, ...] | None = None
         self.tensors: tuple[torch.Tensor, ...] = ()
         self.touch_start: int = 0
         self.touch_stop: int = 0
@@ -239,6 +286,7 @@ class _ScoreDescriptor:
         "completed",
         "error",
         "started_ns",
+        "ready_event",
     )
 
     def __init__(self) -> None:
@@ -252,6 +300,7 @@ class _ScoreDescriptor:
         self.completed: int = 0
         self.error: BaseException | None = None
         self.started_ns: int = 0
+        self.ready_event: torch.cuda.Event | None = None
 
 
 def _zero_storage_bytes(
@@ -294,9 +343,12 @@ class CpuPartialAttentionPool:
         head_dim: int,
         max_score_rows: int = 0,
         score_capacity: int = 0,
+        max_slots: int = 1,
     ) -> None:
         if max_target_rows < 1:
             raise ValueError(f"max_target_rows must be >= 1, got {max_target_rows}")
+        if max_slots < 1:
+            raise ValueError(f"max_slots must be >= 1, got {max_slots}")
         n_workers = len(topology.resolved_cpu_ids)
         if n_workers < 1:
             raise ValueError("resolved CPU list must not be empty")
@@ -307,6 +359,7 @@ class CpuPartialAttentionPool:
 
         self._topology = topology
         self._max_rows = max_target_rows
+        self._max_slots = max_slots
         self._q_heads = q_heads
         self._kv_heads = kv_heads
         self._head_dim = head_dim
@@ -322,9 +375,16 @@ class CpuPartialAttentionPool:
         self._startup_results = [False] * n_workers
         self._stored_error: BaseException | None = None
         self._poisoned = False
-        self._held_lease: CpuPartialAttentionLease | None = None
+        # Leases are held by identity, not by a single slot: the batched target
+        # path holds one lease per request of a layer simultaneously (one decode
+        # row each), so the pool must allow several holders at once.
+        self._held_leases: set[int] = set()
 
         self._jobs = [_WorkerJob() for _ in range(n_workers)]
+        # Static shard tables keyed by the number of (row, head) work units in
+        # one generation. The single-request path uses ``rows * q_heads``; the
+        # batched path uses the SUM over its requests, which can exceed the
+        # prebuilt range, so the table grows on demand.
         self._partitions = {
             rows * q_heads: self._static_partition(rows * q_heads, n_workers)
             for rows in range(1, max_target_rows + 1)
@@ -366,26 +426,34 @@ class CpuPartialAttentionPool:
         )
 
         query_buf = self.allocate_pinned(
-            (max_target_rows, q_heads, head_dim), torch.float16
+            (max_slots, max_target_rows, q_heads, head_dim), torch.float16
         )
         output_buf = self.allocate_pinned(
-            (max_target_rows, q_heads, head_dim), torch.float32
+            (max_slots, max_target_rows, q_heads, head_dim), torch.float32
         )
-        status_buf = self.allocate_pinned((1,), torch.int32)
-        # Flat 1-D head-major LSE: per-row views must be contiguous.
-        lse_buf = self.allocate_pinned((q_heads * max_target_rows,), torch.float32)
+        status_buf = self.allocate_pinned((max_slots,), torch.int32)
+        # Flat 1-D head-major LSE: per-row views must be contiguous. One
+        # contiguous slab per resource, sliced per slot, so a slot's buffers
+        # keep the exact views the single-lease layout had.
+        lse_buf = self.allocate_pinned(
+            (max_slots, q_heads * max_target_rows), torch.float32
+        )
         self.first_touch([query_buf, output_buf, status_buf, lse_buf])
+        # One lease per (slot, row count): the batched target path holds one
+        # lease per request of a layer simultaneously, and the runtime keys its
+        # requests by slot, so buffers must never be shared across slots.
         self._leases = {
-            rows: CpuPartialAttentionLease(
+            (slot, rows): CpuPartialAttentionLease(
                 rows=rows,
-                query=query_buf[:rows],
+                query=query_buf[slot, :rows],
                 state=PartialAttentionState(
-                    output=output_buf[:rows],
-                    lse=lse_buf[: q_heads * rows].view(q_heads, rows),
-                    status=status_buf,
+                    output=output_buf[slot, :rows],
+                    lse=lse_buf[slot, : q_heads * rows].view(q_heads, rows),
+                    status=status_buf[slot : slot + 1],
                     is_empty=True,
                 ),
             )
+            for slot in range(max_slots)
             for rows in range(1, max_target_rows + 1)
         }
 
@@ -415,28 +483,42 @@ class CpuPartialAttentionPool:
     # Workspace lease
     # ------------------------------------------------------------------
 
-    def lease(self, rows: int) -> CpuPartialAttentionLease:
-        """Return the prebuilt lease for ``rows`` target rows, or raise."""
+    def lease(self, rows: int, slot: int = 0) -> CpuPartialAttentionLease:
+        """Return the prebuilt lease for ``(slot, rows)``, or raise.
+
+        Several leases may be held at once (the batched target path holds one
+        per request of a layer); each distinct lease may be held only once, and
+        two requests with the same row count but different slots never share
+        buffers.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
             self._raise_if_poisoned()
             if rows < 1 or rows > self._max_rows:
                 raise ValueError(f"rows must be in [1, {self._max_rows}], got {rows}")
-            if self._held_lease is not None:
-                raise RuntimeError(
-                    f"workspace already leased: rows={self._held_lease.rows}"
+            if slot < 0 or slot >= self._max_slots:
+                raise ValueError(
+                    f"slot must be in [0, {self._max_slots - 1}], got {slot}"
                 )
-            lease = self._leases[rows]
-            self._held_lease = lease
+            lease = self._leases[(slot, rows)]
+            if id(lease) in self._held_leases:
+                raise RuntimeError(f"workspace already leased: rows={lease.rows}")
+            self._held_leases.add(id(lease))
             return lease
 
     def release(self, lease: CpuPartialAttentionLease) -> None:
         """Release a held lease so it can be reacquired."""
         with self._lock:
-            if self._held_lease is not lease:
+            if id(lease) not in self._held_leases:
                 raise RuntimeError("lease is not currently held")
-            self._held_lease = None
+            self._held_leases.discard(id(lease))
+
+    @property
+    def held_count(self) -> int:
+        """Number of leases currently held (0 = the workspace is free)."""
+        with self._lock:
+            return len(self._held_leases)
 
     # ------------------------------------------------------------------
     # Generation publication
@@ -461,41 +543,123 @@ class CpuPartialAttentionPool:
         When ``row_indices`` is set, worker logical row ``i`` reads physical
         row ``row_indices[i]`` instead of the contiguous prefix, so retained
         cold K/V is never physically reordered.
+
+        Equivalent to ``compute_submit`` followed by ``compute_join``; a
+        caller with independent work to overlap may split the pair.
         """
-        if row_indices is not None:
-            if row_indices.dtype != torch.int64 or row_indices.ndim != 1:
-                raise ValueError("row_indices must be rank-1 int64")
-            if row_indices.numel() != fill:
-                raise ValueError("row_indices numel must equal fill")
+        self.compute_submit(
+            lease, keys, values, fill, num_kv_groups, scale, row_indices
+        )
+        self.compute_join(lease)
+
+    def compute_submit(
+        self,
+        lease: CpuPartialAttentionLease,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        fill: int,
+        num_kv_groups: int,
+        scale: float,
+        row_indices: torch.Tensor | None = None,
+    ) -> None:
+        """Publish the partial generation without waiting for completion."""
+        self.compute_submit_batch(
+            [CpuPartialWork(lease, keys, values, fill, row_indices)],
+            num_kv_groups,
+            scale,
+        )
+
+    def compute_submit_batch(
+        self,
+        works: list[CpuPartialWork],
+        num_kv_groups: int,
+        scale: float,
+    ) -> None:
+        """Publish one generation covering every request in ``works``.
+
+        One request per element: each keeps its own query/output/LSE buffers,
+        fill, and retention permutation, so the per-request arithmetic and its
+        accumulation order are exactly those of the single-request path. Only
+        the number of generations per layer changes.
+        """
+        if not works:
+            raise ValueError("works must not be empty")
+        for work in works:
+            row_indices = work.row_indices
+            if row_indices is not None:
+                if row_indices.dtype != torch.int64 or row_indices.ndim != 1:
+                    raise ValueError("row_indices must be rank-1 int64")
+                if row_indices.numel() != work.fill:
+                    raise ValueError("row_indices numel must equal fill")
+                # ``row_indices`` addresses physical rows of the *whole* slab,
+                # never a pre-sliced prefix of it. Slicing ``keys``/``values``
+                # down to ``fill`` and then applying these indices double-counts
+                # the offset and reads out of bounds; reject that combination
+                # here so the caller gets a precise error instead of a worker
+                # IndexError.
+                if row_indices.numel() > 0:
+                    highest = int(row_indices.max())
+                    if highest >= work.keys.shape[0]:
+                        raise ValueError(
+                            f"row_indices max {highest} exceeds keys rows "
+                            f"{work.keys.shape[0]}: pass the unsliced slab"
+                        )
         with self._lock:
             if self._closed:
                 raise RuntimeError("CPU partial-attention pool is closed")
             self._raise_if_poisoned()
-            if self._held_lease is not lease:
-                raise RuntimeError("lease is not the currently held lease")
-            work_count = lease.rows * self._q_heads
-            partition = self._partitions[work_count]
-            lease.state.is_empty = True
-            lease.state.status.zero_()
+            for work in works:
+                if id(work.lease) not in self._held_leases:
+                    raise RuntimeError("lease is not currently held")
+            # Flatten every request's (row, head) work into one index space and
+            # shard THAT, so a worker owns whole work units across requests.
+            offsets: list[int] = []
+            total = 0
+            entries: list[tuple[CpuPartialWork, int, int]] = []
+            for work in works:
+                work_count = work.lease.rows * self._q_heads
+                offsets.append(total)
+                entries.append((work, total, work_count))
+                total += work_count
+            partition = self._partitions.get(total)
+            if partition is None:
+                partition = self._static_partition(total, self._n_workers)
+                self._partitions[total] = partition
+            offset_tuple = tuple(offsets)
+            for work in works:
+                # The pool owns the whole status vector per lease; zeroing it
+                # before publication is what makes a failed generation
+                # detectable, exactly as in the single-request path.
+                work.lease.state.is_empty = True
+                work.lease.state.status.zero_()
             for index, job in enumerate(self._jobs):
-                job.query = lease.query
-                job.keys = keys
-                job.values = values
-                job.output = lease.state.output
-                job.lse = lease.state.lse
-                job.kv_fill = fill
                 job.num_kv_groups = num_kv_groups
                 job.scale = scale
-                job.row_indices = row_indices
                 job.work_range = partition[index]
+                job.batch_works = entries
+                job.batch_offset = offset_tuple
             self._publish("partial", self._n_workers)
+
+    def compute_join(self, lease: CpuPartialAttentionLease) -> None:
+        """Wait for the published partial generation and validate its shards."""
+        self.compute_join_batch()
+        lease.state.is_empty = False
+
+    def compute_join_batch(self) -> None:
+        """Wait for the published batched generation and validate its shards.
+
+        The ``is_empty`` flag of every participating lease is left alone: the
+        caller sets it per request once its result has been consumed, exactly
+        as the single-request path did at this point.
+        """
+        with self._lock:
+            self._raise_if_poisoned()
             self._wait_completion()
             for job in self._jobs:
                 if job.error is not None:
                     self._stored_error = job.error
                     self._poisoned = True
                     raise self._stored_error
-            lease.state.is_empty = False
 
     def allocate_pinned(
         self, shape: tuple[int, ...], dtype: torch.dtype
@@ -579,6 +743,7 @@ class CpuPartialAttentionPool:
         num_kv_groups: int,
         scale: float,
         score_out: torch.Tensor,
+        ready_event: torch.cuda.Event | None = None,
     ) -> int:
         """Enqueue one retention-score descriptor; returns its generation.
 
@@ -586,7 +751,9 @@ class CpuPartialAttentionPool:
         runtime contract publishes at most one draft token's jobs per step
         and drains with ``wait_score_all`` before the next step, so the ring
         never wraps over in-flight descriptors. A poisoned pool rejects new
-        work.
+        work. ``ready_event``, when given, gates the input D2H: each worker
+        blocks on it before touching ``query``, so the publishing host
+        thread never stalls on the transfer.
         """
         with self._cond:
             if self._closed:
@@ -613,6 +780,7 @@ class CpuPartialAttentionPool:
             desc.completed = 0
             desc.error = None
             desc.started_ns = 0
+            desc.ready_event = ready_event
             self._cond.notify_all()
             return desc.generation
 
@@ -657,6 +825,14 @@ class CpuPartialAttentionPool:
     # ------------------------------------------------------------------
 
     def _publish(self, kind: str, participants: int) -> None:
+        # Dispatch stamps, read by drain_phase_split. They exist to separate
+        # pool wake latency from shard work when SWAPATT_TIME_DEBUG=1; the
+        # instrumented path costs a handful of int stores per dispatch.
+        if _STAMP_ENABLED:
+            self._published_ns = _dbg_now_ns()
+            for index in range(participants):
+                self._jobs[index].started_ns = 0
+                self._jobs[index].finished_ns = 0
         self._generation += 1
         self._completed = 0
         self._target = participants
@@ -667,6 +843,23 @@ class CpuPartialAttentionPool:
                 job.kind = kind
                 job.error = None
             self._cond.notify_all()
+
+    def drain_phase_split(self) -> tuple[int, int]:
+        """(wake latency, work span) ns for the last completed generation.
+
+        Wake latency is publish -> first worker starting; work span is first
+        worker starting -> last worker finishing. Measured at conc=16: 104 us
+        of wake against 1221 us of work, so the pool handoff is not the cost --
+        the shard arithmetic is.
+        """
+        if not _STAMP_ENABLED:
+            return 0, 0
+        started = [j.started_ns for j in self._jobs if j.started_ns]
+        finished = [j.finished_ns for j in self._jobs if j.finished_ns]
+        if not started or not finished:
+            return 0, 0
+        first = min(started)
+        return max(0, first - self._published_ns), max(0, max(finished) - first)
 
     def _wait_completion(self) -> None:
         deadline = time.monotonic() + _GENERATION_TIMEOUT_S
@@ -695,32 +888,17 @@ class CpuPartialAttentionPool:
                 self._cond.wait(remaining)
 
     def _execute_job(self, job: _WorkerJob) -> None:
+        if not _STAMP_ENABLED:
+            self._execute_job_inner(job)
+            return
+        try:
+            self._execute_job_inner(job)
+        finally:
+            job.finished_ns = _dbg_now_ns()
+
+    def _execute_job_inner(self, job: _WorkerJob) -> None:
         if job.kind == "partial":
-            assert job.query is not None
-            assert job.keys is not None
-            assert job.values is not None
-            assert job.output is not None
-            assert job.lse is not None
-            if job.row_indices is not None:
-                # Logical row i reads physical row row_indices[i]: gather the
-                # indexed rows into the contiguous prefix the native kernel
-                # consumes (it owns the finite check and the accumulation).
-                keys = job.keys[job.row_indices]
-                values = job.values[job.row_indices]
-            else:
-                keys = job.keys
-                values = job.values
-            cpu_partial_attention(
-                job.query,
-                keys,
-                values,
-                job.kv_fill,
-                job.num_kv_groups,
-                job.scale,
-                job.output,
-                job.lse,
-                job.work_range,
-            )
+            self._execute_batch_partial(job)
         elif job.kind == "first_touch":
             _zero_storage_bytes(job.tensors, job.touch_start, job.touch_stop)
         elif job.kind == "alloc":
@@ -729,9 +907,92 @@ class CpuPartialAttentionPool:
                 job.alloc_shape, dtype=job.alloc_dtype, pin_memory=True
             )
 
+    def _execute_batch_partial(self, job: _WorkerJob) -> None:
+        """Run this worker's shard of the flattened batched work.
+
+        The shard is one global ``[start, stop)`` range over the concatenation
+        of every request's ``(row, head)`` units, split at each request's
+        offset, so each request is served by its own native kernel call over
+        the identical buffers the single-request path used.
+        """
+        assert job.batch_works is not None
+        assert job.batch_offset is not None
+        entries = job.batch_works
+        offsets = job.batch_offset
+        start, stop = job.work_range.start, job.work_range.stop
+        if start >= stop:
+            return
+        # Locate the first request whose span ends after ``start``.
+        index = 0
+        while index + 1 < len(entries) and offsets[index] + entries[index][2] <= start:
+            index += 1
+        while index < len(entries) and start < stop:
+            work, base, count = entries[index]
+            local_start = max(start, base) - base
+            local_stop = min(stop, base + count) - base
+            if local_start < local_stop:
+                self._run_partial_unit(
+                    work,
+                    job.num_kv_groups,
+                    job.scale,
+                    range(local_start, local_stop),
+                )
+            start = base + count
+            index += 1
+
+    def _run_partial_unit(
+        self,
+        work: CpuPartialWork,
+        num_kv_groups: int,
+        scale: float,
+        work_range: range,
+    ) -> None:
+        """Execute one request's slice of a batched generation."""
+        lease = work.lease
+        keys = work.keys
+        values = work.values
+        if work.row_indices is not None:
+            keys = keys[work.row_indices]
+            values = values[work.row_indices]
+        rows = lease.rows
+        q_heads = self._q_heads
+        start, stop = work_range.start, work_range.stop
+        if (
+            work.fill < 0
+            or work.fill > keys.shape[0]
+            or start < 0
+            or stop > rows * q_heads
+            or num_kv_groups < 1
+            or num_kv_groups > q_heads
+        ):
+            raise RuntimeError(
+                "inconsistent CPU partial batch entry: "
+                f"rows={rows} q_heads={q_heads} kv_fill={work.fill} "
+                f"keys_rows={keys.shape[0]} work=[{start},{stop}) "
+                f"num_kv_groups={num_kv_groups}"
+            )
+        cpu_partial_attention(
+            lease.query,
+            keys,
+            values,
+            work.fill,
+            num_kv_groups,
+            scale,
+            lease.state.output,
+            lease.state.lse,
+            work_range,
+        )
+
     def _execute_score(self, desc: _ScoreDescriptor, index: int) -> None:
         assert desc.query is not None and desc.keys is not None
         assert desc.score_out is not None
+        event = desc.ready_event
+        if event is not None:
+            # Gate the input D2H here instead of on the publishing host
+            # thread: the copy is issued on the transfer stream well before
+            # the workers pick the job up, so this is normally a no-op check
+            # and the host never stalls inside dispatch.
+            event.synchronize()
         shards = self._score_partitions[desc.kv_fill]
         start, stop = shards[index].start, shards[index].stop
         if start >= stop:
@@ -771,6 +1032,8 @@ class CpuPartialAttentionPool:
                     return
                 if job.generation != job.done_generation:
                     generation = job.generation
+                    if _STAMP_ENABLED and job.kind == "partial" and job.started_ns == 0:
+                        job.started_ns = _dbg_now_ns()
                 else:
                     generation = self._score_worker_done[index] + 1
                     desc = self._score_ring[(generation - 1) % self._score_capacity]

@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 
 
 class SwapAttentionMetadataBuilder(TritonAttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    _cudagraph_support: ClassVar[AttentionCGSupport] = (
+        AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE)
 
 
 class SwapAttentionBackend(TritonAttentionBackend):
@@ -77,4 +78,5 @@ class SwapAttentionBackend(TritonAttentionBackend):
             dtype=layer.kv_cache_torch_dtype,
             kv_quant_mode=kv_quant_mode,
             l1_budget=config.l1_budget,
+            l2_budget=config.l2_budget,
         )

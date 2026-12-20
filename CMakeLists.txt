@@ -409,9 +409,18 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   set_source_files_properties(
     "csrc/libtorch_stable/attention/swapatt_cpu_partial_attention.cpp"
     PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
-  set_source_files_properties(
-    "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp"
-    PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
+  find_package(OpenMP)
+  if(OpenMP_CXX_FOUND)
+    set_source_files_properties(
+      "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp"
+      PROPERTIES COMPILE_FLAGS "-ffp-contract=off -fopenmp")
+    target_link_libraries(_C_stable_libtorch PRIVATE OpenMP::OpenMP_CXX)
+  else()
+    message(WARNING "OpenMP not found; swapatt CPU retention stays serial")
+    set_source_files_properties(
+      "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp"
+      PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
+  endif()
   set_source_files_properties(
     "csrc/libtorch_stable/attention/swapatt_cuda_retention.cu"
     PROPERTIES COMPILE_OPTIONS "-fmad=false")

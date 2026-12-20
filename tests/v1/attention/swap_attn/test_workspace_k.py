@@ -32,7 +32,7 @@ def test_workspace_storage_is_linear_in_k(k):
     seen: set[int] = set()
     total = 0
     for rows in range(1, max_rows + 1):
-        states = ws._states[rows]
+        states = ws._states[(0, rows)]
         for state in (
             states.hot,
             states.block,

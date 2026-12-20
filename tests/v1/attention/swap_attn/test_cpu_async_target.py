@@ -87,6 +87,7 @@ def _seed_l3(runtime, req_id: str, *, rows: int = 8, shuffle: bool = False):
     scan = torch.randperm(rows)[:rows] if shuffle else torch.arange(rows)
     rt._pools["l3_scan"][li, slot, :rows] = scan
     rt._pools["l3_fill"][li, slot] = rows
+    rt._test_sync_mirror_from_pools(li, slot)
     return slot
 
 
@@ -290,6 +291,7 @@ def test_target_partial_streams_and_merges(runtime):
         position_start=10,
         destination=destination,
     )
+    rt.join_cpu_l3_partial_async(destination)
     torch.cuda.current_stream().wait_event(rt.target_result_h2d_event)
     rt.wait_target_result_h2d()
     assert not destination.is_empty
@@ -329,6 +331,7 @@ def test_target_partial_honors_l3_scan_shuffle(runtime):
         position_start=10,
         destination=destination,
     )
+    rt.join_cpu_l3_partial_async(destination)
     torch.cuda.current_stream().wait_event(rt.target_result_h2d_event)
     rt.wait_target_result_h2d()
     keys = rt._pools["cold_k"][li, slot][scan].float()
@@ -357,6 +360,7 @@ def test_empty_l3_journals_query_and_transfers_empty_state(runtime):
         position_start=10,
         destination=destination,
     )
+    rt.join_cpu_l3_partial_async(destination)
     torch.cuda.current_stream().wait_event(rt.target_result_h2d_event)
     rt.wait_target_result_h2d()
     assert destination.is_empty
@@ -391,6 +395,7 @@ def test_target_lease_single_holder(runtime):
             position_start=10,
             destination=destination,
         )
+    rt.join_cpu_l3_partial_async(destination)
     rt.wait_target_result_h2d()
 
 
@@ -438,6 +443,7 @@ def test_task7_reuses_single_query_transfer_for_journal(runtime):
         position_start=10,
         destination=destination,
     )
+    rt.join_cpu_l3_partial_async(destination)
     rt.wait_target_result_h2d()
     span = rt._rounds[round_id].journal_spans[rt.active_layer_names[0]]
     assert span.rows == 3

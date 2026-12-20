@@ -298,6 +298,7 @@ def _fill_tiers_known(runtime, li, slot, l1_count, l2_count, l3_count):
         cold_seq[l2_budget + row] = l2_count + row
         cold_tier[l2_budget + row] = 1
         cold_valid[l2_budget + row] = True
+    runtime._test_sync_mirror_from_pools(li, slot)
 
 
 # ---------------------------------------------------------------------------

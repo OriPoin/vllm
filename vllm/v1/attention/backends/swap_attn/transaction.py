@@ -199,7 +199,7 @@ class TierMoveSource(enum.Enum):
     L1_RING = "L1_RING"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TierMove:
     """One final disposition decision for one accepted sequence."""
 

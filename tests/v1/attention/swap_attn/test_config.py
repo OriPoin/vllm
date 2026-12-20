@@ -344,11 +344,14 @@ class TestVllmConfigGates:
         with pytest.raises(ValueError, match="KV connector"):
             _get_validate_gates()(config)
 
-    def test_gate_enforce_eager(self, monkeypatch):
+    def test_gate_forces_piecewise_cudagraphs(self, monkeypatch):
+        from vllm.config.compilation import CUDAGraphMode
+
         config = _make_passable_config(monkeypatch)
         config.model_config.enforce_eager = False
-        with pytest.raises(ValueError, match="enforce.eager"):
-            _get_validate_gates()(config)
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        _get_validate_gates()(config)
+        assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
 
     def test_gate_kv_cache_dtype(self, monkeypatch):
         config = _make_passable_config(monkeypatch)
@@ -386,9 +389,24 @@ class TestVllmConfigGates:
 
     def test_gate_rope_scaling(self, monkeypatch):
         config = _make_passable_config(monkeypatch)
-        config.model_config.hf_config.rope_scaling = {"type": "yarn"}
+        config.model_config.hf_config.rope_scaling = {"type": "linear"}
         with pytest.raises(ValueError, match="rope_scaling"):
             _get_validate_gates()(config)
+
+    def test_gate_rope_scaling_admits_yarn(self, monkeypatch):
+        """YaRN is admitted here so a position-extension preset can be served.
+
+        The precise checks (native-window anchor, factor, and "nothing but the
+        extension changed") live in the model contract, which also refuses a
+        YaRN scaling on the pinned checkpoint itself.
+        """
+        config = _make_passable_config(monkeypatch)
+        config.model_config.hf_config.rope_scaling = {
+            "rope_type": "yarn",
+            "factor": 3.2,
+            "original_max_position_embeddings": 40960,
+        }
+        _get_validate_gates()(config)
 
     def test_gate_rope_theta(self, monkeypatch):
         config = _make_passable_config(monkeypatch)

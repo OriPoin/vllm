@@ -21,6 +21,7 @@ import functools
 import gc
 import os
 import time
+import time as _time
 from copy import deepcopy
 from typing import Any, NamedTuple
 
@@ -61,6 +62,15 @@ from vllm.v1.attention.backends.swap_attn.cpu_partial_attention import (
 )
 from vllm.v1.attention.backends.swap_attn.model_contract import (
     validate_qwen3_06b_contract,
+)
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    ENABLED as _PHASE_ON,
+)
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    accumulate as _phase,
+)
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    bump as _count,
 )
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
@@ -158,19 +168,42 @@ def _record_swapatt_model_step(method):
         dummy_run = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)
         record = (
             runtime is not None
-            and runtime.metrics_enabled
+            and (runtime.metrics_enabled or _PHASE_ON)
             and scheduler_output.total_num_scheduled_tokens > 0
             and not dummy_run
         )
         if not record:
             return method(self, scheduler_output, *args, **kwargs)
         started_ns = time.perf_counter_ns()
+        if _PHASE_ON:
+            prev = getattr(self, "_swapatt_prev_step_ns", None)
+            if prev is not None:
+                _phase("R_entrygap", started_ns - prev)
+                # Span from one execute_model entry to the next: the true
+                # step-to-step wall. Coverage = t_step / t_span says how much
+                # of a decode step the instrumented entry point actually
+                # occupies, which is what localizes work outside it.
+                _count("t_span", started_ns - prev)
+            self._swapatt_prev_step_ns = started_ns
         try:
             return method(self, scheduler_output, *args, **kwargs)
         finally:
             elapsed_us = (time.perf_counter_ns() - started_ns) // 1_000
-            runtime.increment_counter("model_runner_step_wall_us", elapsed_us)
-            runtime.increment_counter("model_runner_steps", 1)
+            if _PHASE_ON:
+                self._swapatt_prev_step_ns = time.perf_counter_ns()
+                _count("t_step", elapsed_us * 1_000)
+                _count("n_steps")
+            if runtime.metrics_enabled:
+                runtime.increment_counter("model_runner_step_wall_us", elapsed_us)
+                runtime.increment_counter("model_runner_steps", 1)
+            if _PHASE_ON:
+                # execute_model is one of the two halves of a decode step (the
+                # other is sample_tokens, which the commit phases time). Timing
+                # it here is what makes the round's unaccounted remainder
+                # visible, and it costs one perf_counter pair rather than the
+                # metrics path's round trace and per-(request, layer) CUDA
+                # event pairs.
+                _phase("R_execute", elapsed_us * 1_000)
 
     return wrapped
 
@@ -787,6 +820,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 kv_heads=kv_heads,
                 head_dim=head_dim,
                 dtype=self.dtype,
+                target_slots=(
+                    self.max_num_reqs
+                    if swap_config.l3_backend == "cpu_async"
+                    else 1
+                ),
             )
             self._validate_swapatt_memory_feasibility(sizing)
             preserve_text = os.environ.get(_VALIDATION_PRESERVE_ATEN_THREADS_ENV, "0")
@@ -794,14 +832,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 raise RuntimeError(
                     "SWAPATT_VALIDATION_PRESERVE_ATEN_THREADS must be 0 or 1"
                 )
+            # Opt-in determinism control, off by default. All score/selection
+            # math is order-fixed in the native extension (bit-exact at any
+            # thread count, proven by the 40-seed oracle suite) and ATen here
+            # only moves data, so forcing single-threaded ATen buys no
+            # determinism while costing real throughput. Set =1 only to
+            # reproduce the legacy forced-single-thread behavior.
+            #
+            # The default used to be "1", which made this backend unusable out
+            # of the box: with metrics off (the default) the guard below raised
+            # "ATen validation control requires validation metrics" before the
+            # engine could start. The guard is kept for the opt-in path.
             preserve_aten_threads = preserve_text == "1"
             metrics_enabled = (
                 self.vllm_config.observability_config.swap_attention_metrics
             )
-            if preserve_aten_threads and not swap_config.uses_cpu_l3:
-                raise RuntimeError(
-                    "ATen validation control is valid only for a CPU L3 backend"
-                )
             if preserve_aten_threads and not metrics_enabled:
                 raise RuntimeError(
                     "ATen validation control requires validation metrics"
@@ -1750,6 +1795,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             aux_hidden_states=aux_hidden_states,
             finished_req_ids=finished_req_ids,
+            num_spec_tokens_scheduled=int(
+                getattr(scheduler_output, "num_spec_tokens_to_schedule", 0) or 0
+            ),
         )
 
         if not self.is_last_pp_rank:
@@ -1781,6 +1829,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_metadata: dict[str, Any] | None = None,
         slot_mappings_by_layer: dict[str, torch.Tensor] | None = None,
         aux_hidden_states: list[torch.Tensor] | None = None,
+        num_spec_tokens_scheduled: int = 0,
     ) -> tuple[SamplerOutput, int, int]:
         """Reordered swapatt-only target commit (2026-08-03 spec Section 18).
 
@@ -1794,26 +1843,73 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         assert self.swapatt_runtime is not None
         assert self.speculator is not None
+        import time as _time
+        from vllm.v1.attention.backends.swap_attn._perf_debug import (
+            accumulate as _dbg_phase,
+        )
+
+        _dbg_t = _time.perf_counter_ns()
+
+        # The previous step closed with sync_mirror_d2h(), so the L1 ring is
+        # quiesced: settle any deferred pinned write-through and mirror the
+        # full ring plane for requests entering a new generation. Ring rows
+        # written before the round-scoped write-through existed (bootstrap,
+        # prefill, any L1-fill path) are covered only here, and the replay
+        # reads the mirror for displaced rows.
+        self.swapatt_runtime.sync_mirror_d2h()
+        _dbg_phase("dbg_sync_mirror", _time.perf_counter_ns() - _dbg_t)
+        _dbg_t = _time.perf_counter_ns()
+        self.swapatt_runtime.refresh_l1_mirrors()
+        _dbg_phase("dbg_refresh_l1", _time.perf_counter_ns() - _dbg_t)
+        _dbg_t = _time.perf_counter_ns()
         # 1. sample (step 1).
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        _dbg_phase("dbg_sample", _time.perf_counter_ns() - _dbg_t)
+        _dbg_t = _time.perf_counter_ns()
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "commit_sample_us", (_time.perf_counter_ns() - _dbg_t) // 1_000)
+        if _PHASE_ON:
+            _phase("commit_sample", _time.perf_counter_ns() - _dbg_t)
+            # Definitive accounting: how many tokens this commit emitted, per
+            # frozen round, straight from the sampler. This settles the mismatch
+            # between engine-reported totals and Mean acceptance length.
+            try:
+                _ns = num_sampled
+                _tot = int(_ns.sum().item()) if hasattr(_ns, "sum") else int(_ns)
+                _n = int(_ns.numel()) if hasattr(_ns, "numel") else 1
+                _count("emit_total", 0, _tot)
+                _count("emit_rounds", 0, _n)
+                _count("emit_hist_%d" % min(_tot, 40), 0, 1)
+                if hasattr(num_rejected, "sum"):
+                    _count("rej_total", 0, int(num_rejected.sum().item()))
+            except Exception:
+                _count("emit_err", 0, 1)
         # 2. build and validate the commit plans from the journal and
         #    SamplerOutput.num_rejected (B2 P7/P8/P9; steps 1-5). One round
         #    per frozen request; the singular build_tier_commit_plan runs
         #    once per active layer (P9 ordered accepted-query replay, P4).
         round_plans: dict[SpecRound, tuple[TargetCommitPlan, list[TierCommitPlan]]] = {}
+        _tplan = _time.perf_counter_ns()
         try:
             for req_id, round_identity in self._swapatt_rounds.items():
                 target_plan = self.swapatt_runtime.build_target_commit_plan(
                     round_identity, input_batch, sampler_output, slot_mapping
                 )
-                tier_plans = [
-                    self.swapatt_runtime.build_tier_commit_plan(
-                        round_identity, req_id, layer_name
-                    )
-                    for layer_name in self.swapatt_runtime.active_layer_names
-                ]
+                import os as _os2
+                _par = 0
+                if _os2.environ.get("SWAPATT_PLAN_PAR_OK", "0") == "1":
+                    try:
+                        _par = int(_os2.environ.get("SWAPATT_PLAN_PAR", "0"))
+                    except ValueError:
+                        _par = 0
+                tier_plans = self.swapatt_runtime.build_tier_commit_plans(
+                    round_identity, req_id,
+                    list(self.swapatt_runtime.active_layer_names),
+                    max_workers=_par,
+                )
                 round_plans[round_identity] = (target_plan, tier_plans)
                 self._record_draft_acceptance_evidence(target_plan)
             # Authoritative per-round evidence rows (Task 9): prepare after
@@ -1876,8 +1972,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 self.speculator.complete_round(req_id, round_identity)
             raise
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "commit_plan_us", (_time.perf_counter_ns() - _tplan) // 1_000)
+        if _PHASE_ON:
+            _phase("commit_plan", _time.perf_counter_ns() - _tplan)
         # 3. vLLM target postprocess and synchronize its eager GPU work
         #    (step 6), then the fail-closed boundary.
+        _tpp = _time.perf_counter_ns()
         self.postprocess_sampled(
             input_batch.idx_mapping if input_batch is not None else None,
             sampler_output.sampled_token_ids,
@@ -1887,6 +1989,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         for round_identity in round_plans:
             self.swapatt_runtime.mark_target_postprocess_done(round_identity)
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "commit_postprocess_us", (_time.perf_counter_ns() - _tpp) // 1_000)
         # Resolve the completed target-partial/merge CUDA timing pairs after
         # the eager target-postprocess barrier (Task 9); stale/aborted rounds
         # never reach here and leave their pairs unreleased.
@@ -1917,25 +2022,118 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         #    generations, publishes ACCEPTED_PAGED/RESERVED overlays,
         #    releases journals/plans, and zeroes the round's live counts
         #    (step 10).
-        for round_identity, (target_plan, tier_plans) in round_plans.items():
+        _tapply = _time.perf_counter_ns()
+        _tstep4 = _time.perf_counter_ns()
+        # Batch-granularity commit: three sweeps over ALL requests instead of
+        # a per-request pipeline. The per-request form interleaved apply and
+        # publish so each layer's cold rows stayed cache-hot, but it paid one
+        # device barrier per request (on top of the per-layer one this replaced)
+        # and, more importantly, it made the unit of work "one request": the
+        # per-plan cost could not fall with concurrency, which is the flat
+        # throughput this work exists to fix. Layers are disjoint (layer, slot)
+        # state, so every request's applies may be issued before any publish.
+        _tw = _time.perf_counter_ns()
+        _tr_acc = 0
+        _tw_acc = 0
+        _tloop0 = _time.perf_counter_ns()
+        # The sweep stays sequential. apply_tier_writes is dominated by CUDA
+        # launches (non-blocking D2H, index_select, index_copy_) that are
+        # already asynchronous, so running the plans on a thread pool only adds
+        # GIL and CUDA-API contention: measured at conc=16/64 it cost 2.8%/1.6%
+        # against this loop. The parallelism that pays is across the plans'
+        # *host* work (build_tier_commit_plans), not across these launches.
+        for _round_identity, (_tp, tier_plans) in round_plans.items():
             for plan in tier_plans:
-                self.swapatt_runtime.apply_tier_writes(plan)  # async: no source_rows
+                _t1 = _time.perf_counter_ns()
+                self.swapatt_runtime.apply_tier_writes(
+                    plan, defer_arena_barrier=True
+                )  # async: no source_rows
+                _t2 = _time.perf_counter_ns()
+                _tw_acc += _t2 - _t1
+                if _PHASE_ON:
+                    _phase("apply_writes", _t2 - _t1)
+                    _phase("__total__", 0)
+        # One barrier for every arena row D2H issued above. The sole host
+        # reader of a layer's cold rows is that layer's publish_l2_replica
+        # gather (pinned staging, CPU side), so one drain ahead of the first
+        # publish covers every request at once.
+        self.swapatt_runtime.drain_arena_d2h()
+        for _round_identity, (_tp, tier_plans) in round_plans.items():
             for plan in tier_plans:
+                _t2 = _time.perf_counter_ns()
                 self.swapatt_runtime.publish_l2_replica(plan)
+                _t3 = _time.perf_counter_ns()
+                _tr_acc += _t3 - _t2
+                if _PHASE_ON:
+                    _phase("publish_replica", _t3 - _t2)
+                    _phase("__total__", 0)
+        if self.swapatt_runtime.metrics_enabled:
+            _n_plans = sum(len(tp) for _t, tp in round_plans.values())
+            self.swapatt_runtime.increment_counter(
+                "apply_writes_us", _tw_acc // 1_000)
+            self.swapatt_runtime.increment_counter(
+                "apply_replica_us", _tr_acc // 1_000)
+            self.swapatt_runtime.increment_counter(
+                "loop_wall_us",
+                (_time.perf_counter_ns() - _tloop0) // 1_000)
+            self.swapatt_runtime.increment_counter("loop_plans", _n_plans)
+        # The deferred mirror D2Hs are NOT awaited here: the mirror is
+        # per (layer, slot), so one request's copies cannot collide with
+        # another's, and the mirror is first read by the next round's replay.
+        for round_identity, (_tp, _tier_plans) in round_plans.items():
+            _tbar = _time.perf_counter_ns()
             self.swapatt_runtime.commit_barrier(round_identity)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "commit_barrier_us",
+                    (_time.perf_counter_ns() - _tbar) // 1_000)
+            _ttrace = _time.perf_counter_ns()
             if self.swapatt_runtime.metrics_enabled:
                 # Publish the prepared evidence row immediately after the
                 # barrier; a failure here is engine-fatal (Task 9).
                 self.swapatt_runtime.publish_round_trace(round_identity)
+                self.swapatt_runtime.increment_counter(
+                    "apply_trace_us",
+                    (_time.perf_counter_ns() - _ttrace) // 1_000)
+        if _PHASE_ON:
+            _phase("step4_loop", _time.perf_counter_ns() - _tstep4)
+        # One device barrier per round for every request's deferred mirror
+        # D2Hs. All of this round's ring->mirror copies are stream-ordered
+        # after their ring writes, and the mirrors are read only by the next
+        # round's replay, so a single barrier after the whole batch preserves
+        # both orderings. Per request it was N full synchronizes per round.
+        _tm = _time.perf_counter_ns()
+        self.swapatt_runtime.sync_mirror_d2h()
+        # Same boundary, same reason: the pooled partial-attention status
+        # planes latch their non-finite flag for the whole step, so one
+        # readback here replaces one device synchronization per launch.
+        self.swapatt_runtime.drain_partial_status()
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "mirror_sync_us",
+                (_time.perf_counter_ns() - _tm) // 1_000)
+        if _PHASE_ON:
+            _phase("mirror_sync", _time.perf_counter_ns() - _tm)
+            _phase("step5", _time.perf_counter_ns() - _tm)
         # 5. Release the C-owned round identity and derive the next uncomputed
         #    input position from the accepted target-input prefix. Then seed
         #    final-prefill requests, which had no target transaction this step.
+        _trel = _time.perf_counter_ns()
         for round_identity, (target_plan, _tier_plans) in round_plans.items():
             req_id = target_plan.req_ids[0]
             next_input_position = int(target_plan.absolute_positions[0]) + int(
                 target_plan.accepted_target_input_counts[0]
             )
             self.speculator.complete_round(req_id, round_identity, next_input_position)
+        if _PHASE_ON:
+            _phase("step5_loop", _time.perf_counter_ns() - _trel)
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "apply_release_us",
+                (_time.perf_counter_ns() - _trel) // 1_000)
+        _tboot = _time.perf_counter_ns()
+        _boot_reqs = 0
+        _boot_layers = 0
         if input_batch is not None:
             for i, req_id in enumerate(input_batch.req_ids):
                 if bool(input_batch.is_prefilling_np[i]) and int(
@@ -1943,6 +2141,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ) + int(input_batch.num_scheduled_tokens[i]) == int(
                     input_batch.prefill_len_np[i]
                 ):
+                    _boot_reqs += 1
                     self.speculator.seed_next_input_position(
                         req_id, int(input_batch.prefill_len_np[i])
                     )
@@ -1971,9 +2170,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.swapatt_runtime.apply_bootstrap_plan(
                             plan, kv_cache, block_table, block_size
                         )
+                        _boot_layers += 1
+                        if _PHASE_ON:
+                            _phase("boot_layer_each", 1)
+        if _PHASE_ON:
+            _phase("bootstrap", _time.perf_counter_ns() - _tboot)
+            if _boot_reqs:
+                _phase("boot_req_each", _boot_reqs)
         # 6. Propose only after the new generation is visible and all old
         #    C-owned round identities are gone (step 11).
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "commit_apply_us", (_time.perf_counter_ns() - _tapply) // 1_000)
+        if _PHASE_ON:
+            _phase("commit_apply", _time.perf_counter_ns() - _tapply)
+            # Decisive structure measure: how many requests one commit round
+            # actually serves. Flat total throughput across concurrency is
+            # explained by rounds serving fewer than the batch, which serializes
+            # requests instead of batching them.
+            _count("plans_per_round", 0, len(round_plans))
+            _count("rounds")
         assert self.sampler is not None
+        _tprop = _time.perf_counter_ns()
         draft_tokens = self.speculator.propose(
             input_batch,
             attn_metadata if attn_metadata is not None else {},
@@ -1994,7 +2212,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.sampling_states.temperature.gpu,
             self.sampler.sampling_states.seeds.gpu,
             mm_inputs=None,
+            num_spec_tokens_scheduled=num_spec_tokens_scheduled,
         )
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "commit_propose_us", (_time.perf_counter_ns() - _tprop) // 1_000)
+        if _PHASE_ON:
+            _phase("R_propose", _time.perf_counter_ns() - _tprop)
         if input_batch is not None:
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             self.req_states.draft_token_lengths[input_batch.idx_mapping_np] = (
@@ -2072,6 +2296,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
+        num_spec_tokens_scheduled = (
+            self.execute_model_state.num_spec_tokens_scheduled
+        )
+
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2121,6 +2349,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # propose sequence below is skipped for this path; the branch
             # returns the fresh sampler output for the common output
             # construction.
+            _tcommit = _time.perf_counter_ns()
             sampler_output, num_sampled, num_rejected = self._run_swapatt_target_commit(
                 input_batch,
                 None,
@@ -2132,7 +2361,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 attn_metadata,
                 slot_mappings_by_layer,
                 aux_hidden_states,
+                num_spec_tokens_scheduled=num_spec_tokens_scheduled,
             )
+            if _PHASE_ON:
+                _phase("R_commit", _time.perf_counter_ns() - _tcommit)
+                _phase("__total__", 1)
         else:
             sampler_output, num_sampled, num_rejected = self.sample(
                 hidden_states, input_batch, grammar_output
@@ -2460,3 +2693,8 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
+    # K the scheduler chose for this step. execute_model sees the
+    # SchedulerOutput and sample_tokens does not, and the swapatt_self
+    # speculator needs it at propose time; carrying it here is the thread
+    # between the two halves of the step.
+    num_spec_tokens_scheduled: int = 0

@@ -102,6 +102,7 @@ def _seed_request(
             rt._pools["cold_k"][li, slot, hot_arena_row, 0, 0] = 4.0
         if sink_arena_row is not None:
             rt._pools["cold_sink"][li, slot, sink_arena_row] = True
+        rt._test_sync_mirror_from_pools(li, slot)
     return slot
 
 

@@ -2317,10 +2317,16 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
                 else None
             )
             rope_theta = getattr(hf_config, "rope_theta", None)
-        if rope_type not in (None, "default"):
+        # YaRN is permitted so one position-extended model preset can be served
+        # by both this backend and the native one at operating points beyond
+        # max_position_embeddings. RoPE is applied upstream of the attention
+        # backend and the split is over KV rows, so the exact-split property is
+        # unaffected by the position scaling.
+        if rope_type not in (None, "default", "yarn"):
             raise ValueError(
-                "SwapAttention requires rope_scaling=None (default RoPE), "
-                f"got rope_type={rope_type!r}"
+                "SwapAttention requires rope_scaling=None (default RoPE), or a "
+                "YaRN scaling in a position-extension preset of the pinned "
+                f"checkpoint; got rope_type={rope_type!r}"
             )
         if float(rope_theta or 0.0) != 1_000_000.0:
             raise ValueError(
@@ -2379,10 +2385,19 @@ def _validate_swapatt_gates(vllm_config: "VllmConfig") -> None:
         vllm_config.model_config is not None
         and not vllm_config.model_config.enforce_eager
     ):
-        raise ValueError(
-            "SwapAttention backend requires --enforce-eager. "
-            "CUDA Graph is not yet supported."
-        )
+        # PIECEWISE only. FULL graphs replay a region that contains the attention
+        # op, so every per-step host construct that rides on it (begin_step /
+        # finish_step, tier mirrors, device reads, journal spans) would run at
+        # capture time instead of at every step. PIECEWISE leaves the attention op
+        # and vllm::unified_kv_cache_update eager between graph pieces
+        # (set_splitting_ops_for_v1), so that bookkeeping still runs each step;
+        # the speculator fails closed on anything that would capture proposal.
+        if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.PIECEWISE:
+            logger.warning_once(
+                "SwapAttention backend supports PIECEWISE CUDA graphs only; "
+                "overriding cudagraph_mode to PIECEWISE."
+            )
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
     if vllm_config.cache_config.enable_prefix_caching:
         raise ValueError(

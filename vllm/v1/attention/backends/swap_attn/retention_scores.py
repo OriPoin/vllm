@@ -11,6 +11,9 @@ event-driven waits).
 """
 
 import math
+import os
+import sys
+import traceback
 from dataclasses import dataclass
 
 import torch
@@ -24,6 +27,51 @@ _Q_HEAD = 16
 _KV_HEAD = 8
 _HEAD_DIM = 128
 _INT64_MAX = 2**63 - 1
+
+_NAN_DIAG = os.environ.get("SWAPATT_NAN_DIAG") == "1"
+_NAN_DIAG_FIRED = False
+
+
+def _nan_diag(
+    query: torch.Tensor, keys: torch.Tensor, span: IndexedKeySpan
+) -> None:
+    """Report the first non-finite query row and whether its key span is bad.
+
+    Diagnostic only (``SWAPATT_NAN_DIAG=1``); latches after the first hit so a
+    long run cannot flood the log. Distinguishes a poisoned model activation
+    (query bad, keys clean) from arena corruption (both bad).
+    """
+    global _NAN_DIAG_FIRED
+    if _NAN_DIAG_FIRED:
+        return
+    q_fin = torch.isfinite(query)
+    if bool(q_fin.all()):
+        return
+    _NAN_DIAG_FIRED = True
+    window = keys[span.start : span.start + span.length]
+    k_fin = torch.isfinite(window)
+    bad_heads = (~q_fin).any(dim=1).nonzero().flatten().tolist()
+    ctx: dict[str, object] = {}
+    frame = sys._getframe(1)
+    while frame is not None and len(ctx) < 5:
+        for name in ("layer_idx", "layer_name", "slot", "step", "round_idx"):
+            if name in frame.f_locals and name not in ctx:
+                ctx[name] = frame.f_locals[name]
+        frame = frame.f_back
+    print(
+        f"[swapatt-nan-diag] non-finite query: bad_heads={bad_heads[:8]} "
+        f"bad_cells={int((~q_fin).sum())}/{q_fin.numel()} "
+        f"key_bad_cells={int((~k_fin).sum())}/{k_fin.numel()} "
+        f"span=({span.start},{span.length}) keys={tuple(keys.shape)} "
+        f"q_absmax={float(torch.nan_to_num(query).abs().max())} "
+        f"ctx={ctx}",
+        flush=True,
+    )
+    for line in traceback.format_stack()[-5:-1]:
+        print(
+            "[swapatt-nan-diag] at " + line.strip().replace("\n", " | "),
+            flush=True,
+        )
 
 
 def _validate_score_common(
@@ -79,8 +127,78 @@ def cpu_retention_scores_into(
         or scores.device.type != "cpu"
     ):
         raise ValueError("cpu_retention_scores_into requires CPU tensors")
+    if _NAN_DIAG:
+        _nan_diag(query, keys, span)
+    if span.length == 1:
+        # Serial fast path: the OpenMP team launch costs ~7us, nearly half
+        # the single-row time. Bit-identical (same accumulation, proven by
+        # the score_one parity test).
+        torch.ops._C.swapatt_cpu_retention_score_one(
+            query, keys, scores, span.start, scale, num_kv_groups
+        )
+        return
     torch.ops._C.swapatt_cpu_retention_scores(
         query, keys, scores, span.start, span.length, scale, num_kv_groups
+    )
+
+
+def cpu_retention_scores_batch_into(
+    scores: torch.Tensor,
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    key_count: int,
+    scale: float,
+    num_kv_groups: int = 2,
+) -> None:
+    """Score L FP16 query rows against L per-layer key arenas on CPU.
+
+    Args:
+        scores: ``[L, C]`` FP32 CPU buffer (C >= key_count) to fill.
+        queries: ``[L, 16, 128]`` FP16 CPU query rows (one per layer).
+        keys: ``[L, R, 8, 128]`` FP16 CPU dense key arenas.
+        key_count: rows scored per layer (prefix of each arena).
+        scale: attention scale.
+        num_kv_groups: GQA groups (2 for the supported Qwen model).
+
+    One native call replaces L per-layer ``cpu_retention_scores_into``
+    dispatches; math is identical (same per-(layer,row) accumulation
+    order, OpenMP collapse(2) over independent (layer, row) pairs).
+    """
+    if queries.dim() != 3 or queries.shape[1:] != (_Q_HEAD, _HEAD_DIM):
+        raise ValueError("batch queries must be [L, 16, 128]")
+    if keys.dim() != 4 or keys.shape[2:] != (_KV_HEAD, _HEAD_DIM):
+        raise ValueError("batch keys must be [L, R, 8, 128]")
+    if scores.dim() != 2 or scores.shape[0] != queries.shape[0]:
+        raise ValueError("batch scores must be [L, C]")
+    if keys.shape[0] != queries.shape[0]:
+        raise ValueError("batch layer count mismatch")
+    if queries.dtype != torch.float16 or keys.dtype != torch.float16:
+        raise ValueError("batch Q/K must be FP16")
+    if scores.dtype != torch.float32:
+        raise ValueError("batch scores must be FP32")
+    if (
+        queries.device.type != "cpu"
+        or keys.device.type != "cpu"
+        or scores.device.type != "cpu"
+    ):
+        raise ValueError("cpu_retention_scores_batch_into requires CPU tensors")
+    if _NAN_DIAG:
+        for _li in range(queries.shape[0]):
+            if not bool(torch.isfinite(queries[_li]).all()):
+                _nan_diag(
+                    queries[_li], keys[_li], IndexedKeySpan(0, key_count)
+                )
+                break
+    if (
+        not queries.is_contiguous()
+        or not keys.is_contiguous()
+        or not scores.is_contiguous()
+    ):
+        raise ValueError("batch inputs must be contiguous")
+    if key_count < 0 or key_count > keys.shape[1] or key_count > scores.shape[1]:
+        raise ValueError("batch key_count out of range")
+    torch.ops._C.swapatt_cpu_retention_scores_batch(
+        queries, keys, scores, key_count, scale, num_kv_groups
     )
 
 
@@ -97,6 +215,26 @@ def _resolve_status(status: torch.Tensor | None, device: torch.device) -> torch.
         raise ValueError("status must be int32 contiguous [1] on the op device")
     status.zero_()
     return status
+
+
+def check_status_once(status: torch.Tensor, op: str) -> None:
+    """Public deferred-status read for callers that batch many ops.
+
+    ``cuda_paged_retention_scores_into`` checks its status by default, which
+    costs one full device synchronization per call: ``int(status.item())``
+    blocks the host until the kernel retires. A caller issuing thousands of
+    tiny launches (the final-prefill bootstrap scores one query row per launch)
+    must pass ``check_status=False`` and resolve the shared status here instead
+    -- once per batch instead of once per launch.
+
+    The device op zeroes the status on every call, so a read after a batch
+    reports the failure of the last call in it. The guarded conditions (an
+    out-of-range paged block id, a non-finite key) depend only on inputs shared
+    by every call of a batch, so they fail the last call too and are still
+    caught; only a lone non-finite *query* row mid-batch would be masked, and
+    that would already have invalidated the whole forward pass.
+    """
+    _check_status(status, op)
 
 
 def _check_status(status: torch.Tensor, op: str) -> None:
@@ -355,6 +493,39 @@ def cpu_select_retention_into(
     )
 
 
+def cpu_select_retention_fast_into(
+    buffers: RetentionSelectionBuffers,
+    candidate_positions: torch.Tensor,
+    sink_positions: torch.Tensor,
+    current_l3_positions: torch.Tensor,
+) -> None:
+    """Structural-validity fast path of :func:`cpu_select_retention_into`.
+
+    Same sort+assign core; skips the O(N^2) content validation. The caller
+    guarantees unique non-negative positions and sink membership (replay
+    candidates are built from a position set plus one checked displaced
+    row); score finiteness is still enforced inside the op.
+    Candidate scores must already be present in ``buffers.scores[:N]``.
+    """
+    _validate_selection_inputs(
+        buffers, candidate_positions, sink_positions, current_l3_positions,
+        content_checks=False,
+    )
+    n = candidate_positions.shape[0]
+    torch.ops._C.swapatt_cpu_select_retention_fast(
+        candidate_positions,
+        buffers.scores[:n],
+        sink_positions,
+        current_l3_positions,
+        buffers.l2_indices,
+        buffers.l3_indices,
+        buffers.evicted_indices,
+        buffers.counts,
+        buffers.l2_budget,
+        buffers.l3_budget,
+    )
+
+
 def cuda_select_retention_into(
     buffers: RetentionSelectionBuffers,
     candidate_positions: torch.Tensor,
@@ -407,11 +578,40 @@ def read_selection(buffers: RetentionSelectionBuffers) -> StableSelection:
 
     Output tuples are ascending absolute-position order; ``trigger`` is
     ``counts[3] != 0``.
+
+    Decode-hot on CPU: reads go through zero-copy numpy views instead of four
+    separate ``torch.Tensor.tolist()`` dispatches (same values). CUDA buffers
+    keep the tensor path, which must copy to host anyway.
     """
-    l2_count, l3_count, evicted_count, trigger = buffers.counts.tolist()
+    counts = buffers.counts
+    if counts.device.type != "cpu":
+        l2_count, l3_count, evicted_count, trigger = counts.tolist()
+        return StableSelection(
+            l2_positions=tuple(buffers.l2_indices[:l2_count].tolist()),
+            l3_positions=tuple(buffers.l3_indices[:l3_count].tolist()),
+            evicted_positions=tuple(
+                buffers.evicted_indices[:evicted_count].tolist()),
+            trigger=bool(trigger),
+        )
+    counts_np = counts.numpy()
+    l2_count = int(counts_np[0])
+    l3_count = int(counts_np[1])
+    evicted_count = int(counts_np[2])
+    trigger = bool(counts_np[3])
     return StableSelection(
-        l2_positions=tuple(buffers.l2_indices[:l2_count].tolist()),
-        l3_positions=tuple(buffers.l3_indices[:l3_count].tolist()),
-        evicted_positions=tuple(buffers.evicted_indices[:evicted_count].tolist()),
-        trigger=bool(trigger),
+        l2_positions=tuple(buffers.l2_indices.numpy()[:l2_count].tolist()),
+        l3_positions=tuple(buffers.l3_indices.numpy()[:l3_count].tolist()),
+        evicted_positions=tuple(
+            buffers.evicted_indices.numpy()[:evicted_count].tolist()),
+        trigger=trigger,
     )
+
+
+def read_selection_trigger(buffers: RetentionSelectionBuffers) -> bool:
+    """Read only the promotion-trigger bit (``counts[3] != 0``).
+
+    Hot paths that need no positions (draft boundary, promotion barrier)
+    must use this instead of :func:`read_selection`, which materializes
+    three full index tuples per call.
+    """
+    return bool(buffers.counts[3].item())

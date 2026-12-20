@@ -633,11 +633,36 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "scores, int key_start, int key_count, float scale, int "
       "num_kv_groups) -> ()");
   ops.def(
+      "swapatt_cpu_retention_scores_batch(Tensor queries, Tensor keys, "
+      "Tensor! scores, int key_count, float scale, int num_kv_groups)"
+      " -> ()");
+  ops.def(
+      "swapatt_cpu_retention_score_one(Tensor query, Tensor keys, Tensor! "
+      "score_out, int key_row, float scale, int "
+      "num_kv_groups) -> ()");
+  ops.def(
+      "swapatt_cpu_retention_scores_accept_batch(Tensor queries, Tensor keys, "
+      "Tensor! scores, int key_count, float scale, int "
+      "num_kv_groups) -> ()");
+  ops.def(
       "swapatt_cpu_select_retention(Tensor candidate_positions, Tensor "
       "candidate_scores, Tensor sink_positions, Tensor "
       "current_l3_positions, Tensor! l2_indices, Tensor! l3_indices, "
       "Tensor! evicted_indices, Tensor! counts, int l2_budget, int "
       "l3_budget) -> ()");
+  ops.def(
+      "swapatt_cpu_select_retention_fast(Tensor candidate_positions, Tensor "
+      "candidate_scores, Tensor sink_positions, Tensor "
+      "current_l3_positions, Tensor! l2_indices, Tensor! l3_indices, "
+      "Tensor! evicted_indices, Tensor! counts, int l2_budget, int "
+      "l3_budget) -> ()");
+  ops.def(
+      "swapatt_cpu_replay_tier_plan(Tensor accepted_positions, Tensor "
+      "universe_positions, Tensor universe_scores, Tensor l1_positions, "
+      "Tensor l2_positions, Tensor l3_positions, Tensor sink_positions, "
+      "Tensor evicted_positions, "
+      "Tensor! l1_out, Tensor! l2_out, Tensor! l3_out, Tensor! evicted_out, "
+      "Tensor! counts, int l1_budget, int l2_budget, int l3_budget) -> ()");
   ops.def(
       "swapatt_cuda_retention_scores(Tensor query, Tensor keys, Tensor! "
       "scores, Tensor! status, int key_start, int key_count, float scale, "
@@ -787,10 +812,20 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
            TORCH_BOX(&get_cuda_view_from_cpu_tensor));
   ops.impl("swapatt_cpu_partial_attention",
            TORCH_BOX(&swapatt_cpu_partial_attention));
+  ops.impl("swapatt_cpu_retention_scores_batch",
+           TORCH_BOX(&swapatt_cpu_retention_scores_batch));
+  ops.impl("swapatt_cpu_retention_score_one",
+           TORCH_BOX(&swapatt_cpu_retention_score_one));
+  ops.impl("swapatt_cpu_retention_scores_accept_batch",
+           TORCH_BOX(&swapatt_cpu_retention_scores_accept_batch));
   ops.impl("swapatt_cpu_retention_scores",
            TORCH_BOX(&swapatt_cpu_retention_scores));
   ops.impl("swapatt_cpu_select_retention",
            TORCH_BOX(&swapatt_cpu_select_retention));
+  ops.impl("swapatt_cpu_select_retention_fast",
+           TORCH_BOX(&swapatt_cpu_select_retention_fast));
+  ops.impl("swapatt_cpu_replay_tier_plan",
+           TORCH_BOX(&swapatt_cpu_replay_tier_plan));
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cuda_utils, cuda_utils) {

@@ -175,11 +175,56 @@ class TestSpecOverride:
         result = SwapAttentionBackend.get_kv_cache_spec_override(layer, config)
         assert result.l1_budget == 64
 
+    def test_l2_budget_reflected_in_spec(self):
+        config = _make_vllm_config()
+        config.attention_config.swap_l2_budget = 384
+        layer = _make_attention_layer(layer_name="model.layers.5.self_attn.attn")
+        result = SwapAttentionBackend.get_kv_cache_spec_override(layer, config)
+        assert result.l2_budget == 384
+
+    def test_reservation_follows_compression_not_max_model_len(self):
+        """The per-request reservation must reflect the compressed footprint.
+
+        Regression guard: reserving the dense ``max_model_len`` makes the
+        admission gate ignore the compression, so the same GPU memory admits
+        no extra requests.
+        """
+        from vllm.utils.math_utils import cdiv
+
+        config = _make_vllm_config()
+        config.model_config.max_model_len = 131072
+        config.scheduler_config.max_num_batched_tokens = 2048
+        config.attention_config.swap_l1_budget = 128
+        config.attention_config.swap_l2_budget = 32
+        layer = _make_attention_layer(layer_name="model.layers.5.self_attn.attn")
+        spec = SwapAttentionBackend.get_kv_cache_spec_override(layer, config)
+
+        bound = 128 + 32 + 2048
+        assert spec.max_memory_usage_bytes(config) == (
+            cdiv(bound, spec.block_size) * spec.page_size_bytes
+        )
+
+    def test_reservation_saturates_at_max_model_len(self):
+        """A budget larger than the context cannot reserve more than dense."""
+        from vllm.utils.math_utils import cdiv
+
+        config = _make_vllm_config()
+        config.model_config.max_model_len = 1024
+        config.scheduler_config.max_num_batched_tokens = 8192
+        config.attention_config.swap_l1_budget = 4096
+        config.attention_config.swap_l2_budget = 4096
+        layer = _make_attention_layer(layer_name="model.layers.5.self_attn.attn")
+        spec = SwapAttentionBackend.get_kv_cache_spec_override(layer, config)
+
+        assert spec.max_memory_usage_bytes(config) == (
+            cdiv(1024, spec.block_size) * spec.page_size_bytes
+        )
+
 
 class TestMetadataBuilder:
     def test_cudagraph_support_is_never(self):
         assert SwapAttentionMetadataBuilder._cudagraph_support == (
-            AttentionCGSupport.NEVER
+            AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         )
 
     def test_extends_triton_metadata_builder(self):

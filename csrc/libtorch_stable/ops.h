@@ -4,11 +4,49 @@
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/util/Exception.h>
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <torch/csrc/stable/ops.h>
+
+// Opt-in tolerance for the deep-compression regime. With many compressed
+// layers at very long contexts the model's own query projection overflows
+// FP16 to inf/NaN; failing closed kills the engine there (measured
+// 2026-09-30: 131k context, more than four compressed layers), while the
+// pre-guard build scored those rows anyway. With
+// SWAPATT_ALLOW_NONFINITE_QUERY=1 the offending components are zeroed (a
+// neutral score contribution) and counted, so every downstream op stays
+// finite. Default: unchanged, fail closed with the same message.
+inline bool swapatt_allow_nonfinite_query() {
+  static const bool allowed = []() {
+    const char* env = std::getenv("SWAPATT_ALLOW_NONFINITE_QUERY");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return allowed;
+}
+
+// Cumulative report at powers of ten, so a broken long run stays observable
+// without flooding the engine log.
+inline void swapatt_note_nonfinite_query(int64_t zeroed) {
+  if (zeroed <= 0) {
+    return;
+  }
+  static std::atomic<int64_t> total{0};
+  static std::atomic<int64_t> next_report{1};
+  const int64_t now =
+      total.fetch_add(zeroed, std::memory_order_relaxed) + zeroed;
+  int64_t mark = next_report.load(std::memory_order_relaxed);
+  if (now >= mark && next_report.compare_exchange_strong(mark, mark * 10,
+                                                         std::memory_order_relaxed)) {
+    std::fprintf(stderr,
+                 "[swapatt] non-finite query components zeroed so far: %ld\n",
+                 static_cast<long>(now));
+  }
+}
 
 inline torch::stable::Tensor weak_ref_tensor(torch::stable::Tensor& tensor) {
   // Ensure tensor is on CUDA
@@ -214,6 +252,29 @@ void swapatt_cpu_retention_scores(const torch::stable::Tensor& query,
                                   int64_t key_start, int64_t key_count,
                                   double scale, int64_t num_kv_groups);
 
+// Stacked-layer batch scorer: queries[l] scores keys[l] row-block
+// [0, key_count) with identical per-row math to the single call above.
+// queries: [L, q_heads, head_dim] FP16; keys: [L, num_rows, kv_heads,
+// head_dim] FP16; scores: [L, key_count] FP32. OpenMP parallelizes over
+// (layer, row) pairs; each output element has exactly one writer.
+void swapatt_cpu_retention_scores_batch(const torch::stable::Tensor& queries,
+                                        const torch::stable::Tensor& keys,
+                                        torch::stable::Tensor& scores,
+                                        int64_t key_count, double scale,
+                                        int64_t num_kv_groups);
+// Exact serial single-row scorer (replay ring rows): same math as
+// swapatt_cpu_retention_scores over one row, no OpenMP launch.
+void swapatt_cpu_retention_score_one(const torch::stable::Tensor& query,
+                                     const torch::stable::Tensor& keys,
+                                     torch::stable::Tensor& score_out,
+                                     int64_t key_row, double scale,
+                                     int64_t num_kv_groups);
+// Per-accept batch scorer: A query rows against one shared key arena.
+void swapatt_cpu_retention_scores_accept_batch(
+    const torch::stable::Tensor& queries, const torch::stable::Tensor& keys,
+    torch::stable::Tensor& scores, int64_t key_count, double scale,
+    int64_t num_kv_groups);
+
 void swapatt_cpu_select_retention(
     const torch::stable::Tensor& candidate_positions,
     const torch::stable::Tensor& candidate_scores,
@@ -222,6 +283,35 @@ void swapatt_cpu_select_retention(
     torch::stable::Tensor& l2_indices, torch::stable::Tensor& l3_indices,
     torch::stable::Tensor& evicted_indices, torch::stable::Tensor& counts,
     int64_t l2_budget, int64_t l3_budget);
+
+// Structural-validity fast path (see .cpp note). Caller guarantees unique
+// non-negative positions and sink membership; only score finiteness is
+// re-checked inside.
+void swapatt_cpu_select_retention_fast(
+    const torch::stable::Tensor& candidate_positions,
+    const torch::stable::Tensor& candidate_scores,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& current_l3_positions,
+    torch::stable::Tensor& l2_indices, torch::stable::Tensor& l3_indices,
+    torch::stable::Tensor& evicted_indices, torch::stable::Tensor& counts,
+    int64_t l2_budget, int64_t l3_budget);
+
+// Ordered accepted-query tier replay (C++ port of the Python replay + the
+// stable selection it runs per accepted row). See the .cpp note for the score
+// contract and the exact semantics mirrored.
+void swapatt_cpu_replay_tier_plan(
+    const torch::stable::Tensor& accepted_positions,
+    const torch::stable::Tensor& universe_positions,
+    const torch::stable::Tensor& universe_scores,
+    const torch::stable::Tensor& l1_positions,
+    const torch::stable::Tensor& l2_positions,
+    const torch::stable::Tensor& l3_positions,
+    const torch::stable::Tensor& sink_positions,
+    const torch::stable::Tensor& evicted_positions,
+    torch::stable::Tensor& l1_out, torch::stable::Tensor& l2_out,
+    torch::stable::Tensor& l3_out, torch::stable::Tensor& evicted_out,
+    torch::stable::Tensor& counts, int64_t l1_budget, int64_t l2_budget,
+    int64_t l3_budget);
 
 torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x,
                                          bool inplace);

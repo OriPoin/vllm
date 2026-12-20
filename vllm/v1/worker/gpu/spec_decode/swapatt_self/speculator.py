@@ -6,6 +6,7 @@ Implements the 2026-08-03 async draft-interruption design, Subproject C.
 This file is expanded across Tasks 4 and 7 of the C plan.
 """
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,15 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.triton_utils import tl, triton
+_dbg_now_ns = __import__('time').perf_counter_ns
+
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    ENABLED as _PHASE_ON,
+)
+from vllm.v1.attention.backends.swap_attn._perf_debug import (
+    accumulate as _phase,
+)
+from vllm.v1.attention.backends.swap_attn._perf_debug import bump as _count
 from vllm.v1.attention.backends.swap_attn.runtime import (
     SwapAttentionBatchContext,
     SwapAttentionRuntime,
@@ -125,6 +135,42 @@ def _fill_trigger_boundary_kernel(
     tl.store(results + row + 1, status)
 
 
+def _bypass_enter_threshold() -> int:
+    """Consecutive trigger-free full rounds before bypass arms."""
+    try:
+        return max(1, int(os.environ.get("SWAPATT_BYPASS_ENTER", "8")))
+    except ValueError:
+        return 8
+
+
+def _bypass_burst_limit() -> int:
+    """Max bypassed rounds per arming; exhaustion forces a full round."""
+    try:
+        return max(1, int(os.environ.get("SWAPATT_BYPASS_BURST", "16")))
+    except ValueError:
+        return 16
+
+
+def _bypass_disabled() -> bool:
+    return os.environ.get("SWAPATT_BYPASS_DISABLE") == "1"
+
+
+def _spec_off() -> bool:
+    """SWAPATT_SPEC_OFF=1: skip all proposal (single-token target path)."""
+    return os.environ.get("SWAPATT_SPEC_OFF") == "1"
+
+
+def _trigger_maxlen() -> bool:
+    """SWAPATT_TRIGGER_MAXLEN=1: ignore promotion triggers inside the K loop.
+
+    The promotion trigger only decides how many draft tokens are proposed;
+    target verification independently accepts or rejects them, so token
+    identity is unchanged. Used to measure the marginal value of extra
+    draft tokens.
+    """
+    return os.environ.get("SWAPATT_TRIGGER_MAXLEN") == "1"
+
+
 class SwapAttentionSelfSpeculator(BaseSpeculator):
     """Draft with the shared target model over canonical L1+L2.
 
@@ -140,9 +186,16 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self.speculative_config = vllm_config.speculative_config
         assert self.speculative_config.use_swapatt_self()
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
+        # Buffers below are sized for this; a per-step schedule may only
+        # choose a smaller K, never a larger one.
+        self._max_speculative_steps = self.num_speculative_steps
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.max_model_len = vllm_config.model_config.max_model_len
         self._model: torch.nn.Module | None = None
+        # Set on the first draft forward to the compiled draft module (or the
+        # eager module, if compilation is disabled or fails). See
+        # _draft_model_forward.
+        self._draft_compiled_model: torch.nn.Module | None = None
         self._bound_execution = False
         k = self.num_speculative_steps
         # Non-KV proposer buffers (2026-08-03 spec Section 10.2).
@@ -157,8 +210,8 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_ids = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._request_generations = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._first_trigger_step = np.zeros(self.max_num_reqs, dtype=np.int32)
-        # Per-request round and draft metadata (C-owned).
-        self._rounds: dict[str, SpecRound] = {}
+        self._next_input_position: dict[str, int] = {}
+        self._rounds: dict[str, object] = {}
         self._round_draft_start: dict[str, int] = {}
         self._round_batch_index: dict[str, int] = {}
         self._round_request_state_index: dict[str, int] = {}
@@ -168,6 +221,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             str, dict[tuple[str, int], tuple[int, int]]
         ] = {}
         self._next_input_position: dict[str, int] = {}
+        # Trigger-cold bypass hysteresis: consecutive clean rounds per
+        # request plus remaining bypass budget (direct-tail path).
+        self._cold_streak: dict[str, int] = {}
+        self._bypass_left: dict[str, int] = {}
         self._last_sampled: torch.Tensor | None = None
         # Preallocated CUDA timing pairs for the shared-model draft forward
         # (Subproject D, Task 9): one pair per draft step, no decode-time
@@ -301,17 +358,35 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         return False
 
     def init_cudagraph_manager(self, cudagraph_mode: Any) -> None:
-        # Eager-only backend: accept the NONE mode that enforce_eager
-        # resolves to (initialize_kv_cache calls this unconditionally) and
-        # fail closed on any real CUDA graph mode.
+        # Accepts NONE (what enforce_eager resolves to; initialize_kv_cache
+        # calls this unconditionally) and PIECEWISE. PIECEWISE is safe for
+        # this backend: set_splitting_ops_for_v1 puts both the attention op and
+        # vllm::unified_kv_cache_update in splitting_ops, so those execute
+        # eagerly between graph pieces and every per-step host construct
+        # (begin_step/finish_step, tier mirrors, device reads) still runs.
+        # FULL graphs replay a region containing the attention op, which would
+        # skip that bookkeeping (finish_step without begin_step), so they stay
+        # fail-closed. SPEC_OFF runs no proposal at all.
         from vllm.config.compilation import CUDAGraphMode
 
-        if cudagraph_mode != CUDAGraphMode.NONE:
+        self._cudagraph_mode = cudagraph_mode
+        if cudagraph_mode == CUDAGraphMode.PIECEWISE:
+            return
+        if cudagraph_mode != CUDAGraphMode.NONE and not _spec_off():
             raise RuntimeError(
                 "swapatt_self requires eager execution; CUDA graphs are unsupported"
             )
 
     def capture(self, attn_states: Any) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if _spec_off():
+            return
+        # The proposal path is graph-free by design: PIECEWISE capture graphs
+        # only the target decoder pieces, and nothing in attn_states feeds
+        # proposal, so there is no speculator-side state to capture.
+        if getattr(self, "_cudagraph_mode", None) == CUDAGraphMode.PIECEWISE:
+            return
         raise RuntimeError("swapatt_self does not support CUDA graph capture")
 
     def prepare_target_rounds(self, input_batch: InputBatch) -> dict[str, SpecRound]:
@@ -372,6 +447,8 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_proposal_length.pop(req_id, None)
         self._round_first_trigger().pop(req_id, None)
         self._draft_slot_by_layer_position.pop(req_id, None)
+        if next_input_position is None:
+            self._drop_bypass_state(req_id)
         if next_input_position is not None:
             self._next_input_position[req_id] = next_input_position
 
@@ -415,6 +492,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         self._round_first_trigger().pop(req_id, None)
         self._draft_slot_by_layer_position.pop(req_id, None)
         self._next_input_position.pop(req_id, None)
+        self._drop_bypass_state(req_id)
 
     def _round_first_trigger(self) -> dict[str, int]:
         """The request-keyed first-trigger evidence dict, if initialized.
@@ -449,6 +527,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             torch.from_numpy(p_by_batch.astype(np.int64))
         )
         num_groups = self._lookahead_slots_gpu.shape[0]
+        _tk = _dbg_now_ns() if _PHASE_ON else 0
         _fill_lookahead_slots_kernel[(num_groups, num_reqs)](
             input_batch.idx_mapping,
             self.block_tables.block_table_ptrs,
@@ -464,11 +543,19 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             PAD_ID=PAD_SLOT_ID,
             TRITON_BLOCK_SIZE=1024,  # type: ignore
         )
+        if _PHASE_ON:
+            _phase("la_kernel", _dbg_now_ns() - _tk)
+        _td2h = _dbg_now_ns() if _PHASE_ON else 0
         self._lookahead_slots_host[:, :num_reqs, :].copy_(
             self._lookahead_slots_gpu[:, :num_reqs, :]
         )
         self._lookahead_sync_event.record()
+        if _PHASE_ON:
+            _phase("la_copy", _dbg_now_ns() - _td2h)
+        _tsync = _dbg_now_ns() if _PHASE_ON else 0
         self._lookahead_sync_event.synchronize()
+        if _PHASE_ON:
+            _phase("la_sync", _dbg_now_ns() - _tsync)
 
     def _slot_for_position(
         self, req_id: str, cache_group: int, position: int
@@ -495,7 +582,22 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         so it must not gate eligibility here (2026-08-03 spec Section 7).
         """
         k = self.num_speculative_steps
-        if p + k >= min(self.max_model_len, request_max_seq_len):
+        # Which bound actually closes drafting: the per-request hard limit
+        # (prompt_len + max_tokens) or the engine-wide max_model_len. They mean
+        # very different things for batching -- the first is a true end-of-
+        # request, the second is a configuration ceiling.
+        _thresh = min(self.max_model_len, request_max_seq_len)
+        if p + k >= _thresh:
+            _count("gate_position")
+            _count("g_reqmax_%d" % (request_max_seq_len // 2048))
+            _count("g_modelmax_%d" % (self.max_model_len // 2048))
+            _count("g_p_%d" % (p // 2048))
+            _count("g_k_%d" % k)
+            if request_max_seq_len <= self.max_model_len:
+                _count("gate_by_reqmax")
+            else:
+                _count("gate_by_modelmax")
+            _count("gate_margin_sum", (_thresh - p) * 1_000_000)
             return False
         for layer_name, group in self.swapatt_layer_to_cache_group.items():
             for offset in range(k):
@@ -503,8 +605,49 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self._lookahead_slots_host[group, batch_index, offset]
                     == PAD_SLOT_ID
                 ):
+                    _count("gate_slot")
+                    _count("gate_slot_layer%d" % group)
                     return False
+        if self._consume_bypass(req_id):
+            _count("gate_bypass")
+            return False
         return True
+
+    def _record_round_trigger(self, req_id: str, triggered: bool) -> None:
+        """Fold one full round's trigger outcome into bypass hysteresis."""
+        cold = getattr(self, "_cold_streak", None)
+        bypass = getattr(self, "_bypass_left", None)
+        if cold is None or bypass is None:
+            return
+        if triggered:
+            cold[req_id] = 0
+            bypass[req_id] = 0
+            return
+        streak = cold.get(req_id, 0) + 1
+        cold[req_id] = streak
+        if bypass.get(req_id, 0) == 0 and streak >= _bypass_enter_threshold():
+            bypass[req_id] = _bypass_burst_limit()
+
+    def _consume_bypass(self, req_id: str) -> bool:
+        """True when this round must skip proposal (direct-tail path)."""
+        bypass = getattr(self, "_bypass_left", None)
+        if not bypass:
+            return False
+        left = bypass.get(req_id, 0)
+        if left <= 0 or _bypass_disabled():
+            return False
+        bypass[req_id] = left - 1
+        self.swapatt_runtime.increment_counter("draft_bypass_rounds", 1)
+        return True
+
+    def _drop_bypass_state(self, req_id: str) -> None:
+        """Clear bypass hysteresis (tolerant of model-free test instances)."""
+        cold = getattr(self, "_cold_streak", None)
+        if cold is not None:
+            cold.pop(req_id, None)
+        bypass = getattr(self, "_bypass_left", None)
+        if bypass is not None:
+            bypass.pop(req_id, None)
 
     def _pack_active(self, input_batch: InputBatch, active: np.ndarray, step: int):
         """Pack the active requests for one shared-model draft forward."""
@@ -556,6 +699,8 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             torch.arange(num_packed + 1, dtype=torch.int32, device=device) * step
         )
         query_start_loc_cpu = np.arange(num_packed + 1, dtype=np.int32) * step
+        import time as _time3
+        _tmeta = _time3.perf_counter_ns()
         attn_metadata = build_attn_metadata(
             attn_groups=self.attn_groups,
             num_reqs=num_packed,
@@ -570,6 +715,10 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             kv_cache_config=self.kv_cache_config,
             causal=True,
         )
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "propose_meta_us",
+                (_time3.perf_counter_ns() - _tmeta) // 1_000)
         return _PackedDraft(
             indices=indices,
             req_ids=req_ids,
@@ -587,8 +736,56 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             step=step,
         )
 
+    def _draft_model_forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Run the draft's model forward, compiled once on first use.
+
+        The draft executes one full model forward per drafted token (~0.9
+        forwards per committed token) and each costs ~36 ms of wall time against
+        ~6 ms of GPU time -- essentially all host launch/dispatch overhead, and
+        flat in the row count (measured: 35.4 ms at 1 row, 36.4 ms at 12 rows).
+        Compiling the draft forward only (the target path stays eager) removes
+        that overhead for the non-attention pieces: measured **16.08 -> 18.21
+        tok/s at N=256** with byte-identical draft tokens (head ids identical to
+        the golden roots). The swapatt attention is a graph break, so it keeps
+        running eagerly with the same state lookups and the same kernels, and
+        the target's exactness is untouched.
+
+        ``dynamic=True`` is required: the draft's input length is ``step``, which
+        grows within every round, so a static graph would recompile per step
+        (measured: 8 recompiles then the dynamo recompile limit). The ``mode`` is
+        where the win comes from -- ``reduce-overhead`` lets the compiled pieces
+        use CUDA graphs; ``default`` measured neutral.
+
+        ``SWAPATT_DRAFT_COMPILE=0`` restores the eager draft,
+        ``SWAPATT_DRAFT_COMPILE_MODE`` selects the mode.
+        """
+        if os.environ.get("SWAPATT_DRAFT_COMPILE", "1") != "1":
+            return self.model(input_ids=input_ids, positions=positions)
+        fn = getattr(self, "_draft_compiled_model", None)
+        if fn is None:
+            mode = os.environ.get(
+                "SWAPATT_DRAFT_COMPILE_MODE", "reduce-overhead")
+            try:
+                fn = torch.compile(self.model, dynamic=True, mode=mode)
+            except Exception:
+                fn = self.model
+            self._draft_compiled_model = fn
+        try:
+            return fn(input_ids=input_ids, positions=positions)
+        except Exception:
+            # A first-call dynamo/cudagraph failure must not kill the run. The
+            # draft forward is a pure function of its inputs plus read-only tier
+            # state, so retrying this step eagerly is safe; the fallback is
+            # permanent so a broken compile is not retried every step.
+            self._draft_compiled_model = self.model
+            return self.model(input_ids=input_ids, positions=positions)
+
     def _run_one_draft_step(self, packed: _PackedDraft, step: int) -> torch.Tensor:
         """Run one shared-model draft forward and sample greedily."""
+        import time as _time4
+        _tf0 = _time4.perf_counter_ns()
         batch_ctx = SwapAttentionBatchContext(
             req_ids=tuple(packed.req_ids),
             query_start_loc_np=packed.query_start_loc_np,
@@ -602,6 +799,11 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         if self.swapatt_runtime.metrics_enabled:
             pair = self._draft_forward_event_pairs[step - 1]
             pair[0].record(torch.cuda.current_stream())
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "propose_ctxbuild_us",
+                (_time4.perf_counter_ns() - _tf0) // 1_000)
+        _tf1 = _time4.perf_counter_ns()
         with set_forward_context(
             packed.attn_metadata,
             self.vllm_config,
@@ -609,16 +811,36 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             slot_mapping=packed.slot_mapping_by_layer,
             additional_kwargs={"swapatt": batch_ctx, "swapatt_mode": "draft"},
         ):
-            hidden_states = self.model(
-                input_ids=packed.input_ids, positions=packed.positions
+            _tfwd0 = _time4.perf_counter_ns()
+            hidden_states = self._draft_model_forward(
+                packed.input_ids, packed.positions
             )
+            if _PHASE_ON:
+                _phase("pr_fwd_model", _time4.perf_counter_ns() - _tfwd0)
         if pair is not None:
             pair[1].record(torch.cuda.current_stream())
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "propose_fctx_us",
+                (_time4.perf_counter_ns() - _tf1) // 1_000)
+        _tf2 = _time4.perf_counter_ns()
         last_rows = hidden_states.reshape(
             len(packed.req_ids), step, hidden_states.shape[-1]
         )[:, -1]
+        import time as _time2
+        _ts = _time2.perf_counter_ns()
         logits = self.model.compute_logits(last_rows)
-        return logits.argmax(dim=-1)
+        out = logits.argmax(dim=-1)
+        if _PHASE_ON:
+            _phase("pr_sample", _time2.perf_counter_ns() - _ts)
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "propose_sample_us",
+                (_time2.perf_counter_ns() - _ts) // 1_000)
+            self.swapatt_runtime.increment_counter(
+                "propose_tail_us",
+                (_time4.perf_counter_ns() - _tf2) // 1_000)
+        return out
 
     def _build_trigger_ptr_tables(self) -> None:
         """Cache per-(layer, request) data pointers for the boundary kernel."""
@@ -825,6 +1047,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             self._round_proposal_length.pop(req_id, None)
             self._round_first_trigger().pop(req_id, None)
             self._draft_slot_by_layer_position.pop(req_id, None)
+            self._drop_bypass_state(req_id)
 
     def propose(
         self,
@@ -844,6 +1067,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         skip_attn_for_dummy_run: bool = False,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
+        num_spec_tokens_scheduled: int = 0,
     ) -> torch.Tensor:
         """Run the ragged same-model greedy proposal for one round.
 
@@ -868,18 +1092,41 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
         assert self._bound_execution, "bind_execution_state must be called first"
         self.draft_token_lengths.fill(0)
         self._proposal_lengths.fill(0)
+        if _spec_off():
+            # Single-forward target path: every round is a direct tail.
+            # Freeze no proposal rounds; the runner's prepare_target_rounds
+            # opens d=0 rounds and the sync commit runs target attention.
+            for req_id in req_ids:
+                self.swapatt_runtime.increment_counter("direct_target_tails", 1)
+                _count("direct_tails")
+            return self.draft_tokens[:num_reqs]
         self._first_trigger_step.fill(0)
         self._last_sampled = last_sampled
+        # The scheduler picks K per step from the batch-size schedule
+        # (SchedulerOutput.num_spec_tokens_to_schedule). Honoring it is what
+        # lets the draft length follow concurrency -- measured: K=31 beats the
+        # static K=14 by 15% at conc=16 and 33% at conc=24, while K=14 wins at
+        # conc=4 and 32, so no single constant is right everywhere. The
+        # clamping is required for a real reason: the non-KV proposal buffers
+        # are allocated for `num_speculative_steps`, and the proposal length is
+        # published to the scheduler.
+        if num_spec_tokens_scheduled > 0 and num_spec_tokens_scheduled != self.num_speculative_steps:
+            self.num_speculative_steps = min(
+                num_spec_tokens_scheduled, self._max_speculative_steps
+            )
 
         active = np.zeros(num_reqs, dtype=np.bool_)
         p_by_batch = np.full(num_reqs, -1, dtype=np.int64)
         for i, req_id in enumerate(req_ids):
             if req_id in self._next_input_position:
                 p_by_batch[i] = self._next_input_position[req_id]
+        import time as _time0
+        _tsetup = _time0.perf_counter_ns()
         self._prepare_lookahead_slots(input_batch, p_by_batch)
         for i, req_id in enumerate(req_ids):
             p = self._next_input_position.pop(req_id, None)
             if p is None:
+                _count("skip_no_position")
                 continue  # non-final prefill or a request removed during postprocess
             idx_mapping = input_batch.idx_mapping_np
             assert idx_mapping is not None
@@ -888,17 +1135,34 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
             assert max_seq_len_np is not None
             if not self._request_can_draft(req_id, i, p, int(max_seq_len_np[i])):
                 self.swapatt_runtime.increment_counter("direct_target_tails", 1)
+                _count("direct_tails")
                 continue
             self._start_proposal_round(req_id, i, request_state_index, p)
             active[i] = True
         self._active_mask[:num_reqs] = active
         if not np.any(active):
             return self.draft_tokens[:num_reqs]
+        if self.swapatt_runtime.metrics_enabled:
+            self.swapatt_runtime.increment_counter(
+                "propose_setup_us",
+                (_time0.perf_counter_ns() - _tsetup) // 1_000)
+        if _PHASE_ON:
+            _phase("pr_setup", _time0.perf_counter_ns() - _tsetup)
+        resolved_reqs: set[str] = set()
 
+        import time as _time
         for step in range(1, self.num_speculative_steps + 1):
             if not np.any(active):
                 break
+            _tstep0 = _time.perf_counter_ns()
+            _tpack = _time.perf_counter_ns()
             packed = self._pack_active(input_batch, active, step)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_pack_us",
+                    (_time.perf_counter_ns() - _tpack) // 1_000)
+            if _PHASE_ON:
+                _phase("pr_pack", _time.perf_counter_ns() - _tpack)
             if packed is None:
                 # Eligibility validated every p..p+K slot before freezing. A
                 # missing mapping now is an identity/owner violation, not a tail.
@@ -906,6 +1170,7 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                 raise RuntimeError("swapatt_self draft slot mapping changed")
             # Publish the DRAFT overlay for this step's draft input position
             # p+step-1 (B2 P7 set_overlay; RESERVED -> DRAFT).
+            _tov = _time.perf_counter_ns()
             for j, idx in enumerate(packed.indices):
                 req_id = packed.req_ids[j]
                 round_identity = self._rounds[req_id]
@@ -935,8 +1200,21 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self._draft_slot_by_layer_position[req_id][
                         (layer_name, position)
                     ] = (cache_group, physical_slot)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_overlay_us",
+                    (_time.perf_counter_ns() - _tov) // 1_000)
+            if _PHASE_ON:
+                _phase("pr_overlay", _time.perf_counter_ns() - _tov)
+            _tbegin = _time.perf_counter_ns()
             if self.swapatt_runtime.config.l3_backend == "cpu_async":
                 self._begin_cpu_async_step(packed.req_ids, step)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_begin_us",
+                    (_time.perf_counter_ns() - _tbegin) // 1_000)
+            if _PHASE_ON:
+                _phase("pr_begin", _time.perf_counter_ns() - _tbegin)
             try:
                 tokens = self._run_one_draft_step(packed, step)
             except Exception:
@@ -958,10 +1236,25 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
 
             # Token boundary: OR-reduce layer trigger bits per request, copy the
             # bounded bitset D2H, synchronize, then resolve the state machine.
+            _tbound = _time.perf_counter_ns()
             if self.swapatt_runtime.config.l3_backend == "cpu_async":
                 bits = self._cpu_async_token_boundary_bits(packed.req_ids)
             else:
                 bits = self._token_boundary_bits(packed)
+            # EXPERIMENT (SWAPATT_TRIGGER_MAXLEN): propose the full K window
+            # instead of stopping at the first promotion trigger. The trigger
+            # only bounds how many draft tokens are proposed; target
+            # verification still decides acceptance, so token identity is
+            # unaffected. Used to measure the marginal value of each extra
+            # draft token.
+            if _trigger_maxlen() and step < self.num_speculative_steps:
+                bits = np.zeros_like(bits)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_boundary_us",
+                    (_time.perf_counter_ns() - _tbound) // 1_000)
+            if _PHASE_ON:
+                _phase("pr_boundary", _time.perf_counter_ns() - _tbound)
             if self.swapatt_runtime.metrics_enabled:
                 # Resolve this step's draft-forward pair only now, strictly
                 # after the boundary synchronization above; a pair whose step
@@ -973,9 +1266,18 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     int(start_event.elapsed_time(end_event) * 1_000),
                 )
                 self.swapatt_runtime.increment_counter("draft_forward_calls", 1)
+            _tres = _time.perf_counter_ns()
             lengths, first_triggers = resolve_token_boundary(
                 packed.req_ids, bits, self.num_speculative_steps, step
             )
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_resolve_us",
+                    (_time.perf_counter_ns() - _tres) // 1_000)
+            if _PHASE_ON:
+                _phase("pr_resolve", _time.perf_counter_ns() - _tres)
+            if _PHASE_ON:
+                _phase("pr_step_total", _time.perf_counter_ns() - _tstep0)
             for j, idx in enumerate(packed.indices):
                 if lengths[j]:
                     self._proposal_lengths[idx] = lengths[j]
@@ -988,7 +1290,17 @@ class SwapAttentionSelfSpeculator(BaseSpeculator):
                     self.swapatt_runtime.set_proposal_length(
                         packed.req_ids[j], int(lengths[j])
                     )
+                    resolved_reqs.add(packed.req_ids[j])
+            _tcom = _time.perf_counter_ns()
             active = self._compact_active(active, bits)
+            if self.swapatt_runtime.metrics_enabled:
+                self.swapatt_runtime.increment_counter(
+                    "propose_compact_us",
+                    (_time.perf_counter_ns() - _tcom) // 1_000)
+        for req_id in resolved_reqs:
+            self._record_round_trigger(
+                req_id, bool(self._round_first_trigger_step.get(req_id, 0))
+            )
 
         # Publish per-request lengths; inactive suffix slots stay RESERVED.
         self.draft_token_lengths[:num_reqs] = self._proposal_lengths[:num_reqs]

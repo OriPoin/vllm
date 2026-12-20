@@ -22,6 +22,8 @@ import zmq
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
+from vllm.v1.attention.backends.swap_attn._perf_debug import accumulate as _phase
+from vllm.v1.attention.backends.swap_attn._perf_debug import bump as _count
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
@@ -487,24 +489,33 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        _t0 = time.perf_counter_ns()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        _t1 = time.perf_counter_ns()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        _t2 = time.perf_counter_ns()
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
             model_output = future.result()
+            _t3 = time.perf_counter_ns()
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
-
+            _t4 = time.perf_counter_ns()
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
-
+        _phase("E_schedule", _t1 - _t0)
+        _phase("E_submit", _t2 - _t1)
+        _phase("E_wait", _t3 - _t2)
+        _phase("E_sample", _t4 - _t3)
+        _phase("E_update", time.perf_counter_ns() - _t4)
+        _count("E_steps")
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def post_step(self, model_executed: bool) -> None:

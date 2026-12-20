@@ -230,6 +230,7 @@ def _seed_tiers(runtime, slot, seed=11):
             6, dtype=torch.int64, device=device
         )
         runtime._pools["l2_fill"][li, slot] = 6
+        runtime._test_sync_mirror_from_pools(li, slot)
 
 
 @pytest.mark.parametrize(
@@ -761,6 +762,8 @@ class TestTransactionRuntimeCuda:
             runtime.commit_barrier(round_id)
             row_bytes = 8 * 128 * 2 * 2
             assert runtime._counters.l1_eviction_d2h_bytes == row_bytes
+            # First publish for this occupant: full copy (7 rows). Later
+            # publishes in the same generation transfer only the plan diff.
             assert runtime._counters.l2_replica_h2d_bytes == 7 * row_bytes
             replica_k = runtime._pools["l2_replica_k"][0, slot]
             replica_v = runtime._pools["l2_replica_v"][0, slot]

@@ -569,6 +569,9 @@ def test_cuda_producer_rejects_nonfinite_input(target):
             workspace.max_kv_rows,
             causal=False,
         )
+        # Pooled states latch the flag for the step-boundary drain, so the
+        # rejection surfaces there rather than inside the launch.
+        workspace.read_status()
     workspace.release()
 
 
@@ -1319,6 +1322,284 @@ def test_indexed_two_span_l2_then_l1_ring():
     torch.testing.assert_close(state.lse, expected.lse, atol=2e-3, rtol=2e-3)
 
 
+# Batched rows-path fixture: per-row fills and ring starts, plus one shuffled
+# int64 arena table per span whose slices no ring mapping can express.
+_ROWS_FILLS0 = (4, 6, 3, 7, 5)
+_ROWS_FILLS1 = (3, 5, 2, 7, 4)
+_ROWS_STARTS0 = (2, 0, 9, 4, 7)
+_ROWS_STARTS1 = (1, 6, 0, 3, 7)
+_ROWS_CAPACITY0 = 12
+_ROWS_CAPACITY1 = 8
+
+
+def _rows_empty_state(count, heads, head_dim):
+    return PartialAttentionState(
+        output=torch.zeros(count, heads, head_dim, dtype=torch.float32, device="cuda"),
+        lse=torch.zeros(heads, count, dtype=torch.float32, device="cuda"),
+        status=torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+
+
+def _rows_span_fixture(rows, generator):
+    """Concrete spans for the rows path: one ring slab and one arena per span.
+
+    ``span0``/``span1`` each own a dense ring slab with per-slot capacity
+    ``_ROWS_CAPACITY*``, plus an arena addressed by a single shuffled int64
+    table shared by every row; ``indices_base`` selects each row's slice. The
+    arenas carry real K/V for the shuffled rows, so indexing is the only way to
+    reach a row's physical rows.
+    """
+    device = "cuda"
+    head_dim, heads, kv_heads = 128, 16, 8
+    cap0, cap1 = _ROWS_CAPACITY0, _ROWS_CAPACITY1
+    fills0 = list(_ROWS_FILLS0)[:rows]
+    fills1 = list(_ROWS_FILLS1)[:rows]
+    starts0 = list(_ROWS_STARTS0)[:rows]
+    starts1 = list(_ROWS_STARTS1)[:rows]
+
+    def arena(arena_rows, fills):
+        """Shared int64 table whose every row slice is a non-cyclic draw.
+
+        The ring mapping can only reach a ``fill``-row cyclic interval of the
+        arena, so a slice that is not one proves the comparison really needs
+        the int64 table rather than a respelling of ``base + (start + logical)
+        % capacity``.
+        """
+        table = torch.empty(sum(fills), dtype=torch.int64, device=device)
+        offsets, cursor = [], 0
+        for fill in fills:
+            while True:
+                draw = torch.randperm(
+                    arena_rows, generator=generator, device=device
+                )[:fill]
+                if fill < 2:
+                    break
+                deltas = ((draw - draw[0]) % arena_rows).sort().values
+                if not torch.equal(deltas, torch.arange(fill, device=device)):
+                    break
+            table[cursor : cursor + fill] = draw
+            offsets.append(cursor)
+            cursor += fill
+        return table, torch.tensor(offsets, dtype=torch.int32, device=device)
+
+    def slab(slots, capacity):
+        key = torch.randn(
+            slots * capacity, kv_heads, head_dim, generator=generator, device=device
+        ).half()
+        return key, torch.randn_like(key)
+
+    arena_rows0, arena_rows1 = sum(fills0) + 5, sum(fills1) + 5
+    ring0_k, ring0_v = slab(rows, cap0)
+    ring1_k, ring1_v = slab(rows, cap1)
+    arena0_k, arena0_v = slab(1, arena_rows0)
+    arena1_k, arena1_v = slab(1, arena_rows1)
+    scan0, ibase0 = arena(arena_rows0, fills0)
+    scan1, ibase1 = arena(arena_rows1, fills1)
+    ring_bases0 = torch.arange(rows, dtype=torch.int32, device=device) * cap0
+    ring_bases1 = torch.arange(rows, dtype=torch.int32, device=device) * cap1
+    return SimpleNamespace(
+        rows=rows,
+        heads=heads,
+        head_dim=head_dim,
+        num_kv_groups=2,
+        scale=head_dim**-0.5,
+        cap0=cap0,
+        cap1=cap1,
+        arena_rows0=arena_rows0,
+        arena_rows1=arena_rows1,
+        max_kv_rows=512,
+        max_total_fill=max(fills0) + max(fills1),
+        query=torch.randn(
+            rows, heads, head_dim, generator=generator, device=device
+        ).half(),
+        causal_limit=torch.full((rows,), -1, dtype=torch.int32, device=device),
+        fills0=fills0,
+        fills1=fills1,
+        fill0=torch.tensor(fills0, dtype=torch.int32, device=device),
+        fill1=torch.tensor(fills1, dtype=torch.int32, device=device),
+        start0=torch.tensor(starts0, dtype=torch.int32, device=device),
+        start1=torch.tensor(starts1, dtype=torch.int32, device=device),
+        base0=ring_bases0,
+        base1=ring_bases1,
+        ibase0=ibase0,
+        ibase1=ibase1,
+        scan0=scan0,
+        scan1=scan1,
+        ring0_k=ring0_k,
+        ring0_v=ring0_v,
+        ring1_k=ring1_k,
+        ring1_v=ring1_v,
+        arena0_k=arena0_k,
+        arena0_v=arena0_v,
+        arena1_k=arena1_k,
+        arena1_v=arena1_v,
+    )
+
+
+def _assert_arena_slices_need_indices(scan, fills, capacity, ibase):
+    """Guard the premise: no row's arena rows are a cyclic interval.
+
+    The ring mapping can only reach a ``fill``-row cyclic interval of the
+    physical capacity, so a slice that is not one proves the comparison needs
+    the int64 table. Single-row slices are trivially cyclic; the fixture only
+    guarantees the property for ``fill >= 2``.
+    """
+    for index, fill in enumerate(fills):
+        if fill < 2:
+            continue
+        cursor = int(ibase[index])
+        physical = scan[cursor : cursor + fill]
+        deltas = ((physical - physical[0]) % capacity).sort().values
+        assert not torch.equal(
+            deltas, torch.arange(fill, device=physical.device)
+        ), "arena slice is a cyclic interval the ring mapping could express"
+
+
+def _batched_rows_state(case, *, span0_indices, span1_indices):
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        BatchedSpan,
+        cuda_partial_attention_rows_into,
+    )
+
+    state = _rows_empty_state(case.rows, case.heads, case.head_dim)
+    cuda_partial_attention_rows_into(
+        case.query,
+        BatchedSpan(
+            case.arena0_k if span0_indices else case.ring0_k,
+            case.arena0_v if span0_indices else case.ring0_v,
+            case.arena_rows0 if span0_indices else case.cap0,
+            case.base0,
+            case.start0,
+            case.fill0,
+            indices=case.scan0 if span0_indices else None,
+            indices_base=case.ibase0 if span0_indices else None,
+        ),
+        BatchedSpan(
+            case.arena1_k if span1_indices else case.ring1_k,
+            case.arena1_v if span1_indices else case.ring1_v,
+            case.arena_rows1 if span1_indices else case.cap1,
+            case.base1,
+            case.start1,
+            case.fill1,
+            indices=case.scan1 if span1_indices else None,
+            indices_base=case.ibase1 if span1_indices else None,
+        ),
+        state,
+        case.num_kv_groups,
+        case.scale,
+        case.max_kv_rows,
+        case.max_total_fill,
+        causal_limit=case.causal_limit,
+    )
+    return state
+
+
+def _per_row_state(case, *, span0_indices, span1_indices):
+    """Run the same rows one at a time through the per-row entry point."""
+    from vllm.v1.attention.backends.swap_attn.partial_attention import (
+        KvSpan,
+        cuda_partial_attention_into,
+    )
+
+    per_row = _rows_empty_state(case.rows, case.heads, case.head_dim)
+    for index in range(case.rows):
+        base0, base1 = int(case.base0[index]), int(case.base1[index])
+        fill0, fill1 = int(case.fill0[index]), int(case.fill1[index])
+        ibase0, ibase1 = int(case.ibase0[index]), int(case.ibase1[index])
+        span0 = (
+            KvSpan(
+                case.arena0_k,
+                case.arena0_v,
+                fill0,
+                indices=case.scan0[ibase0 : ibase0 + fill0],
+            )
+            if span0_indices
+            else KvSpan(
+                case.ring0_k[base0 : base0 + case.cap0],
+                case.ring0_v[base0 : base0 + case.cap0],
+                fill0,
+                int(case.start0[index]),
+            )
+        )
+        span1 = (
+            KvSpan(
+                case.arena1_k,
+                case.arena1_v,
+                fill1,
+                indices=case.scan1[ibase1 : ibase1 + fill1],
+            )
+            if span1_indices
+            else KvSpan(
+                case.ring1_k[base1 : base1 + case.cap1],
+                case.ring1_v[base1 : base1 + case.cap1],
+                fill1,
+                int(case.start1[index]),
+            )
+        )
+        state = _rows_empty_state(1, case.heads, case.head_dim)
+        cuda_partial_attention_into(
+            case.query[index : index + 1],
+            span0,
+            span1,
+            state,
+            case.num_kv_groups,
+            case.scale,
+            case.max_kv_rows,
+            causal=False,
+        )
+        per_row.output[index] = state.output[0]
+        per_row.lse[:, index] = state.lse[:, 0]
+    return per_row
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [1, 3, 5])
+def test_rows_kernel_indices_plane_matches_per_row_bits(rows):
+    """A shared int64 arena table must let the batched rows launch reproduce
+    the per-row ``KvSpan.indices`` calls bit for bit.
+
+    The arena slices are random physical rows, so no ``base + (start + logical)
+    % capacity`` mapping reaches them; only the shared table plus each row's
+    ``indices_base`` offset can.
+    """
+    generator = torch.Generator(device="cuda").manual_seed(1301 + rows)
+    case = _rows_span_fixture(rows, generator)
+    _assert_arena_slices_need_indices(
+        case.scan0, case.fills0, case.arena_rows0, case.ibase0
+    )
+    _assert_arena_slices_need_indices(
+        case.scan1, case.fills1, case.arena_rows1, case.ibase1
+    )
+
+    for span0_indices, span1_indices in ((True, False), (False, True), (True, True)):
+        batched = _batched_rows_state(
+            case, span0_indices=span0_indices, span1_indices=span1_indices
+        )
+        per_row = _per_row_state(
+            case, span0_indices=span0_indices, span1_indices=span1_indices
+        )
+        assert torch.equal(batched.output, per_row.output), (
+            f"rows={rows} span0_indices={span0_indices} "
+            f"span1_indices={span1_indices}: output differs"
+        )
+        assert torch.equal(batched.lse, per_row.lse), (
+            f"rows={rows} span0_indices={span0_indices} "
+            f"span1_indices={span1_indices}: lse differs"
+        )
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [1, 3, 5])
+def test_rows_kernel_without_indices_matches_per_row_bits(rows):
+    """Ring-mapped spans must keep the rows path bit-identical to per-row."""
+    generator = torch.Generator(device="cuda").manual_seed(1301 + rows)
+    case = _rows_span_fixture(rows, generator)
+    batched = _batched_rows_state(case, span0_indices=False, span1_indices=False)
+    per_row = _per_row_state(case, span0_indices=False, span1_indices=False)
+    assert torch.equal(batched.output, per_row.output)
+    assert torch.equal(batched.lse, per_row.lse)
+
+
 @requires_cuda
 @pytest.mark.parametrize("rows", [64, 256])
 def test_cpu_partial_matches_cuda_within_documented_ulp_bound(rows):
@@ -1372,3 +1653,91 @@ def test_cpu_partial_matches_cuda_within_documented_ulp_bound(rows):
     )
     torch.testing.assert_close(gpu_out, out[0], atol=2e-6, rtol=1e-3)
     torch.testing.assert_close(gpu_lse, lse[:, 0], atol=3e-2, rtol=1e-2)
+
+
+def _nonzero_query(rows: int = 1) -> torch.Tensor:
+    """A query whose softmax denominator overflows, tripping the status flag."""
+    query = torch.zeros(rows, 16, 128, dtype=torch.float16, device="cuda")
+    query.view(-1)[0] = float("nan")
+    return query
+
+
+def _dense_span(rows: int = 2) -> "KvSpan":
+    keys = torch.zeros(rows, 8, 128, dtype=torch.float16, device="cuda")
+    return KvSpan(keys, torch.zeros_like(keys), rows)
+
+
+@requires_cuda
+def test_pooled_status_latches_until_the_step_boundary_drains_it(monkeypatch):
+    """One readback per step replaces one device sync per launch.
+
+    The flag has to survive until the drain, and the drain has to clear it so
+    the next step starts clean -- clearing it per launch is what made the check
+    a sync in the hot path, and *not* clearing it would let a later launch hide
+    an earlier failure.
+    """
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.swap_attn.partial_attention"
+        "._PARTIAL_STATUS_CHECK",
+        True,
+    )
+    workspace = allocate_target_attention_workspace(
+        5, 512, 16, 128, torch.device("cuda")
+    )
+    states = workspace.states(1)
+    try:
+        cuda_partial_attention_into(
+            _nonzero_query(),
+            _dense_span(),
+            None,
+            states.cold,
+            2,
+            128**-0.5,
+            workspace.max_kv_rows,
+            causal=False,
+        )
+        assert not states.cold.is_empty
+        # The failure is latched, not raised per launch.
+        assert int(states.cold.status.item()) == 1
+
+        # Re-arming a *different* pooled state must not discard the latch.
+        empty_partial_state_(states.block)
+        assert int(states.cold.status.item()) == 1
+
+        with pytest.raises(RuntimeError, match="non-finite"):
+            workspace.read_status()
+        # A failed drain keeps the latch rather than silently re-arming it.
+        with pytest.raises(RuntimeError, match="non-finite"):
+            workspace.read_status()
+
+        states.cold.status.zero_()
+        workspace.read_status()
+    finally:
+        workspace.release()
+
+
+@requires_cuda
+def test_unpooled_state_keeps_the_per_launch_check(monkeypatch):
+    """States outside a pooled workspace still fail at the launch itself."""
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.swap_attn.partial_attention"
+        "._PARTIAL_STATUS_CHECK",
+        True,
+    )
+    state = PartialAttentionState(
+        output=torch.empty(1, 16, 128, dtype=torch.float32, device="cuda"),
+        lse=torch.empty(16, 1, dtype=torch.float32, device="cuda"),
+        status=torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+    assert not state.status_deferred
+    with pytest.raises(RuntimeError, match="non-finite"):
+        cuda_partial_attention_into(
+            _nonzero_query(),
+            _dense_span(),
+            None,
+            state,
+            2,
+            128**-0.5,
+            512,
+            causal=False,
+        )

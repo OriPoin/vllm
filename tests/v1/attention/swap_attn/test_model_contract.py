@@ -3,6 +3,7 @@
 """Tests for the SwapAttention Qwen3-0.6B model contract."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from vllm.v1.attention.backends.swap_attn.model_contract import (
     EXPECTED_MODEL_PATH,
     EXPECTED_PROJECTION_SHAPES,
     EXPECTED_RESOLVED_CONFIG,
+    _require_yarn_extension,
     _validate_projection_shapes,
     _validate_raw_config,
     expected_projection_keys,
@@ -136,3 +138,149 @@ class TestValidator:
         assert contract.model_path == str(EXPECTED_MODEL_PATH)
         assert contract.config_sha256 == EXPECTED_CONFIG_SHA256
         assert len(contract.projection_shapes) == 112
+
+
+_YARN = {
+    "rope_type": "yarn",
+    "factor": 3.2,
+    "original_max_position_embeddings": 40960,
+}
+
+
+def _write_preset(
+    root: Path,
+    *,
+    rope_scaling: object = None,
+    max_position_embeddings: int = 131072,
+    extra: dict | None = None,
+    weights: str = "symlink",
+) -> Path:
+    """Materialize a position-extension preset directory under ``root``."""
+    pinned = EXPECTED_MODEL_PATH
+    if not (pinned / "model.safetensors").is_file():
+        pytest.skip("SwapAttention model unavailable")
+    preset = root / "Qwen3-0.6B-yarn131k"
+    preset.mkdir()
+    config = json.loads((pinned / "config.json").read_text(encoding="utf-8"))
+    config["max_position_embeddings"] = max_position_embeddings
+    if rope_scaling is not None:
+        config["rope_scaling"] = rope_scaling
+    if extra:
+        config.update(extra)
+    (preset / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    if weights == "symlink":
+        (preset / "model.safetensors").symlink_to(pinned / "model.safetensors")
+    elif weights == "hardlink":
+        os.link(pinned / "model.safetensors", preset / "model.safetensors")
+    else:
+        (preset / "model.safetensors").write_bytes(b"not the pinned checkpoint")
+    return preset
+
+
+class TestPositionExtensionPreset:
+    """A preset serves the pinned checkpoint past its native window."""
+
+    def test_accepts_yarn_extension_of_the_pinned_weights(self, tmp_path):
+        preset = _write_preset(tmp_path, rope_scaling=dict(_YARN))
+        contract = validate_qwen3_06b_contract(preset)
+        assert contract.model_path == str(preset)
+        assert contract.config_sha256 != EXPECTED_CONFIG_SHA256
+        assert len(contract.projection_shapes) == 112
+
+    def test_rejects_weights_that_are_not_the_pinned_file(self, tmp_path):
+        preset = _write_preset(tmp_path, rope_scaling=dict(_YARN), weights="bogus")
+        with pytest.raises(ValueError, match="repository-local"):
+            validate_qwen3_06b_contract(preset)
+
+    def test_accepts_a_hardlink_to_the_pinned_weights(self, tmp_path):
+        """Identity is the file on disk: a hardlink duplicates no weights."""
+        try:
+            preset = _write_preset(
+                tmp_path, rope_scaling=dict(_YARN), weights="hardlink"
+            )
+        except OSError:
+            pytest.skip("temp dir is on another filesystem than the checkpoint")
+        contract = validate_qwen3_06b_contract(preset)
+        assert contract.model_path == str(preset)
+
+    def test_rejects_a_window_wider_than_its_scaling_covers(self, tmp_path):
+        """A no-op YaRN factor must not stand in for an extension."""
+        preset = _write_preset(
+            tmp_path,
+            rope_scaling={
+                "rope_type": "yarn",
+                "factor": 1.0,
+                "original_max_position_embeddings": 40960,
+            },
+            max_position_embeddings=131072,
+        )
+        with pytest.raises(ValueError, match="does not cover"):
+            validate_qwen3_06b_contract(preset)
+
+    def test_rejects_a_change_outside_the_extension(self, tmp_path):
+        preset = _write_preset(
+            tmp_path, rope_scaling=dict(_YARN), extra={"hidden_size": 512}
+        )
+        with pytest.raises(ValueError, match="may change only"):
+            validate_qwen3_06b_contract(preset)
+
+    def test_rejects_a_raised_window_without_scaling(self, tmp_path):
+        preset = _write_preset(tmp_path)
+        with pytest.raises(ValueError, match="pure extrapolation"):
+            validate_qwen3_06b_contract(preset)
+
+    def test_rejects_scaling_anchored_off_the_native_window(self, tmp_path):
+        preset = _write_preset(
+            tmp_path,
+            rope_scaling={**_YARN, "original_max_position_embeddings": 32768},
+        )
+        with pytest.raises(ValueError, match="native window"):
+            validate_qwen3_06b_contract(preset)
+
+
+def _pinned_raw_config() -> dict:
+    raw = dict(EXPECTED_RESOLVED_CONFIG)
+    raw["architectures"] = ["Qwen3ForCausalLM"]
+    return raw
+
+
+def test_rejects_yarn_scaling_without_the_extension_flag():
+    raw = _pinned_raw_config()
+    raw["rope_scaling"] = dict(_YARN)
+    with pytest.raises(ValueError, match="rope_scaling"):
+        _validate_raw_config(raw)
+
+
+def test_accepts_yarn_scaling_with_the_extension_flag():
+    raw = _pinned_raw_config()
+    raw["rope_scaling"] = dict(_YARN)
+    resolved = _validate_raw_config(raw, allow_yarn_extension=True)
+    assert resolved["rope_scaling"] == _YARN
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "yarn",
+        {
+            "rope_type": "linear",
+            "factor": 2.0,
+            "original_max_position_embeddings": 40960,
+        },
+        {
+            "rope_type": "yarn",
+            "factor": 2.0,
+            "original_max_position_embeddings": 32768,
+        },
+        {
+            "rope_type": "yarn",
+            "factor": 0.5,
+            "original_max_position_embeddings": 40960,
+        },
+        {"rope_type": "yarn", "original_max_position_embeddings": 40960},
+    ],
+)
+def test_require_yarn_extension_rejects_malformed_extensions(bad):
+    with pytest.raises(ValueError):
+        _require_yarn_extension(bad)

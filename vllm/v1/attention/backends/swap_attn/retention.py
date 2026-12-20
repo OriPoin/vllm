@@ -32,7 +32,7 @@ class CandidateSource(enum.Enum):
     TARGET = "TARGET"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CandidateRef:
     """Metadata reference to one candidate key row.
 
@@ -53,7 +53,7 @@ class IndexedKeySpan:
     length: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AcceptedInputRef:
     """One accepted target-input query in the round's accepted prefix."""
 
@@ -61,7 +61,7 @@ class AcceptedInputRef:
     abs_position: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetentionPartition:
     """Immutable L1/L2/L3/EVICTED membership of one active layer."""
 
@@ -72,7 +72,7 @@ class RetentionPartition:
     generation: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StableSelection:
     """Output of one stable retention selection step.
 
@@ -171,7 +171,7 @@ class ReplayScoreSelector(Protocol):
         raise NotImplementedError
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetentionReplayResult:
     """Outcome of one ordered accepted-query replay per active layer."""
 

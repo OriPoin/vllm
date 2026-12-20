@@ -36,6 +36,22 @@ float half_to_float(uint16_t value) {
   return std::bit_cast<float>(bits);
 }
 
+// 64K-entry FP16->FP32 table: half_to_float is branchy (subnormal loop,
+// NaN/Inf paths); a table turns conversions into cache hits. Filled once
+// by half_to_float itself, so values are bit-identical by construction.
+inline const float* fp16_to_fp32_table() {
+  static float table[65536];
+  static bool initialized = false;
+  if (!initialized) {
+    for (uint32_t i = 0; i < 65536; ++i) {
+      table[i] = half_to_float(static_cast<uint16_t>(i));
+    }
+    initialized = true;
+  }
+  return table;
+}
+
+
 }  // namespace
 
 void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
@@ -118,6 +134,18 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
     return;
   }
 
+  // Query FP32 conversion, one row at a time. A worker's work range is a
+  // contiguous slice of (row, head) pairs, so `row` is monotone inside it and
+  // a single-row cache performs exactly the same number of conversions as
+  // converting every row up front — while needing one fixed 8 KB buffer
+  // instead of one proportional to `rows`. The previous all-rows stack buffer
+  // asserted "rows<=8" in prose only, so a deeper draft depth wrote past it
+  // and corrupted the worker's stack. Conversion is a pure function of
+  // read-only query bits, so values stay bit-identical.
+  const float* qlut = fp16_to_fp32_table();
+  float q_row_f32[16 * 128];
+  int64_t q_row_cached = -1;
+  const float* lut = fp16_to_fp32_table();
   for (int64_t work = work_start; work < work_end; ++work) {
     const int64_t row = work / q_heads;
     const int64_t q_head = work % q_heads;
@@ -125,12 +153,25 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
     const int64_t q_offset = (row * q_heads + q_head) * head_dim;
     const int64_t kv_offset_base = kv_head * head_dim;
 
-    float query_values[128];
+    if (row != q_row_cached) {
+      for (int64_t qh = 0; qh < q_heads; ++qh) {
+        const int64_t qo = (row * q_heads + qh) * head_dim;
+        for (int64_t dim = 0; dim < head_dim; ++dim) {
+          float qv = qlut[query_ptr[qo + dim]];
+          if (!std::isfinite(qv)) {
+            STD_TORCH_CHECK(swapatt_allow_nonfinite_query(),
+                            "non-finite partial-attention query");
+            swapatt_note_nonfinite_query(1);
+            qv = 0.0F;
+          }
+          q_row_f32[qh * head_dim + dim] = qv;
+        }
+      }
+      q_row_cached = row;
+    }
+    const float* query_values = q_row_f32 + q_head * head_dim;
     float accumulator[128];
     for (int64_t dim = 0; dim < 128; ++dim) {
-      query_values[dim] = half_to_float(query_ptr[q_offset + dim]);
-      STD_TORCH_CHECK(std::isfinite(query_values[dim]),
-                      "non-finite partial-attention query");
       accumulator[dim] = 0.0F;
     }
     float running_max = neg_inf;
@@ -138,9 +179,23 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
     for (int64_t token = 0; token < kv_fill; ++token) {
       const int64_t k_offset = token * kv_heads * head_dim + kv_offset_base;
       float logit = 0.0F;
+      // Prefetch next token's key/value rows while the FMA chain for the
+      // current token retires (memory-level parallelism; bit-identical:
+      // prefetched values are only read on the next iteration).
+      const int64_t next_tok = token + 1;
+      if (next_tok < kv_fill) {
+        const int64_t nk = next_tok * kv_heads * head_dim + kv_offset_base;
+        __builtin_prefetch(key_ptr + nk, 0, 3);
+        __builtin_prefetch(value_ptr + nk, 0, 3);
+      }
       for (int64_t dim = 0; dim < 128; ++dim) {
-        const float kv = half_to_float(key_ptr[k_offset + dim]);
-        STD_TORCH_CHECK(std::isfinite(kv), "non-finite partial-attention key");
+        float kv = lut[key_ptr[k_offset + dim]];
+        if (!std::isfinite(kv)) {
+          STD_TORCH_CHECK(swapatt_allow_nonfinite_query(),
+                          "non-finite partial-attention key");
+          swapatt_note_nonfinite_query(1);
+          kv = 0.0F;
+        }
         logit += query_values[dim] * kv;
       }
       logit *= scale_f;
@@ -148,22 +203,35 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
       const float old_weight = std::exp(running_max - next_max);
       const float new_weight = std::exp(logit - next_max);
       for (int64_t dim = 0; dim < 128; ++dim) {
-        const float vv = half_to_float(value_ptr[k_offset + dim]);
-        STD_TORCH_CHECK(std::isfinite(vv),
-                        "non-finite partial-attention value");
+        float vv = lut[value_ptr[k_offset + dim]];
+        if (!std::isfinite(vv)) {
+          STD_TORCH_CHECK(swapatt_allow_nonfinite_query(),
+                          "non-finite partial-attention value");
+          swapatt_note_nonfinite_query(1);
+          vv = 0.0F;
+        }
         accumulator[dim] = accumulator[dim] * old_weight + vv * new_weight;
       }
       denominator = denominator * old_weight + new_weight;
       running_max = next_max;
     }
     for (int64_t dim = 0; dim < 128; ++dim) {
-      const float out = accumulator[dim] / denominator;
-      STD_TORCH_CHECK(std::isfinite(out),
-                      "non-finite partial-attention output");
+      float out = accumulator[dim] / denominator;
+      if (!std::isfinite(out)) {
+        STD_TORCH_CHECK(swapatt_allow_nonfinite_query(),
+                        "non-finite partial-attention output");
+        swapatt_note_nonfinite_query(1);
+        out = 0.0F;
+      }
       output_ptr[q_offset + dim] = out;
     }
-    const float out_lse = std::log(denominator) + running_max;
-    STD_TORCH_CHECK(std::isfinite(out_lse), "non-finite partial-attention LSE");
+    float out_lse = std::log(denominator) + running_max;
+    if (!std::isfinite(out_lse)) {
+      STD_TORCH_CHECK(swapatt_allow_nonfinite_query(),
+                      "non-finite partial-attention LSE");
+      swapatt_note_nonfinite_query(1);
+      out_lse = -1.0e30F;
+    }
     lse_ptr[q_head * rows + row] = out_lse;
   }
 }

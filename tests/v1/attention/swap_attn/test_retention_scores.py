@@ -842,6 +842,27 @@ def test_cpu_selection_trigger_and_ties():
     assert sel.l3_positions == (20, 40)
 
 
+def test_read_selection_trigger_matches_full_read():
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        read_selection_trigger,
+    )
+
+    buffers = RetentionSelectionBuffers.make(
+        torch.device("cpu"), 2, 2, capacity=8
+    )
+    positions = [10, 20, 30, 40]
+    buffers.scores[:4].copy_(torch.tensor([1.0, 1.0, 9.9, 1.0]))
+    cpu_select_retention_into(
+        buffers,
+        torch.tensor(positions, dtype=torch.int64),
+        torch.tensor([], dtype=torch.int64),
+        torch.tensor([30], dtype=torch.int64),
+    )
+    assert read_selection_trigger(buffers) == read_selection(buffers).trigger is True
+    buffers.counts[3] = 0
+    assert read_selection_trigger(buffers) is False
+
+
 def test_cpu_selection_rejects_non_finite_score():
     buffers = RetentionSelectionBuffers.make(torch.device("cpu"), 2, 2, capacity=8)
     buffers.scores[0] = float("nan")
@@ -1356,3 +1377,46 @@ def test_cuda_selection_exact_tie_matches_cpu_and_reference():
     assert not want.trigger
     assert read_selection(cpu_buffers) == want
     assert read_selection(gpu_buffers) == want
+
+
+def test_accept_batch_matches_singles_bits():
+    """Accept-batch scorer equals A serial singles, bit-exact."""
+    g = torch.Generator().manual_seed(20260910)
+    n_accept, rows = 3, 96
+    queries = torch.randn(n_accept, 16, 128, generator=g).half()
+    keys = torch.randn(rows, 8, 128, generator=g).half()
+    want = torch.empty(n_accept, rows, dtype=torch.float32)
+    for a in range(n_accept):
+        cpu_retention_scores_into(
+            want[a], queries[a], keys, IndexedKeySpan(0, rows), _SCALE, 2
+        )
+    got = torch.empty(n_accept, rows, dtype=torch.float32)
+    torch.ops._C.swapatt_cpu_retention_scores_accept_batch(
+        queries, keys, got, rows, _SCALE, 2
+    )
+    assert torch.equal(got, want)
+
+
+def test_fast_select_matches_full_selection_bits():
+    """Fast (no-validate) select equals the full op, bit-exact."""
+    from vllm.v1.attention.backends.swap_attn.retention_scores import (
+        cpu_select_retention_fast_into,
+    )
+
+    g = torch.Generator().manual_seed(4242)
+    n = 769
+    positions = torch.randperm(3000, generator=g)[:n].tolist()
+    scores = torch.randn(n, generator=g).tolist()
+    sinks = sorted(random.Random(7).sample(positions, 4))
+    l3 = sorted(random.Random(11).sample(positions, 256))
+    bufs = RetentionSelectionBuffers.make(torch.device("cpu"), 256, 512, capacity=800)
+    bufs.scores[:n].copy_(torch.tensor(scores, dtype=torch.float32))
+    cp = torch.tensor(positions, dtype=torch.int64)
+    sk = torch.tensor(sinks, dtype=torch.int64)
+    c3 = torch.tensor(l3, dtype=torch.int64)
+    cpu_select_retention_into(bufs, cp, sk, c3)
+    want = read_selection(bufs)
+    bufs2 = RetentionSelectionBuffers.make(torch.device("cpu"), 256, 512, capacity=800)
+    bufs2.scores[:n].copy_(torch.tensor(scores, dtype=torch.float32))
+    cpu_select_retention_fast_into(bufs2, cp, sk, c3)
+    assert read_selection(bufs2) == want

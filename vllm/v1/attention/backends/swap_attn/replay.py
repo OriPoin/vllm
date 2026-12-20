@@ -29,6 +29,12 @@ class ArenaReplayScoreSelector:
         self._runtime = runtime
         self._req_id = req_id
         self._layer_name = layer_name
+        self._direct = None
+
+    def bind(self, record, span, journal, layer_idx: int, slot: int) -> None:
+        """Pin validated per-plan context for direct scoring (see
+        ``SwapAttentionRuntime.score_replay_candidates_direct``)."""
+        self._direct = (record, span, journal, layer_idx, slot)
 
     def score(
         self,
@@ -37,6 +43,18 @@ class ArenaReplayScoreSelector:
         current_l3_positions: frozenset[int],
     ) -> StableSelection:
         runtime = self._runtime
+        if self._direct is not None:
+            record, span, journal, layer_idx, slot = self._direct
+            return runtime.score_replay_candidates_direct(
+                record,
+                span,
+                journal,
+                layer_idx,
+                slot,
+                query,
+                list(candidates),
+                current_l3_positions,
+            )
         return runtime.score_replay_candidates(
             self._req_id,
             self._layer_name,

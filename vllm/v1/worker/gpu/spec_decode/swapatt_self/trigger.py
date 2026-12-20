@@ -21,7 +21,7 @@ from vllm.v1.attention.backends.swap_attn.retention_scores import (
     cpu_select_retention_into,
     cuda_retention_scores_into,
     cuda_select_retention_into,
-    read_selection,
+    read_selection_trigger,
 )
 from vllm.v1.attention.backends.swap_attn.runtime import SwapAttentionRuntime
 
@@ -63,7 +63,7 @@ class DraftTriggerScorer:
         cpu_select_retention_into(
             buffers, candidate_positions, sink_positions, current_l3
         )
-        return int(read_selection(buffers).trigger)
+        return int(read_selection_trigger(buffers))
 
     def enqueue_layer(
         self,
