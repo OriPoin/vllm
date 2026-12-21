@@ -27,11 +27,13 @@ __device__ __forceinline__ void set_status(int32_t* status, int32_t code) {
 __global__ void retention_kernel(const uint16_t* query, const uint16_t* keys,
                                  float* scores, int32_t* status,
                                  int64_t key_start, int64_t key_count,
-                                 int64_t groups, float scale) {
+                                 int64_t q_heads, int64_t kv_heads,
+                                 int64_t head_dim, int64_t groups,
+                                 float scale) {
   const int64_t row =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row == 0) {
-    for (int64_t i = 0; i < 16 * 128; ++i) {
+    for (int64_t i = 0; i < q_heads * head_dim; ++i) {
       if (!::isfinite(half_to_float(query[i]))) {
         set_status(status, 1);
         return;
@@ -39,15 +41,15 @@ __global__ void retention_kernel(const uint16_t* query, const uint16_t* keys,
     }
   }
   if (row >= key_count) return;
-  const uint16_t* key = keys + (key_start + row) * 8 * 128;
+  const uint16_t* key = keys + (key_start + row) * kv_heads * head_dim;
   float acc = 0.0F;
-  for (int64_t kv = 0; kv < 8; ++kv) {
+  for (int64_t kv = 0; kv < kv_heads; ++kv) {
     for (int64_t qh = 0; qh < groups; ++qh) {
       const int64_t q_head = kv * groups + qh;
       float dot = 0.0F;
-      for (int64_t d = 0; d < 128; ++d) {
-        const float q = half_to_float(query[q_head * 128 + d]);
-        const float k = half_to_float(key[kv * 128 + d]);
+      for (int64_t d = 0; d < head_dim; ++d) {
+        const float q = half_to_float(query[q_head * head_dim + d]);
+        const float k = half_to_float(key[kv * head_dim + d]);
         if (!::isfinite(k)) {
           set_status(status, 1);
           return;
@@ -58,7 +60,7 @@ __global__ void retention_kernel(const uint16_t* query, const uint16_t* keys,
       acc = acc + dot;
     }
   }
-  acc = acc / 16.0F;
+  acc = acc / static_cast<float>(q_heads);
   if (!::isfinite(acc)) {
     set_status(status, 2);
     return;
@@ -94,11 +96,16 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
   STD_TORCH_CHECK(query.is_contiguous() && keys.is_contiguous() &&
                       scores.is_contiguous() && status.is_contiguous(),
                   "CUDA retention inputs must be contiguous");
-  STD_TORCH_CHECK(query.size(0) == 16 && query.size(1) == 128 &&
-                      keys.size(1) == 8 && keys.size(2) == 128,
-                  "retention requires exact Qwen 16/8/128 dimensions");
+  const int64_t q_heads = query.size(0);
+  const int64_t head_dim = query.size(1);
+  const int64_t kv_heads = keys.size(1);
+  STD_TORCH_CHECK(q_heads > 0 && kv_heads > 0 && head_dim == 128 &&
+                      keys.size(2) == head_dim,
+                  "retention requires [q_heads, 128] query and "
+                  "[rows, kv_heads, 128] keys");
   STD_TORCH_CHECK(
-      num_kv_groups > 0 && 16 % num_kv_groups == 0 && 16 / num_kv_groups == 8,
+      num_kv_groups > 0 && q_heads % num_kv_groups == 0 &&
+          q_heads / num_kv_groups == kv_heads,
       "retention GQA mapping mismatch");
   STD_TORCH_CHECK(key_start >= 0 && key_count >= 0 &&
                       key_start <= keys.size(0) &&
@@ -117,18 +124,18 @@ void swapatt_cuda_retention_scores(const torch::stable::Tensor& query,
       reinterpret_cast<const uint16_t*>(keys.const_data_ptr()),
       reinterpret_cast<float*>(scores.mutable_data_ptr()),
       reinterpret_cast<int32_t*>(status.mutable_data_ptr()), key_start,
-      key_count, num_kv_groups, scale_f);
+      key_count, q_heads, kv_heads, head_dim, num_kv_groups, scale_f);
 }
 
 __global__ void swapatt_cuda_paged_retention_validate_kernel(
-    const uint16_t* __restrict__ query, const int64_t* __restrict__ block_table,
-    int32_t* __restrict__ status, int64_t block_table_start,
-    int64_t required_blocks, int64_t num_blocks) {
-  for (int64_t i = threadIdx.x; i < 16 * 128;) {
+    const uint16_t* __restrict__ query, int64_t query_elems,
+    const int64_t* __restrict__ block_table, int32_t* __restrict__ status,
+    int64_t block_table_start, int64_t required_blocks, int64_t num_blocks) {
+  for (int64_t i = threadIdx.x; i < query_elems;) {
     if (!::isfinite(half_to_float(query[i]))) {
       set_status(status, 1);
     }
-    if (i >= 16 * 128 - blockDim.x) {
+    if (i >= query_elems - blockDim.x) {
       break;
     }
     i += blockDim.x;
@@ -245,10 +252,10 @@ void swapatt_cuda_paged_retention_scores(
   const int64_t kv_heads = kv_cache.size(3);
   const int64_t block_size = kv_cache.size(2);
   STD_TORCH_CHECK(
-      q_heads == 16 && planes == 2 && block_size > 0 && kv_heads == 8 &&
+      q_heads > 0 && planes == 2 && block_size > 0 && kv_heads > 0 &&
           head_dim == 128 && kv_cache.size(4) == 128,
       "paged retention requires [num_blocks, 2, positive block_size, "
-      "8, 128] kv_cache");
+      "kv_heads, 128] kv_cache");
   STD_TORCH_CHECK(num_kv_groups > 0 && q_heads % num_kv_groups == 0 &&
                       q_heads / num_kv_groups == kv_heads,
                   "retention GQA mapping mismatch");
@@ -262,10 +269,10 @@ void swapatt_cuda_paged_retention_scores(
   constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
   STD_TORCH_CHECK(abs_start <= kInt64Max - count,
                   "paged retention int64 range overflow");
-  constexpr int64_t kKvStride = 8 * 128;
-  STD_TORCH_CHECK(block_size <= kInt64Max / (2 * kKvStride),
+  const int64_t kv_stride = kv_heads * head_dim;
+  STD_TORCH_CHECK(block_size <= kInt64Max / (2 * kv_stride),
                   "paged retention block stride overflow");
-  const int64_t block_stride = 2 * block_size * kKvStride;
+  const int64_t block_stride = 2 * block_size * kv_stride;
   STD_TORCH_CHECK(num_blocks <= kInt64Max / block_stride,
                   "paged retention cache size overflow");
 
@@ -298,6 +305,7 @@ void swapatt_cuda_paged_retention_scores(
   constexpr int64_t kMaxGrid = 65535;
   swapatt_cuda_paged_retention_validate_kernel<<<1, kThreads, 0, stream>>>(
       reinterpret_cast<const uint16_t*>(query.const_data_ptr()),
+      q_heads * head_dim,
       reinterpret_cast<const int64_t*>(block_table.const_data_ptr()),
       reinterpret_cast<int32_t*>(status.mutable_data_ptr()), block_table_start,
       required_blocks, num_blocks);

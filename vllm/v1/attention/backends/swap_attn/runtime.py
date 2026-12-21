@@ -4998,7 +4998,8 @@ class SwapAttentionRuntime:
                             device="cpu")
                         torch.ops._C.swapatt_cpu_retention_scores_accept_batch(
                             _ab_q, _keys.cpu().contiguous(), _ab_rows,
-                            _cold_n, float(self._head_dim ** -0.5), 2)
+                            _cold_n, float(self._head_dim ** -0.5),
+                            self._q_heads // self._kv_heads)
                         _gen = record.generations[layer_name]
                         for _k, _ai in enumerate(accepted_inputs):
                             self._prescored_arenas[
@@ -5951,7 +5952,8 @@ class SwapAttentionRuntime:
             if cold_budget > 0:
                 if self._config.uses_cpu_l3:
                     cpu_retention_scores_into(
-                        arena_scores, query_row, keys, full_span, scale, 2
+                        arena_scores, query_row, keys, full_span, scale,
+                        self._q_heads // self._kv_heads,
                     )
                 else:
                     cuda_retention_scores_into(
@@ -5960,7 +5962,7 @@ class SwapAttentionRuntime:
                         keys,
                         full_span,
                         scale,
-                        2,
+                        self._q_heads // self._kv_heads,
                         status=self._replay_status,
                     )
             if self._metrics_enabled:
@@ -6131,7 +6133,7 @@ class SwapAttentionRuntime:
                 _keys_batch,
                 IndexedKeySpan(0, _n),
                 scale,
-                2,
+                self._q_heads // self._kv_heads,
             )
             if self._metrics_enabled:
                 self.increment_counter(
@@ -6310,7 +6312,7 @@ class SwapAttentionRuntime:
                 _keys,
                 IndexedKeySpan(0, 1),
                 scale,
-                2,
+                self._q_heads // self._kv_heads,
             )
             if self._metrics_enabled:
                 self.increment_counter(
@@ -6345,7 +6347,7 @@ class SwapAttentionRuntime:
                 scratch[0:1, : self._kv_heads, : self._head_dim],
                 IndexedKeySpan(0, 1),
                 scale,
-                2,
+                self._q_heads // self._kv_heads,
             )
         else:
             cuda_retention_scores_into(
@@ -6354,7 +6356,7 @@ class SwapAttentionRuntime:
                 l1_k[ring_slot : ring_slot + 1],
                 IndexedKeySpan(0, 1),
                 scale,
-                2,
+                self._q_heads // self._kv_heads,
                 status=self._replay_status,
             )
         return float(row_scores[0].item())
@@ -6415,7 +6417,9 @@ class SwapAttentionRuntime:
         qs = q.unsqueeze(0).expand(n, -1, -1).contiguous()
         bk = staged.reshape(n, 1, staged.shape[1], staged.shape[2]).contiguous()
         out = torch.empty((n, 1), dtype=torch.float32, device="cpu")
-        cpu_retention_scores_batch_into(out, qs, bk, 1, scale, 2)
+        cpu_retention_scores_batch_into(
+            out, qs, bk, 1, scale, self._q_heads // self._kv_heads
+        )
         return [float(out[i, 0].item()) for i in range(n)]
 
     def _score_paged_target_row(
@@ -6773,7 +6777,7 @@ class SwapAttentionRuntime:
                 _arena_rows,
                 cold_budget,
                 float(scale),
-                2,
+                self._q_heads // self._kv_heads,
             )
             for _k, _i in enumerate(_unscored):
                 arena[_i] = _arena_rows[_k]
@@ -6863,7 +6867,7 @@ class SwapAttentionRuntime:
                 _ring_scores,
                 len(_disp_slots),
                 float(scale),
-                2,
+                self._q_heads // self._kv_heads,
             )
             if _PHASE_ON:
                 _phase("rr_score", time.perf_counter_ns() - _t1)

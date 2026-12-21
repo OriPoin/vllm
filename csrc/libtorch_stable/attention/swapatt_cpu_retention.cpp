@@ -103,8 +103,8 @@ void validate_score_inputs(const torch::stable::Tensor& query,
   const int64_t q_heads = query.size(0);
   const int64_t head_dim = query.size(1);
   const int64_t kv_heads = keys.size(1);
-  STD_TORCH_CHECK(q_heads == 16 && kv_heads == 8 && head_dim == 128,
-                  "retention requires exact Qwen 16/8/128 dimensions");
+  STD_TORCH_CHECK(q_heads > 0 && kv_heads > 0 && head_dim == 128,
+                  "retention requires head_dim=128");
   STD_TORCH_CHECK(query.size(1) == keys.size(2),
                   "retention head-dimension mismatch");
   STD_TORCH_CHECK(num_kv_groups > 0 && q_heads % num_kv_groups == 0,

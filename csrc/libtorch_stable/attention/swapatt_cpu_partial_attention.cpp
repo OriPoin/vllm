@@ -90,8 +90,8 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
   const int64_t head_dim = query.size(2);
   const int64_t kv_rows = keys.size(0);
   const int64_t kv_heads = keys.size(1);
-  STD_TORCH_CHECK(q_heads == 16 && kv_heads == 8 && head_dim == 128,
-                  "partial-attention requires exact Qwen 16/8/128 dimensions");
+  STD_TORCH_CHECK(q_heads > 0 && kv_heads > 0 && head_dim == 128,
+                  "partial-attention requires head_dim=128");
   STD_TORCH_CHECK(keys.size(0) == values.size(0) &&
                       keys.size(1) == values.size(1) &&
                       keys.size(2) == values.size(2),
@@ -143,7 +143,12 @@ void swapatt_cpu_partial_attention(const torch::stable::Tensor& query,
   // and corrupted the worker's stack. Conversion is a pure function of
   // read-only query bits, so values stay bit-identical.
   const float* qlut = fp16_to_fp32_table();
-  float q_row_f32[16 * 128];
+  // Stack buffer sized for the supported Qwen3 head counts (0.6B: 16,
+  // 8B: 32); no heap allocation in the kernel hot path.
+  constexpr int64_t kMaxQueryHeads = 32;
+  STD_TORCH_CHECK(q_heads <= kMaxQueryHeads,
+                  "partial-attention supports at most 32 query heads");
+  float q_row_f32[kMaxQueryHeads * 128];
   int64_t q_row_cached = -1;
   const float* lut = fp16_to_fp32_table();
   for (int64_t work = work_start; work < work_end; ++work) {

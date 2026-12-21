@@ -23,8 +23,6 @@ from vllm.v1.attention.backends.swap_attn.retention import (
     StableSelection,
 )
 
-_Q_HEAD = 16
-_KV_HEAD = 8
 _HEAD_DIM = 128
 _INT64_MAX = 2**63 - 1
 
@@ -80,8 +78,8 @@ def _validate_score_common(
     span: IndexedKeySpan,
     num_kv_groups: int,
 ) -> None:
-    if query.ndim != 2 or query.shape != (_Q_HEAD, _HEAD_DIM):
-        raise ValueError("retention query must be [16, 128]")
+    if query.ndim != 2 or query.shape[1] != _HEAD_DIM or query.shape[0] < 1:
+        raise ValueError("retention query must be [q_heads, 128]")
     if query.dtype != torch.float16:
         raise ValueError("retention query must be FP16")
     if scores.dtype != torch.float32 or scores.ndim != 1:
@@ -90,10 +88,8 @@ def _validate_score_common(
         raise ValueError("retention score count mismatch")
     if span.start < 0 or span.length < 0:
         raise ValueError("retention key span must be non-negative")
-    if num_kv_groups <= 0 or _Q_HEAD % num_kv_groups != 0:
+    if num_kv_groups <= 0 or query.shape[0] % num_kv_groups != 0:
         raise ValueError("invalid num_kv_groups")
-    if _Q_HEAD // num_kv_groups != _KV_HEAD:
-        raise ValueError("GQA head mapping mismatch")
 
 
 def cpu_retention_scores_into(
@@ -115,8 +111,12 @@ def cpu_retention_scores_into(
         num_kv_groups: GQA groups (2 for the supported Qwen model)
     """
     _validate_score_common(scores, query, span, num_kv_groups)
-    if keys.dim() != 3 or keys.shape[1:] != (_KV_HEAD, _HEAD_DIM):
-        raise ValueError("retention keys must be [num_rows, 8, 128]")
+    if (
+        keys.dim() != 3
+        or keys.shape[1] * num_kv_groups != query.shape[0]
+        or keys.shape[2] != _HEAD_DIM
+    ):
+        raise ValueError("retention keys must be [num_rows, kv_heads, 128]")
     if keys.dtype != torch.float16:
         raise ValueError("retention keys must be FP16")
     if span.start + span.length > keys.shape[0]:
@@ -164,10 +164,14 @@ def cpu_retention_scores_batch_into(
     dispatches; math is identical (same per-(layer,row) accumulation
     order, OpenMP collapse(2) over independent (layer, row) pairs).
     """
-    if queries.dim() != 3 or queries.shape[1:] != (_Q_HEAD, _HEAD_DIM):
-        raise ValueError("batch queries must be [L, 16, 128]")
-    if keys.dim() != 4 or keys.shape[2:] != (_KV_HEAD, _HEAD_DIM):
-        raise ValueError("batch keys must be [L, R, 8, 128]")
+    if queries.dim() != 3 or queries.shape[2] != _HEAD_DIM:
+        raise ValueError("batch queries must be [L, q_heads, 128]")
+    if (
+        keys.dim() != 4
+        or keys.shape[2] * num_kv_groups != queries.shape[1]
+        or keys.shape[3] != _HEAD_DIM
+    ):
+        raise ValueError("batch keys must be [L, R, kv_heads, 128]")
     if scores.dim() != 2 or scores.shape[0] != queries.shape[0]:
         raise ValueError("batch scores must be [L, C]")
     if keys.shape[0] != queries.shape[0]:
@@ -257,8 +261,12 @@ def cuda_retention_scores_into(
     check_status: bool = True,
 ) -> None:
     _validate_score_common(scores, query, span, num_kv_groups)
-    if keys.ndim != 3 or keys.shape[1:] != (_KV_HEAD, _HEAD_DIM):
-        raise ValueError("retention keys must be [num_rows, 8, 128]")
+    if (
+        keys.ndim != 3
+        or keys.shape[1] * num_kv_groups != query.shape[0]
+        or keys.shape[2] != _HEAD_DIM
+    ):
+        raise ValueError("retention keys must be [num_rows, kv_heads, 128]")
     if keys.dtype != torch.float16:
         raise ValueError("retention keys must be FP16")
     if span.start > keys.shape[0] or span.length > keys.shape[0] - span.start:
@@ -322,10 +330,11 @@ def cuda_paged_retention_scores_into(
         kv_cache.dim() != 5
         or kv_cache.shape[1] != 2
         or kv_cache.shape[2] <= 0
-        or kv_cache.shape[3:] != (_KV_HEAD, _HEAD_DIM)
+        or kv_cache.shape[3] * num_kv_groups != query.shape[0]
+        or kv_cache.shape[4] != _HEAD_DIM
     ):
         raise ValueError(
-            "kv_cache must be [num_blocks, 2, block_size, 8, 128] "
+            "kv_cache must be [num_blocks, 2, block_size, kv_heads, 128] "
             "with positive block_size"
         )
     if kv_cache.dtype != torch.float16:

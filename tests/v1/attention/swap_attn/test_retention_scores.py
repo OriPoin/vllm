@@ -233,7 +233,7 @@ def test_cpu_scores_validate_shapes():
     g = torch.Generator().manual_seed(3)
     query = torch.randn(16, 128, generator=g).half()
     keys = torch.randn(4, 8, 128, generator=g).half()
-    with pytest.raises(ValueError, match="16, 128"):
+    with pytest.raises(ValueError, match="q_heads, 128"):
         cpu_retention_scores_into(
             torch.empty(4, dtype=torch.float32),
             torch.randn(16, 64, generator=g).half(),

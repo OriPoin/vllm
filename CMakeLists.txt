@@ -414,7 +414,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     set_source_files_properties(
       "csrc/libtorch_stable/attention/swapatt_cpu_retention.cpp"
       PROPERTIES COMPILE_FLAGS "-ffp-contract=off -fopenmp")
-    target_link_libraries(_C_stable_libtorch PRIVATE OpenMP::OpenMP_CXX)
   else()
     message(WARNING "OpenMP not found; swapatt CPU retention stays serial")
     set_source_files_properties(
@@ -1106,6 +1105,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
     USE_SABI 3
     WITH_SOABI)
+
+  # OpenMP::OpenMP_CXX was located earlier with find_package(OpenMP); link it
+  # here now that the target exists (the swapatt CPU retention scorer uses
+  # OpenMP when available).
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(_C_stable_libtorch PRIVATE OpenMP::OpenMP_CXX)
+  endif()
 
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.
   # This ensures we only use C-shim APIs available in PyTorch 2.11.
